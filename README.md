@@ -23,7 +23,7 @@ they will cover. Written so far:
 | `Syntax/Values.v` | 128-bit integers; string characters; values with their induction principle; values of a type |
 | `Syntax/Ast.v` | The abstract syntax of Part S of the grammar: source types; literals; expressions with their induction principle; definitions; contracts |
 | `Typing/Elaborate.v` | Deployer-relative contracts; the values of literals |
-| `Typing/Subtyping.v` | Sub-traits and equivalent traits |
+| `Typing/Subtyping.v` | Sub-traits and equivalent traits; the subtyping relation as the spec defines it |
 
 Next: the rest of subtyping, then the join. The type depth function
 waits on clarity-vision#60. No metatheorem is stated yet.

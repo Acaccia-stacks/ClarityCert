@@ -103,3 +103,89 @@ Section TraitExamples.
     /\ sub_trait defs (trait "z") (trait "z") = false.
   Proof. repeat split. Qed.
 End TraitExamples.
+
+(** ** The subtyping relation
+
+    Subtyping is "the smallest reflexive, transitive relation" closed
+    under the rules of spec 2.3.2. [subtype] states it as written: one
+    constructor per rule, and two for reflexivity and transitivity. It
+    is the reference definition; a structural decision procedure is
+    proved equivalent to it in a later section.
+
+    Two rules depend on facts outside the type: [(trait X) <: (trait Y)]
+    on the trait definitions ([defs], [sub_trait]), and the contract
+    literal type of [c] [<: (trait X)] on whether [c] conforms to [X]
+    ([conforms]). Conformance is the rule of [impl-trait] applied to
+    [c]'s declared signatures in [abi.types] (value layer 5.2), so it
+    is a parameter here, provided by the host ([Host.Abi]).
+
+    The size rules compare numerals, [N <= M], as the spec states them.
+    Subtyping compares closed types: instantiation substitutes before it
+    compares (2.6.2), and typing works on instances. So the rules have
+    no case for a size variable, and a type with one is related only
+    through the rules that do not look at sizes: reflexivity, [never],
+    and the components of [optional], [response] and tuples.
+
+    Two tuple types are related when they have the same field names, in
+    the same order, and related field types: [fields_subtype]. On
+    sorted tuples ([sorted_tuples]), which elaboration produces, "the
+    same field names" in order is the same as the same set of field
+    names (2.3.2). As the tuple rule needs a relation on field lists,
+    [subtype] and [fields_subtype] are mutually inductive, and [Scheme]
+    generates their joint induction principle. *)
+
+Section Subtype.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+
+  Inductive subtype : ty -> ty -> Prop :=
+  | ST_refl t : subtype t t
+  | ST_trans s t u : subtype s t -> subtype t u -> subtype s u
+  | ST_never t : subtype TNever t
+  | ST_buff (n m : N) :
+      (n <= m)%N -> subtype (TBuff (SLit n)) (TBuff (SLit m))
+  | ST_ascii (n m : N) :
+      (n <= m)%N -> subtype (TAscii (SLit n)) (TAscii (SLit m))
+  | ST_utf8 (n m : N) :
+      (n <= m)%N -> subtype (TUtf8 (SLit n)) (TUtf8 (SLit m))
+  | ST_list (n m : N) s t :
+      (n <= m)%N -> subtype s t ->
+      subtype (TList (SLit n) s) (TList (SLit m) t)
+  | ST_optional s t : subtype s t -> subtype (TOptional s) (TOptional t)
+  | ST_response s1 s2 t1 t2 :
+      subtype s1 t1 -> subtype s2 t2 ->
+      subtype (TResponse s1 s2) (TResponse t1 t2)
+  | ST_tuple fs gs : fields_subtype fs gs -> subtype (TTuple fs) (TTuple gs)
+  | ST_contract_trait c x :
+      conforms c x = true -> subtype (TContract c) (TTrait x)
+  | ST_contract_principal c : subtype (TContract c) TPrincipal
+  | ST_trait_trait x y :
+      sub_trait defs x y = true -> subtype (TTrait x) (TTrait y)
+  | ST_trait_principal x : subtype (TTrait x) TPrincipal
+
+  with fields_subtype : list (string * ty) -> list (string * ty) -> Prop :=
+  | FS_nil : fields_subtype [] []
+  | FS_cons x s t fs gs :
+      subtype s t -> fields_subtype fs gs ->
+      fields_subtype ((x, s) :: fs) ((x, t) :: gs).
+
+End Subtype.
+
+Scheme subtype_mut := Induction for subtype Sort Prop
+  with fields_subtype_mut := Induction for fields_subtype Sort Prop.
+
+(** The two lubs of 2.3.2 rest on [(response int never) <: (response int
+    uint)] and [(list 0 never) <: (list 1 int)]; a contract literal is
+    a [principal]. A negative example, such as [(buff 32)] not below
+    [(buff 20)], needs the decision procedure: transitivity makes it
+    hard to refute directly. *)
+Example subtype_examples (defs : trait_defs) conforms :
+  subtype defs conforms (TResponse TInt TNever) (TResponse TInt TUInt)
+  /\ subtype defs conforms (TList (SLit 0) TNever) (TList (SLit 1) TInt)
+  /\ subtype defs conforms (TContract example_contract) TPrincipal.
+Proof.
+  repeat split.
+  - apply ST_response; [apply ST_refl | apply ST_never].
+  - apply ST_list; [lia | apply ST_never].
+  - apply ST_contract_principal.
+Qed.
