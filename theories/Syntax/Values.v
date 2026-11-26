@@ -220,66 +220,176 @@ Example example_listing : value :=
       principal.
 
     Runtime values have closed types: instantiation replaces type and
-    size variables (2.6.2). A type or size variable has no value here,
-    but [none] still has type [(optional T)]; on a type with variables
-    ([has_var]) the answer has no meaning, and lemmas assume there is
-    none. *)
+    size variables (2.6.2). The size rules compare a length with a
+    numeral, so a type whose bound is a size variable has no value, and
+    a type variable has none either. [none] still has type
+    [(optional T)] for every [T], as the rule for [none] does not look
+    at [T].
 
-(** A length within a size bound; a size variable bounds nothing. *)
-Definition fits (n : size) (len : nat) : bool :=
-  match n with
-  | SLit m => (N.of_nat len <=? m)%N
-  | SVar _ => false
-  end.
+    [value_has_type] states these rules as an inductive relation, the
+    reference definition, with one constructor per rule. Lists of
+    elements and tuple fields have their own relations,
+    [values_have_type] and [fields_have_types], mutually inductive with
+    it. [value_has_typeb] decides it ([value_has_typeb_spec]). *)
 
-Fixpoint value_has_type (v : value) (t : ty) : bool :=
+Inductive value_has_type : value -> ty -> Prop :=
+| VT_int i : value_has_type (VInt i) TInt
+| VT_uint u : value_has_type (VUInt u) TUInt
+| VT_bool b : value_has_type (VBool b) TBool
+| VT_principal p : value_has_type (VPrincipal p) TPrincipal
+| VT_trait c x : value_has_type (VPrincipal (PContract c)) (TTrait x)
+| VT_contract c : value_has_type (VPrincipal (PContract c)) (TContract c)
+| VT_buff bs (n : N) :
+    (N.of_nat (length bs) <= n)%N -> value_has_type (VBuff bs) (TBuff (SLit n))
+| VT_ascii s (n : N) :
+    (N.of_nat (length s) <= n)%N -> value_has_type (VAscii s) (TAscii (SLit n))
+| VT_utf8 s (n : N) :
+    (N.of_nat (length s) <= n)%N -> value_has_type (VUtf8 s) (TUtf8 (SLit n))
+| VT_list vs (n : N) t :
+    (N.of_nat (length vs) <= n)%N -> values_have_type vs t ->
+    value_has_type (VList vs) (TList (SLit n) t)
+| VT_none t : value_has_type VNone (TOptional t)
+| VT_some v t : value_has_type v t -> value_has_type (VSome v) (TOptional t)
+| VT_ok v t e : value_has_type v t -> value_has_type (VOk v) (TResponse t e)
+| VT_err v t e : value_has_type v e -> value_has_type (VErr v) (TResponse t e)
+| VT_tuple fs gs :
+    fields_have_types fs gs -> value_has_type (VTuple fs) (TTuple gs)
+
+with values_have_type : list value -> ty -> Prop :=
+| VsT_nil t : values_have_type [] t
+| VsT_cons v vs t :
+    value_has_type v t -> values_have_type vs t -> values_have_type (v :: vs) t
+
+with fields_have_types : list (string * value) -> list (string * ty) -> Prop :=
+| FT_nil : fields_have_types [] []
+| FT_cons x v t fs gs :
+    value_has_type v t -> fields_have_types fs gs ->
+    fields_have_types ((x, v) :: fs) ((x, t) :: gs).
+
+Scheme value_has_type_mut := Induction for value_has_type Sort Prop
+  with values_have_type_mut := Induction for values_have_type Sort Prop
+  with fields_have_types_mut := Induction for fields_have_types Sort Prop.
+
+(** The decision procedure. It answers [false] wherever no rule applies,
+    a size variable included: that is what the relation says, as
+    [value_has_typeb_spec] proves. *)
+Fixpoint value_has_typeb (v : value) (t : ty) : bool :=
   match v, t with
   | VInt _, TInt | VUInt _, TUInt | VBool _, TBool => true
   | VPrincipal _, TPrincipal => true
   | VPrincipal (PContract _), TTrait _ => true
   | VPrincipal (PContract c), TContract d =>
       if contract_id_eq_dec c d then true else false
-  | VBuff bs, TBuff n => fits n (length bs)
-  | VAscii s, TAscii n => fits n (length s)
-  | VUtf8 s, TUtf8 n => fits n (length s)
-  | VList vs, TList n u =>
-      fits n (length vs) && forallb (fun w => value_has_type w u) vs
+  | VBuff bs, TBuff (SLit n) => (N.of_nat (length bs) <=? n)%N
+  | VAscii s, TAscii (SLit n) => (N.of_nat (length s) <=? n)%N
+  | VUtf8 s, TUtf8 (SLit n) => (N.of_nat (length s) <=? n)%N
+  | VList vs, TList (SLit n) u =>
+      (N.of_nat (length vs) <=? n)%N
+      && forallb (fun w => value_has_typeb w u) vs
   | VNone, TOptional _ => true
-  | VSome w, TOptional u => value_has_type w u
-  | VOk w, TResponse u _ => value_has_type w u
-  | VErr w, TResponse _ e => value_has_type w e
+  | VSome w, TOptional u => value_has_typeb w u
+  | VOk w, TResponse u _ => value_has_typeb w u
+  | VErr w, TResponse _ e => value_has_typeb w e
   | VTuple fs, TTuple gs =>
-      (fix fields_have_types (fs : list (string * value))
+      (fix fields_have_typesb (fs : list (string * value))
            (gs : list (string * ty)) : bool :=
          match fs, gs with
          | [], [] => true
          | (x, w) :: fs', (y, u) :: gs' =>
-             String.eqb x y && value_has_type w u && fields_have_types fs' gs'
+             String.eqb x y && value_has_typeb w u && fields_have_typesb fs' gs'
          | _, _ => false
          end) fs gs
   | _, _ => false
   end.
 
-Lemma never_empty (v : value) : value_has_type v TNever = false.
+Lemma value_has_typeb_sound (v : value) :
+  forall t, value_has_typeb v t = true -> value_has_type v t.
 Proof.
-  (* A principal is matched on its kind, so split it too. *)
-  destruct v; try destruct p; reflexivity.
+  (* Keep the pairs of a value and a type that the function can accept;
+     a principal is matched on its kind, so split it to drop the rest. *)
+  induction v as [| | | p | | | | vs IH | | v IH | v IH | v IH | fs IH];
+    intros t H; destruct t; simpl in H;
+    try discriminate; try (destruct p; discriminate).
+  (* Scalars and the principal type. *)
+  1-4: constructor.
+  (* Buffers and strings: the bound is a numeral, the length within it. *)
+  3-5: destruct n; try discriminate; constructor; apply N.leb_le, H.
+  (* A contract principal and a trait or contract-literal type. *)
+  - destruct p as [| c]; [discriminate | constructor].
+  - destruct p as [| c']; simpl in H; [discriminate |].
+    destruct (contract_id_eq_dec c' c) as [-> |]; [constructor | discriminate].
+  (* Lists: the bound, then each element by its induction hypothesis. *)
+  - destruct n; try discriminate. apply andb_prop in H as [Hn Hall].
+    constructor; [apply N.leb_le, Hn |]. clear Hn. revert Hall.
+    induction IH as [| w ws Hw _ IHws]; intros Hall; constructor.
+    + apply Hw. simpl in Hall. now apply andb_prop in Hall as [? _].
+    + apply IHws. simpl in Hall. now apply andb_prop in Hall as [_ ?].
+  (* Options and responses. *)
+  - constructor.
+  - constructor. now apply IH.
+  - constructor. now apply IH.
+  - constructor. now apply IH.
+  (* Tuples: field by field, with equal names. *)
+  - constructor. revert fields H.
+    induction IH as [| [x w] fs' Hw _ IHfs];
+      intros [| [y u] gs] H; try discriminate.
+    + constructor.
+    + simpl in H. apply andb_prop in H as [H Hrest].
+      apply andb_prop in H as [Hxy Hwu]. apply String.eqb_eq in Hxy as ->.
+      constructor; [apply Hw, Hwu | apply IHfs, Hrest].
 Qed.
+
+Lemma value_has_typeb_complete (v : value) (t : ty) :
+  value_has_type v t -> value_has_typeb v t = true.
+Proof.
+  (* By the joint induction principle: a list of elements decides to
+     [forallb], and a list of fields to the tuple case of the
+     function. *)
+  revert v t.
+  apply (value_has_type_mut
+           (fun v t _ => value_has_typeb v t = true)
+           (fun vs t _ => forallb (fun w => value_has_typeb w t) vs = true)
+           (fun fs gs _ => value_has_typeb (VTuple fs) (TTuple gs) = true));
+    intros; simpl in *;
+    (* Rewrite with the induction hypotheses: a field's name equals
+       itself, and each part decides to [true]. *)
+    rewrite ?String.eqb_refl;
+    repeat match goal with H : _ = true |- _ => rewrite H; clear H end;
+    try reflexivity.
+  (* A principal has the [principal] type, whatever its kind. *)
+  all: try (destruct p; reflexivity).
+  (* The contract-literal type of the value's own contract. *)
+  all: try match goal with |- context [contract_id_eq_dec ?c ?c] =>
+             destruct (contract_id_eq_dec c c); congruence end.
+  (* Buffers, strings and lists: the length within the bound. *)
+  all: rewrite ?andb_true_r; now apply N.leb_le.
+Qed.
+
+Lemma value_has_typeb_spec (v : value) (t : ty) :
+  value_has_typeb v t = true <-> value_has_type v t.
+Proof.
+  split; [apply value_has_typeb_sound | apply value_has_typeb_complete].
+Qed.
+
+Lemma never_empty (v : value) : ~ value_has_type v TNever.
+Proof. intros H. inversion H. Qed.
 
 (** The listing has the element type of [example_listings_type], and a
     list of it the listings type. [none] is an [(optional never)], but
     no [some] is. [(err u1)] is not a [(response bool never)]. Three
     bytes do not fit a [(buff 2)]. A tuple with its fields out of order
-    has no tuple type. *)
+    has no tuple type. A buffer has no type whose bound is a size
+    variable. *)
 Example value_has_type_examples :
-  value_has_type (VList [example_listing]) example_listings_type = true
-  /\ value_has_type VNone (TOptional TNever) = true
-  /\ value_has_type (VSome (VBool true)) (TOptional TNever) = false
-  /\ value_has_type (VErr (VUInt {| rval := 1%Z; rwf := eq_refl |}))
+  value_has_typeb (VList [example_listing]) example_listings_type = true
+  /\ value_has_typeb VNone (TOptional TNever) = true
+  /\ value_has_typeb (VSome (VBool true)) (TOptional TNever) = false
+  /\ value_has_typeb (VErr (VUInt {| rval := 1%Z; rwf := eq_refl |}))
        (TResponse TBool TNever) = false
-  /\ value_has_type (VBuff [Byte.x01; Byte.x02; Byte.x03]) (TBuff (SLit 2))
+  /\ value_has_typeb (VBuff [Byte.x01; Byte.x02; Byte.x03]) (TBuff (SLit 2))
      = false
-  /\ value_has_type
+  /\ value_has_typeb
        (VTuple [("b"%string, VBool true); ("a"%string, VBool true)])
-       (TTuple [("a"%string, TBool); ("b"%string, TBool)]) = false.
+       (TTuple [("a"%string, TBool); ("b"%string, TBool)]) = false
+  /\ value_has_typeb (VBuff []) (TBuff (SVar "N")) = false.
 Proof. repeat split. Qed.

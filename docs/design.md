@@ -287,11 +287,18 @@ specific to them.
   violation is an error to report (a repeated tuple field, C15) is a
   predicate instead, since the checker must be able to see the invalid
   input.
-- **Predicates are boolean functions.** `storable`, `sorted_tuples`,
-  `value_has_type` and the like return `bool`, so they compute, and
-  examples are checked by `reflexivity`. A `b` suffix marks the boolean
-  version of a relation that also has a `Prop` form (`ty_eqb`), with a
-  lemma linking the two (`ty_eqb_eq`).
+- **Predicates are boolean functions.** `storable`, `sorted_tuples`
+  and the like return `bool`, so they compute, and examples are checked
+  by `reflexivity`. A `b` suffix marks the boolean version of a relation
+  that also has a `Prop` form (`ty_eqb`), with a lemma linking the two
+  (`ty_eqb_eq`).
+- **Rules are relations.** A notion the spec defines by rules
+  (subtyping, a value of a type) is an inductive relation with one
+  constructor per rule, and no answer outside them: a size rule stated
+  for numerals has no case for a size variable. A boolean function
+  (`value_has_typeb`) decides it, proved equivalent (`_spec`). Its
+  answers where no rule applies follow from the relation; they are not
+  chosen to make a function total.
 - **Decisions end with `Defined`.** A decision such as
   `ty_eq_dec : {s = t} + {s <> t}` is a function that later code branches
   on. Ending it with `Qed` would make it opaque, and an

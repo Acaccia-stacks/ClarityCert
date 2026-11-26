@@ -20,7 +20,7 @@ they will cover. Written so far:
 | `Syntax/Lexical.v` | Contract names; the `string-ascii` character set and Unicode scalar values |
 | `Syntax/Principals.v` | Standard and contract principals, contract and trait identifiers, with their rules built in; decidable equality |
 | `Syntax/Types.v` | Sizes; the type grammar with its induction principle; decidable equality on types; sequence kinds and element types; structural predicates (variables, traits, contract literals, sorted tuple fields); storable and interface types; static reference kinds; interface function kinds; trait definitions |
-| `Syntax/Values.v` | 128-bit integers; string characters; values with their induction principle; values of a type |
+| `Syntax/Values.v` | 128-bit integers; string characters; values with their induction principle; values of a type, as a relation with its decision procedure |
 | `Syntax/Ast.v` | The abstract syntax of Part S of the grammar: source types; literals; expressions with their induction principle; definitions; contracts |
 | `Typing/Elaborate.v` | Deployer-relative contracts; the values of literals |
 | `Typing/Subtyping.v` | Sub-traits and equivalent traits; the subtyping relation as the spec defines it |
