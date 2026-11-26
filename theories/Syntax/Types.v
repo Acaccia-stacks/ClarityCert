@@ -591,3 +591,54 @@ Example ref_kind_examples :
   /\ ref_kind_tys (REvent (TBuff (SLit 4))) = [TBuff (SLit 4)]
   /\ existsb has_var (ref_kind_tys (RFunction [TVar "T"] TBool)) = true.
 Proof. repeat split. Qed.
+
+(** ** Interface function kinds
+
+    The functions of a contract's interface, those another contract can
+    call, are [public] or [read-only]: the interface records this kind
+    per function (chain ABI 4.1), and a trait per function it requires
+    (spec 2.4.1; value layer 5.2). A trait signature writes it
+    [read-only] or leaves it implicit for [public]; a sub-trait has the
+    same kind for each function (2.3.2). Private functions and macros
+    are not in the interface, so they have no such kind. It is an
+    inductive rather than a flag, so that a new kind is a new
+    constructor. *)
+
+Inductive interface_fn_kind :=
+| IfPublic
+| IfReadOnly.
+
+Lemma interface_fn_kind_eq_dec (k k' : interface_fn_kind) :
+  {k = k'} + {k <> k'}.
+Proof. decide equality. Defined.
+
+(** ** Trait definitions
+
+    A trait is a named set of function signatures: per function, a name,
+    a kind, parameter types and a result type (value layer 5.2; spec
+    2.4.1). A trait type [(trait X)] holds only the trait's name; which
+    functions [X] requires is in its definition, a [define-trait] of
+    this contract or the defining contract's [abi.types] (value layer
+    5.2).
+
+    [trait_defs] is the environment of traits the checker knows: for each
+    trait identifier, its functions, or [None] for a trait no contract
+    defines. Elaboration builds it from the contract's [define-trait]s,
+    and the host provides the definitions of other contracts
+    ([Host.Abi]). Subtyping, typing and the static checks read it. *)
+
+Record fn_sig := {
+  fs_name : string;
+  fs_kind : interface_fn_kind;
+  fs_params : list ty;
+  fs_result : ty;
+}.
+
+Lemma fn_sig_eq_dec (s s' : fn_sig) : {s = s'} + {s <> s'}.
+Proof.
+  decide equality;
+    solve [apply ty_eq_dec | apply (list_eq_dec ty_eq_dec)
+          | apply interface_fn_kind_eq_dec | apply string_dec].
+Defined.
+
+Definition trait_defs : Type := trait_id -> option (list fn_sig).

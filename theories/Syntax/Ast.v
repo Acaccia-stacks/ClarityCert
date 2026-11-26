@@ -483,7 +483,9 @@ Example expr_examples : list expr :=
       a rest parameter [(xs T ...)] (2.6.5), at most one: a macro has
       none, so it has no field for one.
     A trait signature names its function with any identifier (S.2):
-    the trait may describe a contract written in another language.
+    the trait may describe a contract written in another language. Its
+    kind is [IfReadOnly] when it is marked [read-only], [IfPublic]
+    otherwise.
     A definition holds no definition, so [definition] is not recursive
     and its generated induction principle is enough.
 
@@ -493,9 +495,9 @@ Example expr_examples : list expr :=
 
 Record trait_signature := {
   ts_name : string;
+  ts_kind : interface_fn_kind;
   ts_params : list src_ty;
   ts_result : src_ty;
-  ts_read_only : bool;
 }.
 
 Inductive definition :=
