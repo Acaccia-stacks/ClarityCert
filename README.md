@@ -19,12 +19,13 @@ they will cover. Written so far:
 | `Common/Limits.v` | Language limits (2.8) |
 | `Syntax/Lexical.v` | Contract names; the `string-ascii` character set and Unicode scalar values |
 | `Syntax/Principals.v` | Standard and contract principals, contract and trait identifiers, with their rules built in; decidable equality |
-| `Syntax/Types.v` | Sizes; the type grammar with its induction principle; decidable equality on types; sequence kinds and element types; structural predicates (variables, traits, contract literals, sorted tuple fields); storable and interface types; static reference kinds |
+| `Syntax/Types.v` | Sizes; the type grammar with its induction principle; decidable equality on types; sequence kinds and element types; structural predicates (variables, traits, contract literals, sorted tuple fields); storable and interface types; static reference kinds; interface function kinds; trait definitions |
 | `Syntax/Values.v` | 128-bit integers; string characters; values with their induction principle; values of a type |
 | `Syntax/Ast.v` | The abstract syntax of Part S of the grammar: source types; literals; expressions with their induction principle; definitions; contracts |
 | `Typing/Elaborate.v` | Deployer-relative contracts; the values of literals |
+| `Typing/Subtyping.v` | Sub-traits and equivalent traits |
 
-Next: the lexer and parser, or subtyping. The type depth function
+Next: the rest of subtyping, then the join. The type depth function
 waits on clarity-vision#60. No metatheorem is stated yet.
 
 Open spec findings are listed in `docs/findings.md`.
