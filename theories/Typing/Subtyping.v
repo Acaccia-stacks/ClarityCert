@@ -189,3 +189,204 @@ Proof.
   - apply ST_list; [lia | apply ST_never].
   - apply ST_contract_principal.
 Qed.
+
+(** ** Deciding subtyping
+
+    [subtypeb] decides [subtype]: it is [true] when the two types are
+    equal (reflexivity), or when one rule applies at the head with its
+    premises decided recursively. It has no transitivity case: the
+    rules compose, so a chain of steps is always one step
+    ([subtypeb_trans]). Where no rule applies, a size variable included,
+    the answer is [false], as [subtypeb_spec] proves it must be.
+
+    Transitivity through a trait needs one fact from the host: a
+    contract that conforms to [X] conforms to every sub-trait [Y] of
+    [X] ([conforms_sub_trait]). It holds of the conformance rule of
+    value layer 5.2: [Y]'s functions are among [X]'s, with identical
+    signatures. Only completeness depends on it.
+
+    [fields_forall2b R] compares two field lists with [R], names equal
+    and in order. It takes [R] as a parameter so that the tuple case of
+    [subtypeb] has a name in proofs. *)
+
+Definition fields_forall2b (R : ty -> ty -> bool) :=
+  fix go (fs gs : list (string * ty)) : bool :=
+    match fs, gs with
+    | [], [] => true
+    | (x, s) :: fs', (y, t) :: gs' => String.eqb x y && R s t && go fs' gs'
+    | _, _ => false
+    end.
+
+(** Field lists compose when their types do. *)
+Lemma fields_forall2b_trans (R : ty -> ty -> bool) fs :
+  Forall (fun f => forall t u,
+            R (snd f) t = true -> R t u = true -> R (snd f) u = true) fs ->
+  forall gs hs, fields_forall2b R fs gs = true ->
+                fields_forall2b R gs hs = true ->
+                fields_forall2b R fs hs = true.
+Proof.
+  induction 1 as [| [x s] fs Hs _ IH];
+    intros [| [y t] gs] [| [z u] hs]; simpl; try discriminate; auto.
+  intros H1 H2.
+  apply andb_prop in H1 as [H1 Hr1]. apply andb_prop in H1 as [Hxy Hst].
+  apply andb_prop in H2 as [H2 Hr2]. apply andb_prop in H2 as [Hyz Htu].
+  apply String.eqb_eq in Hxy as ->. apply String.eqb_eq in Hyz as ->.
+  simpl in Hs. rewrite String.eqb_refl, (Hs t u Hst Htu). simpl.
+  eapply IH; eassumption.
+Qed.
+
+Section SubtypeB.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+
+  Fixpoint subtypeb (s t : ty) {struct s} : bool :=
+    ty_eqb s t ||
+    match s, t with
+    | TNever, _ => true
+    | TBuff (SLit n), TBuff (SLit m)
+    | TAscii (SLit n), TAscii (SLit m)
+    | TUtf8 (SLit n), TUtf8 (SLit m) => (n <=? m)%N
+    | TList (SLit n) s', TList (SLit m) t' => (n <=? m)%N && subtypeb s' t'
+    | TOptional s', TOptional t' => subtypeb s' t'
+    | TResponse s1 s2, TResponse t1 t2 => subtypeb s1 t1 && subtypeb s2 t2
+    | TTuple fs, TTuple gs => fields_forall2b subtypeb fs gs
+    | TContract c, TTrait x => conforms c x
+    | TContract _, TPrincipal | TTrait _, TPrincipal => true
+    | TTrait x, TTrait y => sub_trait defs x y
+    | _, _ => false
+    end.
+
+  Lemma subtypeb_refl (t : ty) : subtypeb t t = true.
+  Proof. destruct t; cbn [subtypeb]; now rewrite ty_eqb_refl. Qed.
+
+  Lemma subtypeb_sound (s : ty) :
+    forall t, subtypeb s t = true -> subtype defs conforms s t.
+  Proof.
+    induction s as [| | | | | n | n | n | n s IH | s IH | s1 s2 IH1 IH2
+                    | fs IH | x | c | x];
+      intros t H; cbn [subtypeb] in H; apply orb_true_iff in H as [H | H];
+      (* Equal types: reflexivity. *)
+      try (apply ty_eqb_true in H as <-; apply ST_refl);
+      (* Otherwise one rule, chosen by both heads; a size bound selects
+         a rule only when it is a numeral. *)
+      destruct t; repeat match goal with n : size |- _ => destruct n end;
+      try discriminate.
+    (* The rule, by the shape of the goal. [constructor] is not used:
+       it would pick transitivity, which applies to every goal. *)
+    all: lazymatch goal with
+         | |- subtype _ _ TNever _ => apply ST_never
+         | |- subtype _ _ (TBuff _) _ => apply ST_buff, N.leb_le, H
+         | |- subtype _ _ (TAscii _) _ => apply ST_ascii, N.leb_le, H
+         | |- subtype _ _ (TUtf8 _) _ => apply ST_utf8, N.leb_le, H
+         | |- subtype _ _ (TList _ _) _ =>
+             apply andb_prop in H as [Hn H];
+             apply ST_list; [now apply N.leb_le | now apply IH]
+         | |- subtype _ _ (TOptional _) _ => apply ST_optional; now apply IH
+         | |- subtype _ _ (TResponse _ _) _ =>
+             apply andb_prop in H as [H1 H2];
+             apply ST_response; [now apply IH1 | now apply IH2]
+         | |- subtype _ _ (TTuple _) (TTuple ?gs) =>
+             (* Field by field, with equal names. *)
+             apply ST_tuple; revert gs H;
+             induction IH as [| [x s] fs' Hs _ IHfs];
+             intros [| [y t] gs] H; try discriminate;
+             [ apply FS_nil
+             | cbn [fields_forall2b] in H;
+               apply andb_prop in H as [H Hrest];
+               apply andb_prop in H as [Hxy Hst];
+               apply String.eqb_eq in Hxy as ->;
+               apply FS_cons; [apply Hs, Hst | apply IHfs, Hrest] ]
+         | |- subtype _ _ (TContract _) (TTrait _) => now apply ST_contract_trait
+         | |- subtype _ _ (TContract _) TPrincipal => apply ST_contract_principal
+         | |- subtype _ _ (TTrait _) (TTrait _) => now apply ST_trait_trait
+         | |- subtype _ _ (TTrait _) TPrincipal => apply ST_trait_principal
+         end.
+  Qed.
+
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+
+  Lemma subtypeb_trans (s : ty) :
+    forall t u, subtypeb s t = true -> subtypeb t u = true ->
+                subtypeb s u = true.
+  Proof.
+    induction s as [| | | | | n | n | n | n s IH | s IH | s1 s2 IH1 IH2
+                    | fs IH | x | c | x];
+      intros t u Hst Htu.
+    (* If [s = t] or [t = u], one of the hypotheses is the goal. *)
+    all: lazymatch type of Hst with
+         | subtypeb ?s0 _ = true => destruct (ty_eqb s0 t) eqn:Est
+         end; [apply ty_eqb_true in Est as <-; exact Htu |].
+    all: destruct (ty_eqb t u) eqn:Etu;
+      [apply ty_eqb_true in Etu as <-; exact Hst |].
+    (* Otherwise both steps are rules; so is their composition. *)
+    all: cbn [subtypeb] in Hst |- *; rewrite Est, orb_false_l in Hst;
+      apply orb_true_iff; right.
+    (* The rule of the first step, by the head of [t]. *)
+    all: destruct t; repeat match goal with n : size |- _ => destruct n end;
+      try discriminate.
+    (* The rule of the second step, by the head of [u]. *)
+    all: cbn [subtypeb] in Htu; rewrite Etu, orb_false_l in Htu;
+      destruct u; repeat match goal with n : size |- _ => destruct n end;
+      try discriminate; try reflexivity.
+    (* Compose: bounds by [lia], components by induction, tuples field
+       by field, traits by [sub_trait_trans] and [conforms_sub_trait]. *)
+    all: repeat match goal with H : _ && _ = true |- _ =>
+                  apply andb_prop in H as [? ?] end;
+      try (apply andb_true_intro; split);
+      try (rewrite N.leb_le in *; lia);
+      first [ eapply IH; eassumption
+            | eapply IH1; eassumption
+            | eapply IH2; eassumption
+            | eapply fields_forall2b_trans; eassumption
+            | eapply sub_trait_trans; eassumption
+            | eapply conforms_sub_trait; eassumption ].
+  Qed.
+
+  Lemma subtypeb_complete (s t : ty) :
+    subtype defs conforms s t -> subtypeb s t = true.
+  Proof.
+    (* By the joint induction principle; a list of fields decides to
+       [fields_forall2b]. *)
+    revert s t.
+    apply (subtype_mut defs conforms
+             (fun s t _ => subtypeb s t = true)
+             (fun fs gs _ => fields_forall2b subtypeb fs gs = true));
+      intros.
+    (* Reflexivity and transitivity. *)
+    1: apply subtypeb_refl.
+    1: eapply subtypeb_trans; eassumption.
+    (* One rule: its premises decide to [true]. *)
+    all: cbn [subtypeb fields_forall2b]; rewrite ?String.eqb_refl;
+      repeat match goal with H : _ = true |- _ => rewrite H; clear H end;
+      rewrite ?orb_true_r; try reflexivity.
+    (* The size bounds. *)
+    all: apply orb_true_iff; right; rewrite ?andb_true_r; now apply N.leb_le.
+  Qed.
+
+  Lemma subtypeb_spec (s t : ty) :
+    subtypeb s t = true <-> subtype defs conforms s t.
+  Proof. split; [apply subtypeb_sound | apply subtypeb_complete]. Qed.
+
+End SubtypeB.
+
+(** With no conformance, which [conforms_sub_trait] admits: [(buff 32)]
+    is not below [(buff 20)]; [(list N int)] is below itself, but
+    [(list N never)] is not below [(list N int)], since no size rule
+    applies to a size variable. *)
+Example subtypeb_examples (defs : trait_defs) :
+  let none_conform := fun (_ : contract_id) (_ : trait_id) => false in
+  ~ subtype defs none_conform (TBuff (SLit 32)) (TBuff (SLit 20))
+  /\ subtype defs none_conform (TList (SVar "N") TInt) (TList (SVar "N") TInt)
+  /\ ~ subtype defs none_conform
+         (TList (SVar "N") TNever) (TList (SVar "N") TInt).
+Proof.
+  intros none_conform.
+  assert (Hc : forall c x y, none_conform c x = true ->
+                 sub_trait defs x y = true -> none_conform c y = true)
+    by discriminate.
+  repeat split.
+  - intros H. apply (subtypeb_complete _ _ Hc) in H. discriminate.
+  - apply ST_refl.
+  - intros H. apply (subtypeb_complete _ _ Hc) in H. discriminate.
+Qed.
