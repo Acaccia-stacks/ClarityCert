@@ -704,3 +704,196 @@ Section JoinExamples.
       unfold tr, ex_trait in Ha. congruence.
   Qed.
 End JoinExamples.
+
+(** ** Computing the join
+
+    [join ts] computes the join of [ts], [None] when it is undefined.
+    It follows the rules of [is_join]: drop [never]; if nothing is left,
+    [never]; otherwise the shape of the first member selects the rule,
+    every member must have that shape, and the components are joined
+    recursively.
+
+    The recursion is on the components of all the members at once (the
+    element types of every list in the set, for instance), which are not
+    subterms of one type, so it is not structural. [join_depth d]
+    recurses on a number [d] instead, one level of the types per call,
+    and [join] calls it with one more than the height of the tallest
+    member ([max_height]): enough for the recursion to reach the
+    leaves, as the equivalence with [is_join] will show. The depth is
+    internal: [join] takes the set alone.
+
+    The principal-like case lists the candidates, the members every
+    member is a subtype of ([subtypeb]): the join is the candidate if
+    there is exactly one, up to repetition, and [principal] otherwise. *)
+
+(** The height of a type: [0] for a type with no component. *)
+Fixpoint ty_height (t : ty) : nat :=
+  match t with
+  | TList _ u | TOptional u => S (ty_height u)
+  | TResponse a b => S (Nat.max (ty_height a) (ty_height b))
+  | TTuple fs =>
+      S ((fix fields_height (fs : list (string * ty)) : nat :=
+            match fs with
+            | [] => 0
+            | (_, u) :: rest => Nat.max (ty_height u) (fields_height rest)
+            end) fs)
+  | _ => 0
+  end.
+
+Definition max_height (ts : list ty) : nat :=
+  fold_right (fun t h => Nat.max (ty_height t) h) 0 ts.
+
+(** [f] succeeds on every element: the list of its results. *)
+Fixpoint all_some {A B} (f : A -> option B) (l : list A) : option (list B) :=
+  match l with
+  | [] => Some []
+  | a :: l' =>
+      match f a, all_some f l' with
+      | Some b, Some bs => Some (b :: bs)
+      | _, _ => None
+      end
+  end.
+
+(** The parts of a type of each shape, [None] for another shape. *)
+Definition as_buff (t : ty) : option N :=
+  match t with TBuff (SLit n) => Some n | _ => None end.
+Definition as_ascii (t : ty) : option N :=
+  match t with TAscii (SLit n) => Some n | _ => None end.
+Definition as_utf8 (t : ty) : option N :=
+  match t with TUtf8 (SLit n) => Some n | _ => None end.
+Definition as_list (t : ty) : option (N * ty) :=
+  match t with TList (SLit n) u => Some (n, u) | _ => None end.
+Definition as_optional (t : ty) : option ty :=
+  match t with TOptional u => Some u | _ => None end.
+Definition as_response (t : ty) : option (ty * ty) :=
+  match t with TResponse a b => Some (a, b) | _ => None end.
+Definition as_tuple (t : ty) : option (list (string * ty)) :=
+  match t with TTuple fs => Some fs | _ => None end.
+
+(** The first field of a field list, if it is named [x]: its type and
+    the remaining fields. *)
+Definition as_field (x : string) (fs : list (string * ty))
+    : option (ty * list (string * ty)) :=
+  match fs with
+  | (y, u) :: rest => if String.eqb x y then Some (u, rest) else None
+  | [] => None
+  end.
+
+Definition is_nil {A} (l : list A) : bool :=
+  match l with [] => true | _ => false end.
+
+Section JoinFn.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+
+  Fixpoint join_depth (d : nat) (ts : list ty) : option ty :=
+    match d with
+    | O => None
+    | S d' =>
+        match ts with
+        | [] => None
+        | _ =>
+            match drop_never ts with
+            | [] => Some TNever
+            | (r :: _) as rs =>
+                match r with
+                | TInt => if forallb (ty_eqb TInt) rs then Some TInt else None
+                | TUInt => if forallb (ty_eqb TUInt) rs then Some TUInt else None
+                | TBool => if forallb (ty_eqb TBool) rs then Some TBool else None
+                | TBuff _ =>
+                    option_map (fun ns => TBuff (SLit (max_bound ns)))
+                      (all_some as_buff rs)
+                | TAscii _ =>
+                    option_map (fun ns => TAscii (SLit (max_bound ns)))
+                      (all_some as_ascii rs)
+                | TUtf8 _ =>
+                    option_map (fun ns => TUtf8 (SLit (max_bound ns)))
+                      (all_some as_utf8 rs)
+                | TList _ _ =>
+                    match all_some as_list rs with
+                    | Some ps =>
+                        option_map (TList (SLit (max_bound (map fst ps))))
+                          (join_depth d' (map snd ps))
+                    | None => None
+                    end
+                | TOptional _ =>
+                    match all_some as_optional rs with
+                    | Some us => option_map TOptional (join_depth d' us)
+                    | None => None
+                    end
+                | TResponse _ _ =>
+                    match all_some as_response rs with
+                    | Some ps =>
+                        match join_depth d' (map fst ps),
+                              join_depth d' (map snd ps) with
+                        | Some a, Some b => Some (TResponse a b)
+                        | _, _ => None
+                        end
+                    | None => None
+                    end
+                | TTuple fs0 =>
+                    match all_some as_tuple rs with
+                    | Some fss =>
+                        (* Field by field, following the first member's
+                           names. *)
+                        option_map TTuple
+                          ((fix fields (spine : list (string * ty))
+                                (fss : list (list (string * ty)))
+                                : option (list (string * ty)) :=
+                              match spine with
+                              | [] => if forallb is_nil fss then Some [] else None
+                              | (x, _) :: spine' =>
+                                  match all_some (as_field x) fss with
+                                  | Some ps =>
+                                      match join_depth d' (map fst ps),
+                                            fields spine' (map snd ps) with
+                                      | Some u, Some gs => Some ((x, u) :: gs)
+                                      | _, _ => None
+                                      end
+                                  | None => None
+                                  end
+                              end) fs0 fss)
+                    | None => None
+                    end
+                | TPrincipal | TContract _ | TTrait _ =>
+                    if forallb principal_like rs then
+                      match filter (fun m => forallb (fun x =>
+                                      subtypeb defs conforms x m) rs) rs with
+                      | c :: cs =>
+                          if forallb (ty_eqb c) cs then Some c else Some TPrincipal
+                      | [] => Some TPrincipal
+                      end
+                    else None
+                | _ => None
+                end
+            end
+        end
+    end.
+
+  Definition join (ts : list ty) : option ty :=
+    join_depth (S (max_height ts)) ts.
+
+End JoinFn.
+
+(** The joins of 2.3.2, computed: the four of [join_examples]; adding
+    [r], which requires a subset of the functions of [a] and [b], makes
+    the join of [a] and [b] more specific, in any order; the empty set
+    and [{int, uint}] have no join. *)
+Section JoinFnExamples.
+Local Open Scope string_scope.
+
+Example join_fn_examples :
+  let j := join ex_trait_defs (fun _ _ => false) in
+  let tr (name : string) := TTrait (ex_trait name) in
+  j [TResponse TInt TNever; TResponse TNever TUInt] = Some (TResponse TInt TUInt)
+  /\ j [TList (SLit 0) TNever; TList (SLit 1) TInt] = Some (TList (SLit 1) TInt)
+  /\ j [tr "p"; tr "q"; tr "r"] = Some (tr "r")
+  /\ j [tr "p"; tr "r"; tr "q"] = Some (tr "r")
+  /\ j [tr "a"; tr "b"] = Some TPrincipal
+  /\ j [tr "a"; tr "b"; tr "r"] = Some (tr "r")
+  /\ j [tr "a"; tr "r"; tr "b"] = Some (tr "r")
+  /\ j [] = None
+  /\ j [TInt; TUInt] = None.
+Proof. vm_compute. repeat split. Qed.
+
+End JoinFnExamples.
