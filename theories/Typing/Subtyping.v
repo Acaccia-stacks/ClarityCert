@@ -80,29 +80,29 @@ Qed.
     and [h], [r] requires only [f]; [a] and [b] both require [f] and
     [g]. [p] and [q] are sub-traits of [r] and not of each other; [a]
     and [b] are equivalent. *)
-Section TraitExamples.
-  Let sig (name : string) : fn_sig :=
-    {| fs_name := name; fs_kind := IfPublic; fs_params := [];
-       fs_result := TResponse TBool TUInt |}.
-  Let trait (name : string) : trait_id :=
-    {| ti_contract := example_contract; ti_name := name |}.
-  Let defs : trait_defs := fun x =>
-    match ti_name x with
-    | "p" | "a" | "b" => Some [sig "f"; sig "g"]
-    | "q" => Some [sig "f"; sig "h"]
-    | "r" => Some [sig "f"]
-    | _ => None
-    end%string.
+#[local] Definition ex_sig (name : string) : fn_sig :=
+  {| fs_name := name; fs_kind := IfPublic; fs_params := [];
+     fs_result := TResponse TBool TUInt |}.
 
-  Example trait_examples :
-    sub_trait defs (trait "p") (trait "r") = true
-    /\ sub_trait defs (trait "q") (trait "r") = true
-    /\ sub_trait defs (trait "p") (trait "q") = false
-    /\ sub_trait defs (trait "r") (trait "p") = false
-    /\ equivalent_traits defs (trait "a") (trait "b") = true
-    /\ sub_trait defs (trait "z") (trait "z") = false.
-  Proof. repeat split. Qed.
-End TraitExamples.
+#[local] Definition ex_trait (name : string) : trait_id :=
+  {| ti_contract := example_contract; ti_name := name |}.
+
+#[local] Definition ex_trait_defs : trait_defs := fun x =>
+  match ti_name x with
+  | "p" | "a" | "b" => Some [ex_sig "f"; ex_sig "g"]
+  | "q" => Some [ex_sig "f"; ex_sig "h"]
+  | "r" => Some [ex_sig "f"]
+  | _ => None
+  end%string.
+
+Example trait_examples :
+  sub_trait ex_trait_defs (ex_trait "p") (ex_trait "r") = true
+  /\ sub_trait ex_trait_defs (ex_trait "q") (ex_trait "r") = true
+  /\ sub_trait ex_trait_defs (ex_trait "p") (ex_trait "q") = false
+  /\ sub_trait ex_trait_defs (ex_trait "r") (ex_trait "p") = false
+  /\ equivalent_traits ex_trait_defs (ex_trait "a") (ex_trait "b") = true
+  /\ sub_trait ex_trait_defs (ex_trait "z") (ex_trait "z") = false.
+Proof. repeat split. Qed.
 
 (** ** The subtyping relation
 
@@ -390,3 +390,317 @@ Proof.
   - apply ST_refl.
   - intros H. apply (subtypeb_complete _ _ Hc) in H. discriminate.
 Qed.
+
+(** ** The join
+
+    The join of a set of types, [lub(T1, ..., Tn)] (spec 2.3.2), taken
+    over the whole set rather than as a pairwise fold; [lub(S, T)] is
+    the set of two. The set is never empty: [(list)] has its own type
+    (2.5.6). [is_join ts t] states the rules as a relation, the
+    reference definition:
+    - [never] is absorbed ([lub(never, T) = T]): the join is that of the
+      members other than [never] ([drop_never]), or [never] when every
+      member is [never];
+    - members of the same shape join pointwise: the larger bound
+      ([max_bound]), the join of the components, the same field names
+      in the same order for tuples ([fields_join]);
+    - among principal-like types ([principal], contract literals,
+      traits), the join is the member that every member is a subtype
+      of, when there is exactly one ([upper_member]); otherwise, with
+      none or with two distinct equivalent traits, it is [principal];
+    - with members of different shapes, no rule applies: the join is
+      undefined, a type error where one is required.
+    As for subtyping, the size rules take numerals: the join compares
+    closed types, the argument types of an instance (2.6.2).
+
+    [join_shape] states the rules on a non-empty set with no [never],
+    and [fields_join] the join of a set of field lists, position by
+    position; the three relations are mutually inductive.
+
+    The join is not a least upper bound: two distinct equivalent traits
+    are each an upper bound of the set of both, and the join is
+    [principal]. It is an upper bound ([join_upper_bound]). *)
+
+Definition is_never (t : ty) : bool :=
+  match t with TNever => true | _ => false end.
+
+Definition drop_never (ts : list ty) : list ty :=
+  filter (fun t => negb (is_never t)) ts.
+
+Definition max_bound (ns : list N) : N := fold_right N.max 0%N ns.
+
+Definition principal_like (t : ty) : bool :=
+  match t with
+  | TPrincipal | TContract _ | TTrait _ => true
+  | _ => false
+  end.
+
+Section Join.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+
+  (** [m] is a member of [ts] that every member is a subtype of. *)
+  Definition upper_member (ts : list ty) (m : ty) : Prop :=
+    In m ts /\ Forall (fun x => subtype defs conforms x m) ts.
+
+  (** *** How to read the three relations
+
+      [is_join ts t] reads "[t] is the join of the set [ts]". Each
+      constructor is an inference rule: if its premises (before the last
+      arrow) hold, its conclusion (after it) holds. A join exists only
+      when a derivation can be built from these rules; when no rule
+      fits, there is none, and the join is undefined.
+
+      - [is_join ts t] is the entry point, and handles [never];
+      - [join_shape ts t] is the same on a non-empty set with no
+        [never], with one rule per shape;
+      - [fields_join fss gs] reads "[gs] is the join of the field lists
+        [fss], position by position".
+      They are mutually inductive because the premises of each call the
+      others: the rule for lists needs the join of the element types.
+
+      In [join_shape], read the conclusion first: its first argument is
+      the set the rule accepts. A set written [map f ps] is one whose
+      every member has the shape [f p], for some list [ps] of the
+      members' parts. That is how a rule says "every member is a list"
+      without a separate premise. *)
+
+  Inductive is_join : list ty -> ty -> Prop :=
+  (* A non-empty set of [never] joins to [never]. *)
+  | J_never ts :
+      ts <> [] -> Forall (fun t => t = TNever) ts -> is_join ts TNever
+  (* Otherwise drop the [never] members, and the join is that of the
+     rest: [lub(never, T) = T]. *)
+  | J_shape ts t : join_shape (drop_never ts) t -> is_join ts t
+
+  with join_shape : list ty -> ty -> Prop :=
+  (* A set of [int] joins to [int]; the same for [uint] and [bool]. *)
+  | JS_int ts : ts <> [] -> Forall (fun t => t = TInt) ts -> join_shape ts TInt
+  | JS_uint ts :
+      ts <> [] -> Forall (fun t => t = TUInt) ts -> join_shape ts TUInt
+  | JS_bool ts :
+      ts <> [] -> Forall (fun t => t = TBool) ts -> join_shape ts TBool
+  (* A set of buffers with numeral bounds [ns] joins to the buffer with
+     the largest bound; the same for the two string types. *)
+  | JS_buff ns :
+      ns <> [] ->
+      join_shape (map (fun n => TBuff (SLit n)) ns) (TBuff (SLit (max_bound ns)))
+  | JS_ascii ns :
+      ns <> [] ->
+      join_shape (map (fun n => TAscii (SLit n)) ns)
+        (TAscii (SLit (max_bound ns)))
+  | JS_utf8 ns :
+      ns <> [] ->
+      join_shape (map (fun n => TUtf8 (SLit n)) ns) (TUtf8 (SLit (max_bound ns)))
+  (* Each member is a list, given by a pair [p]: its bound [fst p] and
+     its element type [snd p]. If the element types join to [e], the set
+     joins to the list with the largest bound and element type [e]. *)
+  | JS_list (ps : list (N * ty)) e :
+      ps <> [] -> is_join (map snd ps) e ->
+      join_shape (map (fun p => TList (SLit (fst p)) (snd p)) ps)
+        (TList (SLit (max_bound (map fst ps))) e)
+  (* Optionals join to the optional of the join of their contents. *)
+  | JS_optional ts e :
+      ts <> [] -> is_join ts e -> join_shape (map TOptional ts) (TOptional e)
+  (* Responses, each a pair [p] of its [ok] and [err] types, join to the
+     response of the two joins. *)
+  | JS_response (ps : list (ty * ty)) a b :
+      ps <> [] -> is_join (map fst ps) a -> is_join (map snd ps) b ->
+      join_shape (map (fun p => TResponse (fst p) (snd p)) ps) (TResponse a b)
+  (* Tuples, each given by its field list, join field by field. *)
+  | JS_tuple fss gs :
+      fss <> [] -> fields_join fss gs -> join_shape (map TTuple fss) (TTuple gs)
+  (* Principal-like members: if [m] is a member every member is a
+     subtype of, and the only one, the join is [m]. *)
+  | JS_member ts m :
+      Forall (fun t => principal_like t = true) ts -> upper_member ts m ->
+      (forall m', upper_member ts m' -> m' = m) -> join_shape ts m
+  (* Otherwise, with no such member or with two (distinct equivalent
+     traits), the join is [principal]. *)
+  | JS_principal ts :
+      ts <> [] -> Forall (fun t => principal_like t = true) ts ->
+      ~ (exists m, upper_member ts m /\ forall m', upper_member ts m' -> m' = m) ->
+      join_shape ts TPrincipal
+
+  with fields_join : list (list (string * ty)) -> list (string * ty) -> Prop :=
+  (* Every field list is empty: the joined list is empty. *)
+  | FJ_nil fss : Forall (fun fs => fs = []) fss -> fields_join fss []
+  (* Every field list starts with the same name [x], each given by a
+     pair [p]: its first field type [fst p] and its remaining fields
+     [snd p]. The first field types join to [u], and the remaining
+     fields join position by position to [gs]. *)
+  | FJ_cons x (ps : list (ty * list (string * ty))) u gs :
+      is_join (map fst ps) u -> fields_join (map snd ps) gs ->
+      fields_join (map (fun p => (x, fst p) :: snd p) ps) ((x, u) :: gs).
+
+End Join.
+
+Scheme is_join_mut := Induction for is_join Sort Prop
+  with join_shape_mut := Induction for join_shape Sort Prop
+  with fields_join_mut := Induction for fields_join Sort Prop.
+
+(** A property of every member other than [never] holds of every member
+    when it holds of [never]. *)
+Lemma Forall_drop_never (P : ty -> Prop) (ts : list ty) :
+  P TNever -> Forall P (drop_never ts) -> Forall P ts.
+Proof.
+  intros Hn H. induction ts as [| t ts IH]; [constructor |].
+  unfold drop_never in *; simpl in H.
+  destruct (is_never t) eqn:Ht; simpl in H.
+  - (* [t] is [never], dropped. *)
+    destruct t; try discriminate. constructor; auto.
+  - (* [t] is kept: its property is the head of [H]. *)
+    inversion H; subst. constructor; auto.
+Qed.
+
+Lemma max_bound_ge (n : N) (ns : list N) : In n ns -> (n <= max_bound ns)%N.
+Proof.
+  induction ns as [| m ns IH]; simpl; [contradiction |].
+  intros [-> | H]; [lia | specialize (IH H); lia].
+Qed.
+
+Lemma principal_like_principal defs conforms (t : ty) :
+  principal_like t = true -> subtype defs conforms t TPrincipal.
+Proof.
+  destruct t; try discriminate; intros _.
+  - apply ST_refl.
+  - apply ST_trait_principal.
+  - apply ST_contract_principal.
+Qed.
+
+(** Every member is a subtype of the join. *)
+Theorem join_upper_bound defs conforms (ts : list ty) (t : ty) :
+  is_join defs conforms ts t -> Forall (fun m => subtype defs conforms m t) ts.
+Proof.
+  revert ts t.
+  apply (is_join_mut defs conforms
+           (fun ts t _ => Forall (fun m => subtype defs conforms m t) ts)
+           (fun ts t _ => Forall (fun m => subtype defs conforms m t) ts)
+           (fun fss gs _ =>
+              Forall (fun fs => fields_subtype defs conforms fs gs) fss));
+    intros.
+  (* All [never]: [never] is below itself. *)
+  - eapply Forall_impl; [| eassumption]. intros m ->. apply ST_never.
+  (* [never] is below every type; the others by their join. *)
+  - apply Forall_drop_never; [apply ST_never | assumption].
+  (* [int], [uint], [bool]: every member is the join. *)
+  - eapply Forall_impl; [| eassumption]. intros m ->. apply ST_refl.
+  - eapply Forall_impl; [| eassumption]. intros m ->. apply ST_refl.
+  - eapply Forall_impl; [| eassumption]. intros m ->. apply ST_refl.
+  (* Buffers and strings: every bound is at most the largest. *)
+  - apply Forall_map, Forall_forall. intros m Hm.
+    apply ST_buff. now apply max_bound_ge.
+  - apply Forall_map, Forall_forall. intros m Hm.
+    apply ST_ascii. now apply max_bound_ge.
+  - apply Forall_map, Forall_forall. intros m Hm.
+    apply ST_utf8. now apply max_bound_ge.
+  (* Lists: the bound, and the element type by its join. *)
+  - apply Forall_map, Forall_forall. intros p Hp.
+    rewrite Forall_map, Forall_forall in H.
+    apply ST_list; [apply max_bound_ge, in_map, Hp | apply H, Hp].
+  (* Options and responses: the components by their joins. *)
+  - apply Forall_map. eapply Forall_impl; [| eassumption].
+    intros m Hm. now apply ST_optional.
+  - apply Forall_map, Forall_forall. intros p Hp.
+    rewrite Forall_map, Forall_forall in H, H0.
+    apply ST_response; [apply H, Hp | apply H0, Hp].
+  (* Tuples: field by field. *)
+  - apply Forall_map. eapply Forall_impl; [| eassumption].
+    intros fs Hfs. now apply ST_tuple.
+  (* Principal-like: the unique upper member, or [principal]. *)
+  - destruct u as [_ Hall]. exact Hall.
+  - eapply Forall_impl; [| eassumption].
+    intros m Hm. now apply principal_like_principal.
+  (* Field lists: empty, or a first field joined and the rest. *)
+  - eapply Forall_impl; [| eassumption]. intros fs ->. apply FS_nil.
+  - apply Forall_map, Forall_forall. intros p Hp.
+    rewrite Forall_map, Forall_forall in H, H0.
+    apply FS_cons; [apply H, Hp | apply H0, Hp].
+Qed.
+
+(** The joins of 2.3.2, with no conformance:
+    [lub((response int never), (response never uint))] is
+    [(response int uint)]; [lub((list 0 never), (list 1 int))] is
+    [(list 1 int)]; with [p], [q], [r] the traits of the sub-trait
+    examples, [(list x y z)] joins to [(trait r)]; two distinct
+    equivalent traits [a] and [b] join to [principal].
+
+    The second is this derivation, read from the bottom up: each line is
+    the conclusion of the rule named on its right, from the premises
+    above it.
+<<
+           JS_int: [int] is all int
+           ---------------------------- J_shape (drop_never [never; int] = [int])
+           is_join [never; int] int
+    ------------------------------------------------ JS_list, ps = [(0, never); (1, int)]
+    join_shape [list 0 never; list 1 int] (list 1 int)    max_bound [0; 1] = 1
+    ------------------------------------------------ J_shape (no member is never)
+    is_join [list 0 never; list 1 int] (list 1 int)
+>>
+    A set such as [{int, uint}] has no derivation: [JS_int] needs every
+    member to be [int], [JS_uint] every member to be [uint], and no
+    other rule's conclusion has a set of that shape. Its join is
+    undefined. *)
+Section JoinExamples.
+  Let none_conform := fun (_ : contract_id) (_ : trait_id) => false.
+  Let Hc : forall c x y, none_conform c x = true ->
+             sub_trait ex_trait_defs x y = true -> none_conform c y = true.
+  Proof. discriminate. Qed.
+  Let tr (name : string) : ty := TTrait (ex_trait name).
+
+  (** [t] is not a subtype of [u], by the decision procedure. *)
+  Let not_sub (t u : ty) :
+    subtypeb ex_trait_defs none_conform t u = false ->
+    ~ subtype ex_trait_defs none_conform t u.
+  Proof.
+    intros Hb H. apply (subtypeb_complete _ _ Hc) in H. congruence.
+  Qed.
+
+  Example join_examples :
+    is_join ex_trait_defs none_conform
+      [TResponse TInt TNever; TResponse TNever TUInt] (TResponse TInt TUInt)
+    /\ is_join ex_trait_defs none_conform
+         [TList (SLit 0) TNever; TList (SLit 1) TInt] (TList (SLit 1) TInt)
+    /\ is_join ex_trait_defs none_conform [tr "p"; tr "q"; tr "r"] (tr "r")
+    /\ is_join ex_trait_defs none_conform [tr "a"; tr "b"] TPrincipal.
+  Proof.
+    repeat split.
+    - apply J_shape.
+      apply (JS_response _ _ [(TInt, TNever); (TNever, TUInt)]);
+        [discriminate | |];
+        apply J_shape; cbn; [apply JS_int | apply JS_uint];
+        solve [discriminate | repeat constructor].
+    - apply J_shape.
+      apply (JS_list _ _ [(0%N, TNever); (1%N, TInt)]); [discriminate |].
+      apply J_shape; cbn. apply JS_int; [discriminate | repeat constructor].
+    - apply J_shape. cbn. apply JS_member.
+      + repeat constructor.
+      + split; [simpl; auto |].
+        apply Forall_cons; [apply ST_trait_trait; reflexivity |].
+        apply Forall_cons; [apply ST_trait_trait; reflexivity |].
+        apply Forall_cons; [apply ST_refl | apply Forall_nil].
+      + (* [p] and [q] are not upper members: neither is below the
+           other. *)
+        intros m' [Hin Hall]. simpl in Hin.
+        destruct Hin as [<- | [<- | [<- | []]]]; [| | reflexivity].
+        * inversion Hall as [| ? ? _ Hall']. inversion Hall' as [| ? ? Hqp _].
+          exfalso. revert Hqp. apply not_sub. vm_compute. reflexivity.
+        * inversion Hall as [| ? ? Hpq _].
+          exfalso. revert Hpq. apply not_sub. vm_compute. reflexivity.
+    - apply J_shape. cbn. apply JS_principal; [discriminate | repeat constructor |].
+      (* [a] and [b] are both upper members, and distinct. *)
+      intros [m [_ Huniq]].
+      assert (Ha : upper_member ex_trait_defs none_conform
+                     [tr "a"; tr "b"] (tr "a")).
+      { split; [simpl; auto |].
+        apply Forall_cons; [apply ST_refl |].
+        apply Forall_cons; [apply ST_trait_trait; reflexivity | apply Forall_nil]. }
+      assert (Hb : upper_member ex_trait_defs none_conform
+                     [tr "a"; tr "b"] (tr "b")).
+      { split; [simpl; auto |].
+        apply Forall_cons; [apply ST_trait_trait; reflexivity |].
+        apply Forall_cons; [apply ST_refl | apply Forall_nil]. }
+      apply Huniq in Ha, Hb. rewrite <- Hb in Ha.
+      unfold tr, ex_trait in Ha. congruence.
+  Qed.
+End JoinExamples.

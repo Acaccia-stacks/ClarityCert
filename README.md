@@ -23,9 +23,9 @@ they will cover. Written so far:
 | `Syntax/Values.v` | 128-bit integers; string characters; values with their induction principle; values of a type, as a relation with its decision procedure |
 | `Syntax/Ast.v` | The abstract syntax of Part S of the grammar: source types; literals; expressions with their induction principle; definitions; contracts |
 | `Typing/Elaborate.v` | Deployer-relative contracts; the values of literals |
-| `Typing/Subtyping.v` | Sub-traits and equivalent traits; the subtyping relation as the spec defines it, and its decision procedure |
+| `Typing/Subtyping.v` | Sub-traits and equivalent traits; the subtyping relation as the spec defines it, and its decision procedure; the join of a set of types as a relation, an upper bound |
 
-Next: the join and the meet relation. The type depth function
+Next: the join as a function, then the meet relation. The type depth function
 waits on clarity-vision#60. No metatheorem is stated yet.
 
 Open spec findings are listed in `docs/findings.md`.
