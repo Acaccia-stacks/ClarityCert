@@ -319,6 +319,12 @@ specific to them.
 - **Helpers stay local.** A definition or lemma used only to prove a
   module's own results is `#[local]`, so importers see only the public
   statement (`fields_sorted_nodup`, not `names_sorted_nodup`).
+- **Every hypothesis says why it is one.** A `Hypothesis` is a premise
+  of every result after it, so the comment right above it states what it
+  assumes, why it is assumed rather than proved there (typically, it is
+  a property of a parameter defined elsewhere), why it holds, and where
+  it will become a lemma (`conforms_sub_trait` in `Typing/Subtyping.v`).
+  A hypothesis repeated in another section points to the first one.
 - **Examples come from the spec.** Each section ends with an `Example`
   checked by computation, built from cases the spec states (the listings
   event of 3.10, the registry of 2.3.4), so a definition is pinned to
