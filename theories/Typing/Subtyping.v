@@ -303,6 +303,20 @@ Section SubtypeB.
          end.
   Qed.
 
+  (** A contract that conforms to [X] conforms to every sub-trait [Y] of
+      [X]. Transitivity needs it: the contract literal type of [c] is
+      below [(trait X)], which is below [(trait Y)], so it must be below
+      [(trait Y)] in one step, which is [conforms c Y].
+
+      It is a hypothesis because [conforms] is a parameter: conformance
+      is the rule of value layer 5.2 applied to [c]'s declared
+      signatures in [abi.types], which the host provides ([Host.Abi]).
+      Nothing here says what [conforms] computes, so nothing here can
+      prove this property of it. It holds of the rule of 5.2: [Y]'s
+      functions are among [X]'s, with identical signatures, so a
+      contract that has [X]'s has [Y]'s. Once [Host.Abi] defines
+      conformance, it becomes a lemma there, and these results apply
+      without the hypothesis. *)
   Hypothesis conforms_sub_trait : forall c x y,
     conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
 
@@ -540,8 +554,8 @@ Scheme is_join_mut := Induction for is_join Sort Prop
   with fields_join_mut := Induction for fields_join Sort Prop.
 
 (** A property of every member other than [never] holds of every member
-    when it holds of [never]. *)
-Lemma Forall_drop_never (P : ty -> Prop) (ts : list ty) :
+    when it holds of [never]: [never] can be put back. *)
+Lemma Forall_undrop_never (P : ty -> Prop) (ts : list ty) :
   P TNever -> Forall P (drop_never ts) -> Forall P ts.
 Proof.
   intros Hn H. induction ts as [| t ts IH]; [constructor |].
@@ -582,7 +596,7 @@ Proof.
   (* All [never]: [never] is below itself. *)
   - eapply Forall_impl; [| eassumption]. intros m ->. apply ST_never.
   (* [never] is below every type; the others by their join. *)
-  - apply Forall_drop_never; [apply ST_never | assumption].
+  - apply Forall_undrop_never; [apply ST_never | assumption].
   (* [int], [uint], [bool]: every member is the join. *)
   - eapply Forall_impl; [| eassumption]. intros m ->. apply ST_refl.
   - eapply Forall_impl; [| eassumption]. intros m ->. apply ST_refl.
@@ -719,24 +733,27 @@ End JoinExamples.
     recurses on a number [d] instead, one level of the types per call,
     and [join] calls it with one more than the height of the tallest
     member ([max_height]): enough for the recursion to reach the
-    leaves, as the equivalence with [is_join] will show. The depth is
-    internal: [join] takes the set alone.
+    leaves, as the equivalence with [is_join] shows ([join_spec]). The
+    depth is internal: [join] takes the set alone.
 
     The principal-like case lists the candidates, the members every
     member is a subtype of ([subtypeb]): the join is the candidate if
     there is exactly one, up to repetition, and [principal] otherwise. *)
+
+(** The largest [h] of the field types of [fs]. *)
+Definition fields_max (h : ty -> nat) :=
+  fix go (fs : list (string * ty)) : nat :=
+    match fs with
+    | [] => 0
+    | (_, u) :: rest => Nat.max (h u) (go rest)
+    end.
 
 (** The height of a type: [0] for a type with no component. *)
 Fixpoint ty_height (t : ty) : nat :=
   match t with
   | TList _ u | TOptional u => S (ty_height u)
   | TResponse a b => S (Nat.max (ty_height a) (ty_height b))
-  | TTuple fs =>
-      S ((fix fields_height (fs : list (string * ty)) : nat :=
-            match fs with
-            | [] => 0
-            | (_, u) :: rest => Nat.max (ty_height u) (fields_height rest)
-            end) fs)
+  | TTuple fs => S (fields_max ty_height fs)
   | _ => 0
   end.
 
@@ -782,90 +799,106 @@ Definition as_field (x : string) (fs : list (string * ty))
 Definition is_nil {A} (l : list A) : bool :=
   match l with [] => true | _ => false end.
 
+(** The join of field lists, position by position, with names [xs]:
+    every list must start with the next name, and [rec] joins the field
+    types at each position. *)
+Fixpoint fields_join_step (rec : list ty -> option ty) (xs : list string)
+    (fss : list (list (string * ty))) : option (list (string * ty)) :=
+    match xs with
+    | [] => if forallb is_nil fss then Some [] else None
+    | x :: xs' =>
+        match all_some (as_field x) fss with
+        | Some ps =>
+            match rec (map fst ps), fields_join_step rec xs' (map snd ps) with
+            | Some u, Some gs => Some ((x, u) :: gs)
+            | _, _ => None
+            end
+        | None => None
+        end
+    end.
+
 Section JoinFn.
   Variable defs : trait_defs.
   Variable conforms : contract_id -> trait_id -> bool.
 
+  (** The candidates: the members every member is a subtype of. *)
+  Definition candidates (rs : list ty) : list ty :=
+    filter (fun m => forallb (fun x => subtypeb defs conforms x m) rs) rs.
+
+  (** The join of principal-like types: the candidate if there is
+      exactly one, up to repetition, and [principal] otherwise. *)
+  Definition principal_join (rs : list ty) : option ty :=
+    if forallb principal_like rs then
+      match candidates rs with
+      | c :: cs => if forallb (ty_eqb c) cs then Some c else Some TPrincipal
+      | [] => Some TPrincipal
+      end
+    else None.
+
+  (** One step of the join, on a set with no [never]: the first
+      member's shape selects the rule, and [rec] joins the components. *)
+  Definition join_step (rec : list ty -> option ty) (rs : list ty)
+      : option ty :=
+    match rs with
+    | [] => None
+    | r :: _ =>
+        match r with
+        | TInt => if forallb (ty_eqb TInt) rs then Some TInt else None
+        | TUInt => if forallb (ty_eqb TUInt) rs then Some TUInt else None
+        | TBool => if forallb (ty_eqb TBool) rs then Some TBool else None
+        | TBuff _ =>
+            option_map (fun ns => TBuff (SLit (max_bound ns)))
+              (all_some as_buff rs)
+        | TAscii _ =>
+            option_map (fun ns => TAscii (SLit (max_bound ns)))
+              (all_some as_ascii rs)
+        | TUtf8 _ =>
+            option_map (fun ns => TUtf8 (SLit (max_bound ns)))
+              (all_some as_utf8 rs)
+        | TList _ _ =>
+            match all_some as_list rs with
+            | Some ps =>
+                option_map (TList (SLit (max_bound (map fst ps))))
+                  (rec (map snd ps))
+            | None => None
+            end
+        | TOptional _ =>
+            match all_some as_optional rs with
+            | Some us => option_map TOptional (rec us)
+            | None => None
+            end
+        | TResponse _ _ =>
+            match all_some as_response rs with
+            | Some ps =>
+                match rec (map fst ps), rec (map snd ps) with
+                | Some a, Some b => Some (TResponse a b)
+                | _, _ => None
+                end
+            | None => None
+            end
+        | TTuple fs0 =>
+            (* Field by field, with the first member's names. *)
+            match all_some as_tuple rs with
+            | Some fss => option_map TTuple (fields_join_step rec (map fst fs0) fss)
+            | None => None
+            end
+        | TPrincipal | TContract _ | TTrait _ => principal_join rs
+        | _ => None
+        end
+    end.
+
+  (** Drop [never], then one step, with the depth one lower for the
+      components. *)
   Fixpoint join_depth (d : nat) (ts : list ty) : option ty :=
     match d with
     | O => None
     | S d' =>
         match ts with
         | [] => None
-        | _ =>
+        | _ :: _ =>
             match drop_never ts with
             | [] => Some TNever
-            | (r :: _) as rs =>
-                match r with
-                | TInt => if forallb (ty_eqb TInt) rs then Some TInt else None
-                | TUInt => if forallb (ty_eqb TUInt) rs then Some TUInt else None
-                | TBool => if forallb (ty_eqb TBool) rs then Some TBool else None
-                | TBuff _ =>
-                    option_map (fun ns => TBuff (SLit (max_bound ns)))
-                      (all_some as_buff rs)
-                | TAscii _ =>
-                    option_map (fun ns => TAscii (SLit (max_bound ns)))
-                      (all_some as_ascii rs)
-                | TUtf8 _ =>
-                    option_map (fun ns => TUtf8 (SLit (max_bound ns)))
-                      (all_some as_utf8 rs)
-                | TList _ _ =>
-                    match all_some as_list rs with
-                    | Some ps =>
-                        option_map (TList (SLit (max_bound (map fst ps))))
-                          (join_depth d' (map snd ps))
-                    | None => None
-                    end
-                | TOptional _ =>
-                    match all_some as_optional rs with
-                    | Some us => option_map TOptional (join_depth d' us)
-                    | None => None
-                    end
-                | TResponse _ _ =>
-                    match all_some as_response rs with
-                    | Some ps =>
-                        match join_depth d' (map fst ps),
-                              join_depth d' (map snd ps) with
-                        | Some a, Some b => Some (TResponse a b)
-                        | _, _ => None
-                        end
-                    | None => None
-                    end
-                | TTuple fs0 =>
-                    match all_some as_tuple rs with
-                    | Some fss =>
-                        (* Field by field, following the first member's
-                           names. *)
-                        option_map TTuple
-                          ((fix fields (spine : list (string * ty))
-                                (fss : list (list (string * ty)))
-                                : option (list (string * ty)) :=
-                              match spine with
-                              | [] => if forallb is_nil fss then Some [] else None
-                              | (x, _) :: spine' =>
-                                  match all_some (as_field x) fss with
-                                  | Some ps =>
-                                      match join_depth d' (map fst ps),
-                                            fields spine' (map snd ps) with
-                                      | Some u, Some gs => Some ((x, u) :: gs)
-                                      | _, _ => None
-                                      end
-                                  | None => None
-                                  end
-                              end) fs0 fss)
-                    | None => None
-                    end
-                | TPrincipal | TContract _ | TTrait _ =>
-                    if forallb principal_like rs then
-                      match filter (fun m => forallb (fun x =>
-                                      subtypeb defs conforms x m) rs) rs with
-                      | c :: cs =>
-                          if forallb (ty_eqb c) cs then Some c else Some TPrincipal
-                      | [] => Some TPrincipal
-                      end
-                    else None
-                | _ => None
-                end
+            | rs => join_step (join_depth d') rs
             end
         end
     end.
@@ -897,3 +930,576 @@ Example join_fn_examples :
 Proof. vm_compute. repeat split. Qed.
 
 End JoinFnExamples.
+
+(** ** The join function computes the join
+
+    [join_spec]: [join ts = Some t] exactly when [is_join ts t], so
+    [join] is [None] exactly when the join is undefined ([join_none]).
+    Soundness, [join_depth_sound], holds at every depth. Completeness,
+    [join_depth_complete], holds at every depth above the height of the
+    members, which [join] provides: each step goes down one level of
+    the types, so that is where the recursion reaches the leaves.
+
+    The principal-like case decides subtyping with [subtypeb], so the
+    proof uses its equivalence with [subtype], under the same
+    assumption on conformance ([conforms_sub_trait]). *)
+
+(** *** Lists, shapes and heights *)
+
+(** A list built by [all_some f] is the image of its results, when [f]
+    inverts [g]; and [all_some f] inverts the image. *)
+Lemma all_some_inv {A B} (f : A -> option B) (g : B -> A) :
+  (forall a b, f a = Some b -> a = g b) ->
+  forall l bs, all_some f l = Some bs -> l = map g bs.
+Proof.
+  intros Hf. induction l as [| a l IH]; intros bs H; simpl in H.
+  - injection H as <-. reflexivity.
+  - destruct (f a) as [b |] eqn:Ea; [| discriminate].
+    destruct (all_some f l) as [bs' |] eqn:El; [| discriminate].
+    injection H as <-. simpl. rewrite (Hf _ _ Ea), (IH _ eq_refl). reflexivity.
+Qed.
+
+Lemma all_some_map {A B} (f : A -> option B) (g : B -> A) :
+  (forall b, f (g b) = Some b) -> forall bs, all_some f (map g bs) = Some bs.
+Proof.
+  intros Hf. induction bs as [| b bs IH]; simpl; [reflexivity |].
+  rewrite Hf, IH. reflexivity.
+Qed.
+
+(** Each [as_] function inverts its constructor. *)
+Local Ltac as_inv := intros t p; destruct t; try discriminate;
+  repeat match goal with s : size |- _ => destruct s end; try discriminate;
+  simpl; intros H; injection H as <-; reflexivity.
+
+Lemma as_buff_inv : forall t n, as_buff t = Some n -> t = TBuff (SLit n).
+Proof. as_inv. Qed.
+Lemma as_ascii_inv : forall t n, as_ascii t = Some n -> t = TAscii (SLit n).
+Proof. as_inv. Qed.
+Lemma as_utf8_inv : forall t n, as_utf8 t = Some n -> t = TUtf8 (SLit n).
+Proof. as_inv. Qed.
+Lemma as_list_inv :
+  forall t p, as_list t = Some p -> t = TList (SLit (fst p)) (snd p).
+Proof. as_inv. Qed.
+Lemma as_optional_inv : forall t u, as_optional t = Some u -> t = TOptional u.
+Proof. as_inv. Qed.
+Lemma as_response_inv :
+  forall t p, as_response t = Some p -> t = TResponse (fst p) (snd p).
+Proof. as_inv. Qed.
+Lemma as_tuple_inv : forall t fs, as_tuple t = Some fs -> t = TTuple fs.
+Proof. as_inv. Qed.
+
+Lemma as_field_inv (x : string) :
+  forall fs p, as_field x fs = Some p -> fs = (x, fst p) :: snd p.
+Proof.
+  intros [| [y u] rest] p; simpl; [discriminate |].
+  destruct (String.eqb x y) eqn:E; [| discriminate].
+  apply String.eqb_eq in E as ->. intros H. injection H as <-. reflexivity.
+Qed.
+
+Lemma as_field_cons (x : string) (p : ty * list (string * ty)) :
+  as_field x ((x, fst p) :: snd p) = Some p.
+Proof. destruct p. simpl. now rewrite String.eqb_refl. Qed.
+
+Lemma forallb_ty_eqb (a : ty) (l : list ty) :
+  forallb (ty_eqb a) l = true <-> Forall (fun t => t = a) l.
+Proof.
+  rewrite forallb_forall, Forall_forall.
+  split; intros H x Hx; specialize (H x Hx).
+  - symmetry. now apply ty_eqb_true.
+  - subst. apply ty_eqb_refl.
+Qed.
+
+Lemma forallb_principal_like (l : list ty) :
+  forallb principal_like l = true <-> Forall (fun t => principal_like t = true) l.
+Proof. now rewrite forallb_forall, Forall_forall. Qed.
+
+Lemma forallb_is_nil (fss : list (list (string * ty))) :
+  forallb is_nil fss = true <-> Forall (fun fs => fs = []) fss.
+Proof.
+  rewrite forallb_forall, Forall_forall.
+  split; intros H fs Hfs; specialize (H fs Hfs); destruct fs; easy.
+Qed.
+
+Lemma drop_never_nil (ts : list ty) :
+  drop_never ts = [] <-> Forall (fun t => t = TNever) ts.
+Proof.
+  unfold drop_never. induction ts as [| t ts IH]; simpl.
+  - split; [constructor | reflexivity].
+  - destruct (is_never t) eqn:Et; simpl.
+    + destruct t; try discriminate. rewrite IH.
+      split; [constructor; auto | intros H; now inversion H].
+    + split; [discriminate |].
+      intros H. inversion H; subst. discriminate.
+Qed.
+
+(** A property of every member holds of the members other than
+    [never]: dropping keeps a subset. *)
+Lemma Forall_drop_never (P : ty -> Prop) (ts : list ty) :
+  Forall P ts -> Forall P (drop_never ts).
+Proof.
+  rewrite !Forall_forall. intros H x Hx.
+  unfold drop_never in Hx. apply filter_In in Hx. now apply H.
+Qed.
+
+Lemma max_height_le (ts : list ty) (k : nat) :
+  max_height ts <= k <-> Forall (fun t => ty_height t <= k) ts.
+Proof.
+  induction ts as [| t ts IH]; simpl.
+  - split; [constructor | lia].
+  - rewrite Nat.max_lub_iff, IH.
+    split; [intros [H1 H2]; now constructor | intros H; now inversion H].
+Qed.
+
+Lemma fields_max_le (h : ty -> nat) (fs : list (string * ty)) (k : nat) :
+  fields_max h fs <= k <-> Forall (fun f => h (snd f) <= k) fs.
+Proof.
+  induction fs as [| [x u] fs IH].
+  - simpl. split; [constructor | lia].
+  - change (fields_max h ((x, u) :: fs)) with (Nat.max (h u) (fields_max h fs)).
+    rewrite Nat.max_lub_iff, IH.
+    split; [intros [H1 H2]; now constructor | intros H; now inversion H].
+Qed.
+
+(** Going down one level. In the completeness proof, [l] lists the
+    members of a set, and [g a] is the height of a component of member
+    [a] (its element type, for a list): the member's height is
+    [S (g a)]. If every member has height at most [k], and there is at
+    least one member, then [k] is not [0]: it is [S k'] for some [k'],
+    and every component has height at most [k']. The recursive call on
+    the components gets [k = S k'] as its budget, and the induction
+    hypothesis needs exactly this bound [k'] on their heights. *)
+Lemma bound_succ {A} (g : A -> nat) (l : list A) (k : nat) :
+  l <> [] -> Forall (fun a => S (g a) <= k) l ->
+  exists k', k = S k' /\ Forall (fun a => g a <= k') l.
+Proof.
+  intros Hne H. destruct k as [| k'].
+  - destruct l as [| a l]; [contradiction |]. inversion H. lia.
+  - exists k'. split; [reflexivity |].
+    eapply Forall_impl; [| exact H]. simpl. lia.
+Qed.
+
+Section JoinSpec.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+
+  (** The same hypothesis as for deciding subtyping
+      ([subtypeb_complete]): a contract that conforms to [X] conforms
+      to every sub-trait of [X]. The principal-like case of [join]
+      decides subtyping with [subtypeb], and the proofs here need
+      [subtypeb_spec] to relate it to [subtype]; that is the only reason
+      they need this hypothesis. It is a hypothesis because [conforms]
+      is a parameter, provided by the host ([Host.Abi]), where it will
+      become a lemma. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+
+  (** *** One step, by shape *)
+
+  Lemma join_shape_nonempty (rs : list ty) (t : ty) :
+    join_shape defs conforms rs t -> rs <> [].
+  Proof.
+    destruct 1; intros E; try (apply map_eq_nil in E); subst; try contradiction.
+    (* [JS_member]: the upper member is in the set. *)
+    match goal with Hu : upper_member _ _ [] _ |- _ => destruct Hu as [[] _] end.
+  Qed.
+
+  (** What one step computes on a set of each shape. *)
+  Lemma join_step_buff rec (ns : list N) :
+    ns <> [] ->
+    join_step defs conforms rec (map (fun n => TBuff (SLit n)) ns)
+    = Some (TBuff (SLit (max_bound ns))).
+  Proof.
+    destruct ns as [| n ns]; [contradiction |]. intros _.
+    assert (E : all_some as_buff (TBuff (SLit n) :: map (fun n => TBuff (SLit n)) ns)
+                = Some (n :: ns))
+      by exact (all_some_map _ (fun n => TBuff (SLit n)) (fun _ => eq_refl)
+                  (n :: ns)).
+    unfold join_step. simpl map. rewrite E. reflexivity.
+  Qed.
+
+  Lemma join_step_ascii rec (ns : list N) :
+    ns <> [] ->
+    join_step defs conforms rec (map (fun n => TAscii (SLit n)) ns)
+    = Some (TAscii (SLit (max_bound ns))).
+  Proof.
+    destruct ns as [| n ns]; [contradiction |]. intros _.
+    assert (E : all_some as_ascii
+                  (TAscii (SLit n) :: map (fun n => TAscii (SLit n)) ns)
+                = Some (n :: ns))
+      by exact (all_some_map _ (fun n => TAscii (SLit n)) (fun _ => eq_refl)
+                  (n :: ns)).
+    unfold join_step. simpl map. rewrite E. reflexivity.
+  Qed.
+
+  Lemma join_step_utf8 rec (ns : list N) :
+    ns <> [] ->
+    join_step defs conforms rec (map (fun n => TUtf8 (SLit n)) ns)
+    = Some (TUtf8 (SLit (max_bound ns))).
+  Proof.
+    destruct ns as [| n ns]; [contradiction |]. intros _.
+    assert (E : all_some as_utf8 (TUtf8 (SLit n) :: map (fun n => TUtf8 (SLit n)) ns)
+                = Some (n :: ns))
+      by exact (all_some_map _ (fun n => TUtf8 (SLit n)) (fun _ => eq_refl)
+                  (n :: ns)).
+    unfold join_step. simpl map. rewrite E. reflexivity.
+  Qed.
+
+  Lemma join_step_list rec (ps : list (N * ty)) :
+    ps <> [] ->
+    join_step defs conforms rec (map (fun p => TList (SLit (fst p)) (snd p)) ps)
+    = option_map (TList (SLit (max_bound (map fst ps)))) (rec (map snd ps)).
+  Proof.
+    destruct ps as [| p ps]; [contradiction |]. intros _.
+    assert (E : all_some as_list
+                  (TList (SLit (fst p)) (snd p)
+                   :: map (fun p => TList (SLit (fst p)) (snd p)) ps)
+                = Some (p :: ps))
+      by exact (all_some_map as_list (fun p => TList (SLit (fst p)) (snd p))
+                  (fun '(_, _) => eq_refl) (p :: ps)).
+    unfold join_step. simpl map. rewrite E. reflexivity.
+  Qed.
+
+  Lemma join_step_optional rec (us : list ty) :
+    us <> [] ->
+    join_step defs conforms rec (map TOptional us)
+    = option_map TOptional (rec us).
+  Proof.
+    destruct us as [| u us]; [contradiction |]. intros _.
+    assert (E : all_some as_optional (TOptional u :: map TOptional us)
+                = Some (u :: us))
+      by exact (all_some_map _ TOptional (fun _ => eq_refl) (u :: us)).
+    unfold join_step. simpl map. rewrite E. reflexivity.
+  Qed.
+
+  Lemma join_step_response rec (ps : list (ty * ty)) :
+    ps <> [] ->
+    join_step defs conforms rec (map (fun p => TResponse (fst p) (snd p)) ps)
+    = match rec (map fst ps), rec (map snd ps) with
+      | Some a, Some b => Some (TResponse a b)
+      | _, _ => None
+      end.
+  Proof.
+    destruct ps as [| p ps]; [contradiction |]. intros _.
+    assert (E : all_some as_response
+                  (TResponse (fst p) (snd p)
+                   :: map (fun p => TResponse (fst p) (snd p)) ps)
+                = Some (p :: ps))
+      by exact (all_some_map as_response (fun p => TResponse (fst p) (snd p))
+                  (fun '(_, _) => eq_refl) (p :: ps)).
+    unfold join_step. simpl map. rewrite E. reflexivity.
+  Qed.
+
+  Lemma join_step_tuple rec (fs0 : list (string * ty)) fss :
+    join_step defs conforms rec (map TTuple (fs0 :: fss))
+    = option_map TTuple (fields_join_step rec (map fst fs0) (fs0 :: fss)).
+  Proof.
+    assert (E : all_some as_tuple (TTuple fs0 :: map TTuple fss)
+                = Some (fs0 :: fss))
+      by exact (all_some_map _ TTuple (fun _ => eq_refl) (fs0 :: fss)).
+    unfold join_step. simpl map. rewrite E. reflexivity.
+  Qed.
+
+  Lemma join_step_principal rec (r : ty) (rs : list ty) :
+    principal_like r = true ->
+    join_step defs conforms rec (r :: rs) = principal_join defs conforms (r :: rs).
+  Proof. destruct r; try discriminate; reflexivity. Qed.
+
+  (** *** The principal-like case *)
+
+  Lemma candidates_spec (rs : list ty) (m : ty) :
+    In m (candidates defs conforms rs) <-> upper_member defs conforms rs m.
+  Proof.
+    unfold candidates, upper_member.
+    rewrite filter_In, forallb_forall, Forall_forall.
+    split; intros [Hin H]; split; auto; intros x Hx;
+      apply (subtypeb_spec defs conforms conforms_sub_trait), H, Hx.
+  Qed.
+
+  Lemma principal_join_sound (rs : list ty) (t : ty) :
+    rs <> [] -> principal_join defs conforms rs = Some t ->
+    join_shape defs conforms rs t.
+  Proof.
+    intros Hne H. unfold principal_join in H.
+    destruct (forallb principal_like rs) eqn:Ep; [| discriminate].
+    rewrite forallb_principal_like in Ep.
+    destruct (candidates defs conforms rs) as [| c cs] eqn:Ec.
+    - (* No candidate: [principal]. *)
+      injection H as <-. apply JS_principal; auto.
+      intros [m [Hm _]]. apply candidates_spec in Hm. rewrite Ec in Hm.
+      contradiction.
+    - destruct (forallb (ty_eqb c) cs) eqn:Eu; injection H as <-.
+      + (* One candidate, [c]: every upper member is [c]. *)
+        apply JS_member; [exact Ep | |].
+        * apply candidates_spec. rewrite Ec. now left.
+        * intros m' Hm'. apply candidates_spec in Hm'. rewrite Ec in Hm'.
+          destruct Hm' as [-> | Hin]; [reflexivity |].
+          rewrite forallb_ty_eqb, Forall_forall in Eu. now apply Eu.
+      + (* Two distinct candidates: none is the only one. *)
+        apply JS_principal; auto. intros [m [Hm Huniq]].
+        assert (Hcm : c = m)
+          by (apply Huniq, candidates_spec; rewrite Ec; now left).
+        assert (Ht : forallb (ty_eqb c) cs = true).
+        { apply forallb_ty_eqb, Forall_forall. intros x Hx.
+          rewrite Hcm. apply Huniq, candidates_spec. rewrite Ec. now right. }
+        congruence.
+  Qed.
+
+  Lemma principal_join_member (rs : list ty) (m : ty) :
+    Forall (fun t => principal_like t = true) rs ->
+    upper_member defs conforms rs m ->
+    (forall m', upper_member defs conforms rs m' -> m' = m) ->
+    principal_join defs conforms rs = Some m.
+  Proof.
+    intros Hp Hm Huniq. unfold principal_join.
+    rewrite (proj2 (forallb_principal_like rs) Hp).
+    apply candidates_spec in Hm.
+    destruct (candidates defs conforms rs) as [| c cs] eqn:Ec; [contradiction |].
+    (* Every candidate is [m]. *)
+    assert (Hcand : forall x, In x (c :: cs) -> x = m)
+      by (intros x Hx; apply Huniq, candidates_spec; now rewrite Ec).
+    rewrite (proj2 (forallb_ty_eqb c cs)).
+    - f_equal. apply Hcand. now left.
+    - apply Forall_forall. intros x Hx.
+      rewrite (Hcand x (or_intror Hx)). symmetry. apply Hcand. now left.
+  Qed.
+
+  Lemma principal_join_principal (rs : list ty) :
+    Forall (fun t => principal_like t = true) rs ->
+    ~ (exists m, upper_member defs conforms rs m /\
+                 forall m', upper_member defs conforms rs m' -> m' = m) ->
+    principal_join defs conforms rs = Some TPrincipal.
+  Proof.
+    intros Hp Hnot. unfold principal_join.
+    rewrite (proj2 (forallb_principal_like rs) Hp).
+    destruct (candidates defs conforms rs) as [| c cs] eqn:Ec; [reflexivity |].
+    destruct (forallb (ty_eqb c) cs) eqn:Eu; [| reflexivity].
+    (* Every candidate is [c], so [c] is the only upper member. *)
+    exfalso. apply Hnot. exists c. split.
+    - apply candidates_spec. rewrite Ec. now left.
+    - intros m' Hm'. apply candidates_spec in Hm'. rewrite Ec in Hm'.
+      destruct Hm' as [-> | Hin]; [reflexivity |].
+      rewrite forallb_ty_eqb, Forall_forall in Eu. now apply Eu.
+  Qed.
+
+  (** *** Soundness *)
+
+  Lemma fields_join_step_sound (rec : list ty -> option ty) :
+    (forall xs u, rec xs = Some u -> is_join defs conforms xs u) ->
+    forall xs fss gs, fields_join_step rec xs fss = Some gs ->
+                      fields_join defs conforms fss gs.
+  Proof.
+    intros Hrec. induction xs as [| x xs IH]; intros fss gs H; simpl in H.
+    - destruct (forallb is_nil fss) eqn:E; [| discriminate].
+      injection H as <-. apply FJ_nil, forallb_is_nil, E.
+    - destruct (all_some (as_field x) fss) as [ps |] eqn:Eps; [| discriminate].
+      destruct (rec (map fst ps)) as [u |] eqn:Eu; [| discriminate].
+      destruct (fields_join_step rec xs (map snd ps)) as [gs' |] eqn:Egs;
+        [| discriminate].
+      injection H as <-.
+      apply (all_some_inv _ (fun p => (x, fst p) :: snd p) (as_field_inv x))
+        in Eps.
+      subst fss. apply FJ_cons; [apply Hrec, Eu | apply IH, Egs].
+  Qed.
+
+  Lemma join_step_sound (rec : list ty -> option ty) :
+    (forall xs u, rec xs = Some u -> is_join defs conforms xs u) ->
+    forall rs t, join_step defs conforms rec rs = Some t ->
+                 join_shape defs conforms rs t.
+  Proof.
+    intros Hrec rs t H. destruct rs as [| r rs]; [discriminate |].
+    assert (Hne : r :: rs <> []) by discriminate.
+    unfold join_step in H.
+    (* One case per shape of the first member. *)
+    destruct r; cbv beta iota in H; try discriminate.
+    (* [int], [uint], [bool]: every member is that type. *)
+    1-3: destruct (forallb _ _) eqn:E; [| discriminate];
+         injection H as <-; constructor; [exact Hne | now apply forallb_ty_eqb].
+    (* Principal-like members. *)
+    1, 9, 10: now apply principal_join_sound.
+    (* Buffers and strings. *)
+    1-3: lazymatch type of H with
+         | option_map _ (all_some ?f _) = _ =>
+             destruct (all_some f _) as [ns |] eqn:E; [| discriminate];
+             simpl in H; injection H as <-
+         end.
+    - apply (all_some_inv _ _ as_buff_inv) in E. rewrite E.
+      apply JS_buff. intros ->. discriminate.
+    - apply (all_some_inv _ _ as_ascii_inv) in E. rewrite E.
+      apply JS_ascii. intros ->. discriminate.
+    - apply (all_some_inv _ _ as_utf8_inv) in E. rewrite E.
+      apply JS_utf8. intros ->. discriminate.
+    (* Lists, optionals, responses: the components by [rec]. *)
+    - destruct (all_some as_list _) as [ps |] eqn:E; [| discriminate].
+      destruct (rec (map snd ps)) as [e |] eqn:Ee; [| discriminate].
+      simpl in H. injection H as <-.
+      apply (all_some_inv _ _ as_list_inv) in E. rewrite E.
+      apply JS_list; [intros ->; discriminate | now apply Hrec].
+    - destruct (all_some as_optional _) as [us |] eqn:E; [| discriminate].
+      destruct (rec us) as [e |] eqn:Ee; [| discriminate].
+      simpl in H. injection H as <-.
+      apply (all_some_inv _ _ as_optional_inv) in E. rewrite E.
+      apply JS_optional; [intros ->; discriminate | now apply Hrec].
+    - destruct (all_some as_response _) as [ps |] eqn:E; [| discriminate].
+      destruct (rec (map fst ps)) as [a |] eqn:Ea; [| discriminate].
+      destruct (rec (map snd ps)) as [b |] eqn:Eb; [| discriminate].
+      injection H as <-.
+      apply (all_some_inv _ _ as_response_inv) in E. rewrite E.
+      apply JS_response; [intros ->; discriminate | now apply Hrec | now apply Hrec].
+    (* Tuples: field by field. *)
+    - destruct (all_some as_tuple _) as [fss |] eqn:E; [| discriminate].
+      destruct (fields_join_step rec _ fss) as [gs |] eqn:Eg; [| discriminate].
+      simpl in H. injection H as <-.
+      apply (all_some_inv _ _ as_tuple_inv) in E. rewrite E.
+      apply JS_tuple; [intros ->; discriminate |].
+      eapply fields_join_step_sound; eassumption.
+  Qed.
+
+  Lemma join_depth_sound (d : nat) :
+    forall ts t, join_depth defs conforms d ts = Some t ->
+                 is_join defs conforms ts t.
+  Proof.
+    induction d as [| d IH]; intros ts t H; [discriminate |].
+    destruct ts as [| t0 ts0]; [discriminate |].
+    cbn [join_depth] in H.
+    destruct (drop_never (t0 :: ts0)) as [| r rs] eqn:E.
+    - (* Only [never]. *)
+      injection H as <-. apply J_never; [discriminate | now apply drop_never_nil].
+    - (* One step on the rest. *)
+      apply J_shape. rewrite E. eapply join_step_sound; eassumption.
+  Qed.
+
+  (** *** Completeness *)
+
+  Theorem join_depth_complete (ts : list ty) (t : ty) :
+    is_join defs conforms ts t ->
+    forall k, max_height ts <= k -> join_depth defs conforms (S k) ts = Some t.
+  Proof.
+    revert ts t.
+    apply (is_join_mut defs conforms
+      (fun ts t _ => forall k, max_height ts <= k ->
+                       join_depth defs conforms (S k) ts = Some t)
+      (fun rs t _ => forall k, max_height rs <= k ->
+                       join_step defs conforms (join_depth defs conforms k) rs
+                       = Some t)
+      (fun fss gs _ => forall k,
+         Forall (fun fs => Forall (fun f => ty_height (snd f) <= k) fs) fss ->
+         fields_join_step (join_depth defs conforms (S k)) (map fst gs) fss
+         = Some gs
+         /\ Forall (fun fs => map fst fs = map fst gs) fss)).
+    (* [J_never]: only [never]. *)
+    - intros ts Hne Hall k Hk. destruct ts as [| t0 ts0]; [contradiction |].
+      cbn [join_depth]. now rewrite (proj2 (drop_never_nil _) Hall).
+    (* [J_shape]: one step on the members other than [never]. *)
+    - intros ts t Hs IH k Hk.
+      pose proof (join_shape_nonempty _ _ Hs) as Hne.
+      destruct ts as [| t0 ts0]; [contradiction |].
+      cbn [join_depth].
+      destruct (drop_never (t0 :: ts0)) as [| r rs] eqn:E; [contradiction |].
+      apply IH. rewrite <- E.
+      apply max_height_le, Forall_drop_never, max_height_le, Hk.
+    (* [int], [uint], [bool]. *)
+    - intros ts Hne Hall k Hk. destruct ts as [| t0 ts0]; [contradiction |].
+      inversion Hall; subst t0. unfold join_step. cbv beta iota.
+      now rewrite (proj2 (forallb_ty_eqb _ _) Hall).
+    - intros ts Hne Hall k Hk. destruct ts as [| t0 ts0]; [contradiction |].
+      inversion Hall; subst t0. unfold join_step. cbv beta iota.
+      now rewrite (proj2 (forallb_ty_eqb _ _) Hall).
+    - intros ts Hne Hall k Hk. destruct ts as [| t0 ts0]; [contradiction |].
+      inversion Hall; subst t0. unfold join_step. cbv beta iota.
+      now rewrite (proj2 (forallb_ty_eqb _ _) Hall).
+    (* Buffers and strings. *)
+    - intros ns Hne k _. now apply join_step_buff.
+    - intros ns Hne k _. now apply join_step_ascii.
+    - intros ns Hne k _. now apply join_step_utf8.
+    (* Lists: the element types one level down. *)
+    - intros ps e Hne He IH k Hk. rewrite join_step_list by exact Hne.
+      rewrite max_height_le, Forall_map in Hk.
+      destruct (bound_succ (fun p => ty_height (snd p)) ps k Hne Hk)
+        as [k' [-> Hk']].
+      rewrite IH; [reflexivity |].
+      apply max_height_le, Forall_map, Hk'.
+    (* Optionals. *)
+    - intros us e Hne He IH k Hk. rewrite join_step_optional by exact Hne.
+      rewrite max_height_le, Forall_map in Hk.
+      destruct (bound_succ ty_height us k Hne Hk) as [k' [-> Hk']].
+      rewrite IH; [reflexivity |]. apply max_height_le, Hk'.
+    (* Responses: both sides one level down. *)
+    - intros ps a b Hne Ha IHa Hb IHb k Hk. rewrite join_step_response by exact Hne.
+      rewrite max_height_le, Forall_map in Hk.
+      assert (Hk2 : Forall (fun p => S (Nat.max (ty_height (fst p))
+                                                (ty_height (snd p))) <= k) ps)
+        by exact Hk.
+      destruct (bound_succ (fun p => Nat.max (ty_height (fst p))
+                                             (ty_height (snd p))) ps k Hne Hk2)
+        as [k' [-> Hk']].
+      rewrite IHa, IHb; [reflexivity | |];
+        apply max_height_le, Forall_map; eapply Forall_impl; try exact Hk';
+        simpl; lia.
+    (* Tuples: the field types one level down, with the names of the
+       first member. *)
+    - intros fss gs Hne Hf IH k Hk.
+      destruct fss as [| fs0 fss]; [contradiction |].
+      rewrite join_step_tuple.
+      rewrite max_height_le, Forall_map in Hk.
+      assert (Hk2 : Forall (fun fs => S (fields_max ty_height fs) <= k)
+                      (fs0 :: fss)) by exact Hk.
+      destruct (bound_succ (fields_max ty_height) _ k Hne Hk2) as [k' [-> Hk']].
+      destruct (IH k') as [Hgs Hnames].
+      { eapply Forall_impl; [| exact Hk']. intros fs Hfs.
+        now apply fields_max_le. }
+      inversion Hnames as [| ? ? Hn0 _]. rewrite Hn0, Hgs. reflexivity.
+    (* Principal-like members. *)
+    - intros ts m Hp Hm Huniq k _.
+      destruct ts as [| t0 ts0]; [destruct Hm as [[] _] |].
+      inversion Hp as [| ? ? Ht0 _].
+      rewrite (join_step_principal _ _ _ Ht0).
+      now apply principal_join_member.
+    - intros ts Hne Hp Hnot k _.
+      destruct ts as [| t0 ts0]; [contradiction |].
+      inversion Hp as [| ? ? Ht0 _].
+      rewrite (join_step_principal _ _ _ Ht0).
+      now apply principal_join_principal.
+    (* Field lists: empty. *)
+    - intros fss Hall k _. split.
+      + simpl. now rewrite (proj2 (forallb_is_nil fss) Hall).
+      + eapply Forall_impl; [| exact Hall]. intros fs ->. reflexivity.
+    (* Field lists: a first field, then the rest. *)
+    - intros x ps u gs Hu IHu Hgs IHgs k Hk.
+      rewrite Forall_map in Hk.
+      assert (Hfirst : max_height (map fst ps) <= k).
+      { apply max_height_le, Forall_map. eapply Forall_impl; [| exact Hk].
+        intros p Hp. now inversion Hp. }
+      assert (Hrest : Forall (fun fs => Forall (fun f => ty_height (snd f) <= k) fs)
+                        (map snd ps)).
+      { apply Forall_map. eapply Forall_impl; [| exact Hk].
+        intros p Hp. now inversion Hp. }
+      destruct (IHgs k Hrest) as [Hgs' Hnames].
+      split.
+      + cbn [map fst fields_join_step].
+        rewrite (all_some_map _ (fun p => (x, fst p) :: snd p) (as_field_cons x)).
+        now rewrite (IHu k Hfirst), Hgs'.
+      + apply Forall_map. rewrite Forall_map in Hnames.
+        eapply Forall_impl; [| exact Hnames]. intros p Hp. simpl. now rewrite Hp.
+  Qed.
+
+  (** *** The function and the relation agree *)
+
+  Theorem join_spec (ts : list ty) (t : ty) :
+    join defs conforms ts = Some t <-> is_join defs conforms ts t.
+  Proof.
+    split.
+    - apply join_depth_sound.
+    - intros H. unfold join. now apply join_depth_complete.
+  Qed.
+
+  (** [join] is [None] exactly when the join is undefined. *)
+  Corollary join_none (ts : list ty) :
+    join defs conforms ts = None <-> forall t, ~ is_join defs conforms ts t.
+  Proof.
+    split.
+    - intros H t Ht. apply join_spec in Ht. congruence.
+    - intros H. destruct (join defs conforms ts) as [t |] eqn:E; [| reflexivity].
+      exfalso. apply (H t), join_spec, E.
+  Qed.
+
+End JoinSpec.
