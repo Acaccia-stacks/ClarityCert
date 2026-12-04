@@ -1503,3 +1503,165 @@ Section JoinSpec.
   Qed.
 
 End JoinSpec.
+
+(** ** Meet
+
+    Two types meet when a value could be admitted by both; overloads of
+    a name are required not to meet at every parameter position (spec
+    2.3.2, 2.6.2). The spec states meet twice, as a definition ("some
+    type that does not mention [never] is a subtype of both") and as
+    rules, and the two disagree (clarity-vision#66). [meets] takes the
+    rules as the reference, with two corrections:
+
+    - Two trait types meet when one contract can conform to both under
+      the rule of value layer 5.2, and not only when "no function is
+      required by both with different signatures". Conformance is
+      variant: each parameter type of the trait is a subtype of the
+      contract's, and the contract's result type is a subtype of the
+      trait's. So a function required by both traits, with parameter
+      types [P1 ... Pn] in one and [Q1 ... Qn] in the other, can be
+      implemented once when each pair [Pi], [Qi] has a join: the
+      contract takes the join at position [i] ([traits_meet]). Kinds
+      and results do not prevent it: a read-only function implements
+      both kinds, and a result of [(response never never)] is below the
+      result of any trait function, which is a response.
+    - Outside the principal-like types, two types meet when their join
+      is defined. This includes [never] and types that contain it:
+      [never] meets every type, and [(list 0 never)] meets
+      [(list 3 int)]. The definition says otherwise, since every type
+      below [(list 0 never)] mentions [never]. The rules are kept
+      because an overload on [(response int never)] next to one on
+      [(response int uint)] would make [(f (ok 1))] ambiguous at every
+      call; meeting rejects the pair where the definitions are written,
+      which is the point of the overlap check. A later section proves
+      the direction of the definition that still holds: two types that
+      do not meet have no common subtype that does not mention
+      [never].
+
+    The rules go down through the shapes as the join does, and apply the
+    rules of the principal-like types where they are found, at any
+    depth: [(optional (trait X))] and [(optional (trait Y))] meet when
+    [(trait X)] and [(trait Y)] do. Taken literally, "outside the
+    principal-like types, meet when [lub] is defined" would say they
+    always meet, since their join is [(optional principal)].
+
+    As for subtyping and the join, the rules compare closed types, with
+    numeral sizes: overlap is checked under each instantiation of the
+    two definitions (2.6.2). A size variable or a type variable meets
+    only [never]. Within one shape the bounds do not matter: [(buff 0)]
+    is below every buffer type, and [(list 0 T)] below every list of
+    [T]. *)
+
+Section Meet.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+
+  (** Two lists of parameter types have the same length and a join
+      position by position: some contract parameter types are above
+      both. *)
+  Definition params_join (ps qs : list ty) : Prop :=
+    Forall2 (fun p q => exists u, is_join defs conforms [p; q] u) ps qs.
+
+  (** Every function required by both [x] and [y], by name, has
+      parameter types that a single implementation can take. *)
+  Definition traits_meet (x y : trait_id) : Prop :=
+    exists sx sy, defs x = Some sx /\ defs y = Some sy /\
+      forall f g, In f sx -> In g sy -> fs_name f = fs_name g ->
+                  params_join (fs_params f) (fs_params g).
+
+  (** [meets s t] and [fields_meet fs gs] are read as [is_join]: one
+      inference rule per constructor, and two types meet only when a
+      derivation exists. The rules are stated in both orders where the
+      two sides differ, so that no rule needs a symmetric closure. *)
+  Inductive meets : ty -> ty -> Prop :=
+  (* [never] meets every type: their join is that type. *)
+  | M_never_l t : meets TNever t
+  | M_never_r t : meets t TNever
+  (* The shapes with no components meet themselves. *)
+  | M_int : meets TInt TInt
+  | M_uint : meets TUInt TUInt
+  | M_bool : meets TBool TBool
+  (* Buffers and strings meet whatever their bounds: the type with bound
+     0 is below both. *)
+  | M_buff (n m : N) : meets (TBuff (SLit n)) (TBuff (SLit m))
+  | M_ascii (n m : N) : meets (TAscii (SLit n)) (TAscii (SLit m))
+  | M_utf8 (n m : N) : meets (TUtf8 (SLit n)) (TUtf8 (SLit m))
+  (* Lists, optionals and responses meet when their components do. *)
+  | M_list (n m : N) s t :
+      meets s t -> meets (TList (SLit n) s) (TList (SLit m) t)
+  | M_optional s t : meets s t -> meets (TOptional s) (TOptional t)
+  | M_response s1 s2 t1 t2 :
+      meets s1 t1 -> meets s2 t2 -> meets (TResponse s1 s2) (TResponse t1 t2)
+  (* Tuples meet field by field, with the same names in the same
+     order. *)
+  | M_tuple fs gs : fields_meet fs gs -> meets (TTuple fs) (TTuple gs)
+  (* [principal] meets every principal-like type. *)
+  | M_principal_l t : principal_like t = true -> meets TPrincipal t
+  | M_principal_r t : principal_like t = true -> meets t TPrincipal
+  (* A contract literal meets itself, and every trait it conforms to;
+     two different contract literals do not meet. *)
+  | M_contract c : meets (TContract c) (TContract c)
+  | M_contract_trait c x : conforms c x = true -> meets (TContract c) (TTrait x)
+  | M_trait_contract x c : conforms c x = true -> meets (TTrait x) (TContract c)
+  (* Two traits meet when one contract can conform to both. *)
+  | M_trait_trait x y : traits_meet x y -> meets (TTrait x) (TTrait y)
+
+  with fields_meet : list (string * ty) -> list (string * ty) -> Prop :=
+  | FM_nil : fields_meet [] []
+  | FM_cons x s t fs gs :
+      meets s t -> fields_meet fs gs -> fields_meet ((x, s) :: fs) ((x, t) :: gs).
+
+End Meet.
+
+Scheme meets_mut := Induction for meets Sort Prop
+  with fields_meet_mut := Induction for fields_meet Sort Prop.
+
+(** The cases of clarity-vision#66. Traits [narrow] and [wide] require
+    [read] on [(buff 4)] and on [(buff 8)]: they meet, since a contract
+    whose [read] takes [(buff 8)] conforms to both, and so do optionals
+    of them. [(list 0 never)] meets [(list 3 int)], and
+    [(response int never)] meets [(response int uint)]. [principal]
+    meets a contract literal. Examples that do not meet need the
+    decision procedure, as for subtyping. *)
+Section MeetExamples.
+Local Open Scope string_scope.
+
+#[local] Definition ex_read (n : N) : fn_sig :=
+  {| fs_name := "read"; fs_kind := IfPublic; fs_params := [TBuff (SLit n)];
+     fs_result := TResponse TBool TUInt |}.
+
+#[local] Definition ex_meet_defs : trait_defs := fun x =>
+  match ti_name x with
+  | "narrow" => Some [ex_read 4]
+  | "wide" => Some [ex_read 8]
+  | _ => None
+  end.
+
+Example meet_examples conforms :
+  let m := meets ex_meet_defs conforms in
+  let tr (name : string) := TTrait (ex_trait name) in
+  m (tr "narrow") (tr "wide")
+  /\ m (TOptional (tr "narrow")) (TOptional (tr "wide"))
+  /\ m (TList (SLit 0) TNever) (TList (SLit 3) TInt)
+  /\ m (TResponse TInt TNever) (TResponse TInt TUInt)
+  /\ m TPrincipal (TContract example_contract).
+Proof.
+  intros m tr.
+  (* [narrow] and [wide] meet: [read] takes [(buff 4)] in one and
+     [(buff 8)] in the other, whose join is [(buff 8)]. *)
+  assert (Htr : m (tr "narrow") (tr "wide")).
+  { apply M_trait_trait. exists [ex_read 4], [ex_read 8].
+    split; [reflexivity | split; [reflexivity |]].
+    intros f g [<- | []] [<- | []] _.
+    constructor; [| constructor].
+    exists (TBuff (SLit 8)). apply J_shape.
+    exact (JS_buff ex_meet_defs conforms [4; 8]%N ltac:(discriminate)). }
+  repeat split.
+  - exact Htr.
+  - now apply M_optional.
+  - apply M_list, M_never_l.
+  - apply M_response; [apply M_int | apply M_never_l].
+  - now apply M_principal_l.
+Qed.
+
+End MeetExamples.
