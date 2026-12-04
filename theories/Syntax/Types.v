@@ -348,8 +348,11 @@ Proof. repeat split. Qed.
       read-only functions, storage or constants (2.3.5);
     - a trait type ([has_trait]): storable types have none (2.3.4);
     - the internal contract-literal type ([has_contract]): it is never an
-      interface or storable type (2.3.1).
-    All three are instances of [ty_existsb p q t]: some type inside [t],
+      interface or storable type (2.3.1);
+    - the empty type [never] ([has_never]): a type that mentions it has
+      a position no value reaches (2.3.3), and meet and overload
+      resolution treat such types apart (2.3.2, 2.6.2).
+    All four are instances of [ty_existsb p q t]: some type inside [t],
     [t] included, satisfies [p], or some size inside [t] satisfies [q].
 
     [sorted_tuples t] holds when the fields of every tuple in [t] are in
@@ -390,6 +393,12 @@ Definition has_trait (t : ty) : bool :=
 Definition has_contract (t : ty) : bool :=
   ty_existsb
     (fun u => match u with TContract _ => true | _ => false end)
+    (fun _ => false)
+    t.
+
+Definition has_never (t : ty) : bool :=
+  ty_existsb
+    (fun u => match u with TNever => true | _ => false end)
     (fun _ => false)
     t.
 

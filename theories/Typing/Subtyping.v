@@ -2190,3 +2190,378 @@ Section UpperBound.
   Qed.
 
 End UpperBound.
+
+(** ** Meet is sound
+
+    [meets_sound]: two types that have a common subtype that does not
+    mention [never] meet. Equivalently ([no_meet_common_subtype]), when
+    two types do not meet, every type below both mentions [never]: the
+    direction of the definition of 2.3.2 that the rules keep. The other
+    direction fails on purpose: [never] meets every type (section
+    Meet).
+
+    So overloads whose parameters do not meet admit no common argument
+    unless its type mentions [never], which is the case 2.6.2 reports at
+    the call. This is what clarity-vision#66 found false of the trait
+    rule of the spec: with [narrow] and [wide], the contract literal type
+    of [reader] is below both.
+
+    Premises on the two types: they are closed ([has_var]), since
+    overlap compares instances (2.6.2); and every trait they name is
+    defined ([has_undefined_trait]), since elaboration rejects a trait
+    type that names no trait. A trait type with no definition is below
+    itself, and meets nothing, not even itself.
+
+    Contracts are given by [abi]: for each contract, the signatures
+    declared in its [abi.types] (value layer 5.2), or [None] for no
+    deployed contract. Three hypotheses state what the soundness needs
+    of the environment; each says why below. *)
+
+(** [t] names a trait that [defs] does not define. *)
+Definition has_undefined_trait (defs : trait_defs) (t : ty) : bool :=
+  ty_existsb
+    (fun u => match u with
+              | TTrait x => match defs x with Some _ => false | None => true end
+              | _ => false
+              end)
+    (fun _ => false)
+    t.
+
+(** In a list of signatures whose names are distinct, two signatures
+    with the same name are the same. *)
+Lemma same_name_eq (l : list fn_sig) (f g : fn_sig) :
+  NoDup (map fs_name l) -> In f l -> In g l -> fs_name f = fs_name g -> f = g.
+Proof.
+  induction l as [| a l IH]; intros Hnd Hf Hg Hname; [contradiction |].
+  inversion Hnd as [| ? ? Hnot Hnd']; subst.
+  destruct Hf as [<- | Hf], Hg as [<- | Hg]; auto.
+  - exfalso. apply Hnot. rewrite Hname. now apply in_map.
+  - exfalso. apply Hnot. rewrite <- Hname. now apply in_map.
+Qed.
+
+Section MeetSound.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable abi : contract_id -> option (list fn_sig).
+
+  (** The hypothesis of [JoinSpec] ([conforms_sub_trait]): the proof
+      decides subtyping and meet with [subtypeb] and [meetb], whose
+      equivalence with the relations needs it. It is a hypothesis
+      because [conforms] is a parameter, provided by the host
+      ([Host.Abi]), where it will become a lemma. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+
+  (** Conformance follows value layer 5.2, in the part that meet needs:
+      a contract [c] that conforms to [x] is deployed, with signatures
+      [sc], and for each function [x] requires, [sc] has a function of
+      the same name whose parameter types are above the trait's, one by
+      one. (5.2 also constrains the kinds and the results; meet does not
+      depend on them.)
+
+      It is a hypothesis because [conforms] and [abi] are parameters:
+      the host provides both ([Host.Abi]), and nothing here says what
+      they compute. Once [Host.Abi] defines conformance from [abi] by
+      the rule of 5.2, this becomes a lemma there. *)
+  Hypothesis conforms_abi : forall c x, conforms c x = true ->
+    exists sc sx, abi c = Some sc /\ defs x = Some sx /\
+      forall f, In f sx -> exists g, In g sc /\ fs_name g = fs_name f /\
+        Forall2 (subtype defs conforms) (fs_params f) (fs_params g).
+
+  (** A deployed contract declares each public or read-only function
+      once, and their parameter types are closed: interface types have
+      no type or size variable (2.3.4, 2.3.5).
+
+      It is a hypothesis because [abi] is a parameter, provided by the
+      host from deployed contracts. It holds of every contract that
+      passed the static checks of chapter 5 (distinct function names;
+      interface types). It becomes a lemma once [Host.Abi] builds
+      [abi] from checked contracts. *)
+  Hypothesis abi_wf : forall c sc, abi c = Some sc ->
+    NoDup (map fs_name sc) /\
+    Forall (fun g => Forall (fun q => has_var q = false) (fs_params g)) sc.
+
+  (** A trait requires each function once, and its parameter types are
+      closed: a trait signature has interface types (2.4.1).
+
+      It is a hypothesis because [defs] is a parameter: elaboration
+      builds it from [define-trait] forms, and the host provides the
+      traits of other contracts. It becomes a lemma once elaboration
+      builds [defs] and checks distinct function names (the rest of
+      [Typing.Elaborate]). *)
+  Hypothesis defs_wf : forall x sx, defs x = Some sx ->
+    NoDup (map fs_name sx) /\
+    Forall (fun f => Forall (fun p => has_var p = false) (fs_params f)) sx.
+
+  Local Abbreviation sub := (subtypeb defs conforms).
+
+  (** *** Traits that one contract or one trait can implement meet *)
+
+  (** Parameter types below the same closed types have a join, position
+      by position. *)
+  Lemma params_join_common (ps Ps : list ty) :
+    Forall2 (subtype defs conforms) ps Ps ->
+    forall qs, Forall2 (subtype defs conforms) qs Ps ->
+    Forall (fun P => has_var P = false) Ps -> params_join defs conforms ps qs.
+  Proof.
+    unfold params_join.
+    induction 1 as [| p P ps Ps HpP _ IH]; intros qs Hq HPs.
+    - inversion Hq; subst. constructor.
+    - inversion Hq as [| q P' qs' Ps' HqP Hrest]; subst.
+      inversion HPs as [| ? ? HP HPs']; subst.
+      constructor; [| now apply IH].
+      apply (join_of_upper_bound defs conforms conforms_sub_trait P HP);
+        [discriminate |].
+      apply (subtypeb_spec defs conforms conforms_sub_trait) in HpP, HqP.
+      repeat constructor; assumption.
+  Qed.
+
+  Lemma Forall2_subtype_refl (l : list ty) : Forall2 (subtype defs conforms) l l.
+  Proof. induction l; constructor; [apply ST_refl | assumption]. Qed.
+
+  (** Two traits that one contract conforms to meet: a function both
+      require is one function of the contract, whose parameter types
+      are above both. *)
+  Lemma traits_meet_conforms (c : contract_id) (x y : trait_id) :
+    conforms c x = true -> conforms c y = true -> traits_meet defs conforms x y.
+  Proof.
+    intros Hx Hy.
+    destruct (conforms_abi c x Hx) as (sc & sx & Hc & Hdx & Hix).
+    destruct (conforms_abi c y Hy) as (sc' & sy & Hc' & Hdy & Hiy).
+    rewrite Hc in Hc'. injection Hc' as <-.
+    destruct (abi_wf c sc Hc) as [Hnd Hcl].
+    exists sx, sy. split; [exact Hdx | split; [exact Hdy |]].
+    intros f g Hf Hg Hname.
+    destruct (Hix f Hf) as (gf & Hgf & Hnf & Hpf).
+    destruct (Hiy g Hg) as (gg & Hgg & Hng & Hpg).
+    assert (gg = gf) as ->
+      by (apply (same_name_eq sc); [exact Hnd | exact Hgg | exact Hgf | congruence]).
+    apply (params_join_common _ (fs_params gf) Hpf _ Hpg).
+    rewrite Forall_forall in Hcl. now apply Hcl.
+  Qed.
+
+  (** Two traits that one trait is a sub-trait of meet: a function both
+      require is one function of that trait, with the same signature in
+      both. *)
+  Lemma traits_meet_sub_trait (z x y : trait_id) :
+    sub_trait defs z x = true -> sub_trait defs z y = true ->
+    traits_meet defs conforms x y.
+  Proof.
+    rewrite !sub_trait_spec.
+    intros (sz & sx & Hz & Hx & Hzx) (sz' & sy & Hz' & Hy & Hzy).
+    rewrite Hz in Hz'. injection Hz' as <-.
+    destruct (defs_wf z sz Hz) as [Hnd Hcl].
+    exists sx, sy. split; [exact Hx | split; [exact Hy |]].
+    intros f g Hf Hg Hname.
+    assert (g = f) as ->
+      by (apply (same_name_eq sz);
+          [exact Hnd | now apply Hzy | now apply Hzx | congruence]).
+    apply (params_join_common _ (fs_params f) (Forall2_subtype_refl _) _
+             (Forall2_subtype_refl _)).
+    rewrite Forall_forall in Hcl. now apply Hcl, Hzx.
+  Qed.
+
+  (** *** Above a type, the shape of that type
+
+      The types above a given type [u]: those of its shape, with
+      components above its components, and for a principal-like [u],
+      [principal] and the traits it implements. Closed types only: a
+      variable is above only itself. *)
+
+  Local Ltac above :=
+    let s := fresh "s" in
+    intros s; destruct s; repeat match goal with n : size |- _ => destruct n end;
+    intros;
+    match goal with H : subtypeb _ _ _ _ = true |- _ =>
+      cbn [subtypeb] in H;
+      (apply orb_true_iff in H as [H | H];
+       [ apply ty_eqb_true in H; inversion H; subst | ])
+    end;
+    try discriminate;
+    try (unfold has_var in *; simpl in *; discriminate).
+
+  Lemma above_int : forall s, sub TInt s = true -> s = TInt.
+  Proof. above. reflexivity. Qed.
+
+  Lemma above_uint : forall s, sub TUInt s = true -> s = TUInt.
+  Proof. above. reflexivity. Qed.
+
+  Lemma above_bool : forall s, sub TBool s = true -> s = TBool.
+  Proof. above. reflexivity. Qed.
+
+  Lemma above_principal : forall s, sub TPrincipal s = true -> s = TPrincipal.
+  Proof. above. reflexivity. Qed.
+
+  Lemma above_buff (k : size) : forall s, has_var s = false ->
+    sub (TBuff k) s = true -> exists m, s = TBuff (SLit m).
+  Proof. above; eexists; reflexivity. Qed.
+
+  Lemma above_ascii (k : size) : forall s, has_var s = false ->
+    sub (TAscii k) s = true -> exists m, s = TAscii (SLit m).
+  Proof. above; eexists; reflexivity. Qed.
+
+  Lemma above_utf8 (k : size) : forall s, has_var s = false ->
+    sub (TUtf8 k) s = true -> exists m, s = TUtf8 (SLit m).
+  Proof. above; eexists; reflexivity. Qed.
+
+  Lemma above_list (k : size) (e : ty) : forall s, has_var s = false ->
+    sub (TList k e) s = true ->
+    exists m E, s = TList (SLit m) E /\ sub e E = true.
+  Proof.
+    above; do 2 eexists; split; try reflexivity.
+    - apply subtypeb_refl.
+    - match goal with H : _ && _ = true |- _ => now apply andb_prop in H as [_ H] end.
+  Qed.
+
+  Lemma above_optional (e : ty) : forall s,
+    sub (TOptional e) s = true -> exists E, s = TOptional E /\ sub e E = true.
+  Proof.
+    above; eexists; split; try reflexivity; [apply subtypeb_refl | assumption].
+  Qed.
+
+  Lemma above_response (e1 e2 : ty) : forall s,
+    sub (TResponse e1 e2) s = true ->
+    exists E1 E2, s = TResponse E1 E2 /\ sub e1 E1 = true /\ sub e2 E2 = true.
+  Proof.
+    above; do 2 eexists; split; try reflexivity.
+    - split; apply subtypeb_refl.
+    - match goal with H : _ && _ = true |- _ => now apply andb_prop in H end.
+  Qed.
+
+  Lemma above_tuple (us : list (string * ty)) : forall s,
+    sub (TTuple us) s = true ->
+    exists Fs, s = TTuple Fs /\ fields_forall2b sub us Fs = true.
+  Proof.
+    above; eexists; split; try reflexivity.
+    - apply fields_forall2b_refl, subtypeb_refl.
+    - assumption.
+  Qed.
+
+  Lemma above_trait (z : trait_id) : forall s,
+    sub (TTrait z) s = true ->
+    s = TPrincipal \/ s = TTrait z \/ exists y, s = TTrait y /\ sub_trait defs z y = true.
+  Proof. above; first [now left | now (right; left) | right; right; eauto]. Qed.
+
+  Lemma above_contract (c : contract_id) : forall s,
+    sub (TContract c) s = true ->
+    s = TPrincipal \/ s = TContract c \/ exists y, s = TTrait y /\ conforms c y = true.
+  Proof. above; first [now left | now (right; left) | right; right; eauto]. Qed.
+
+  Lemma above_var (x : string) : forall s, sub (TVar x) s = true -> s = TVar x.
+  Proof. above. reflexivity. Qed.
+
+  (** *** Soundness *)
+
+  (** Unfold the structural predicates and split them over the
+      components of a type. *)
+  Local Ltac flatten :=
+    unfold has_never, has_var, has_undefined_trait in *; simpl in *;
+    repeat match goal with H : _ || _ = false |- _ =>
+             apply orb_false_iff in H as [? ?] end.
+
+  (** On the decision procedures, by induction on the common subtype:
+      its shape fixes the shapes of [s] and [t] (the [above_] lemmas),
+      and their components meet by induction. *)
+  Lemma meetb_common_subtype (u : ty) :
+    has_never u = false ->
+    forall s t, has_var s = false -> has_var t = false ->
+    has_undefined_trait defs s = false -> has_undefined_trait defs t = false ->
+    sub u s = true -> sub u t = true -> meetb defs conforms s t = true.
+  Proof.
+    induction u as [| | | | | k | k | k | k e IH | e IH | e1 e2 IH1 IH2
+                    | us IH | z | c | x];
+      intros Hn s t Hvs Hvt Hds Hdt Hs Ht.
+    - apply above_int in Hs, Ht. now subst.
+    - apply above_uint in Hs, Ht. now subst.
+    - apply above_bool in Hs, Ht. now subst.
+    - apply above_principal in Hs, Ht. now subst.
+    - (* [never] is excluded. *)
+      unfold has_never in Hn. simpl in Hn. discriminate Hn.
+    - destruct (above_buff k s Hvs Hs) as [m ->].
+      destruct (above_buff k t Hvt Ht) as [m' ->]. reflexivity.
+    - destruct (above_ascii k s Hvs Hs) as [m ->].
+      destruct (above_ascii k t Hvt Ht) as [m' ->]. reflexivity.
+    - destruct (above_utf8 k s Hvs Hs) as [m ->].
+      destruct (above_utf8 k t Hvt Ht) as [m' ->]. reflexivity.
+    - destruct (above_list k e s Hvs Hs) as (m & E & -> & HE).
+      destruct (above_list k e t Hvt Ht) as (m' & E' & -> & HE').
+      flatten. apply IH; assumption.
+    - destruct (above_optional e s Hs) as (E & -> & HE).
+      destruct (above_optional e t Ht) as (E' & -> & HE').
+      flatten. apply IH; assumption.
+    - destruct (above_response e1 e2 s Hs) as (E1 & E2 & -> & HE1 & HE2).
+      destruct (above_response e1 e2 t Ht) as (E1' & E2' & -> & HE1' & HE2').
+      flatten. apply andb_true_intro. split; [apply IH1 | apply IH2]; assumption.
+    - (* Tuples: field by field. *)
+      destruct (above_tuple us s Hs) as (Fs & -> & HF).
+      destruct (above_tuple us t Ht) as (Gs & -> & HG).
+      clear Hs Ht. flatten. revert Fs Gs Hvs Hvt Hds Hdt HF HG Hn.
+      induction IH as [| [x e] us He _ IHus];
+        intros [| [y E] Fs] [| [w E'] Gs] Hvs Hvt Hds Hdt HF HG Hn;
+        cbn [fields_forall2b] in HF, HG |- *; try discriminate; [reflexivity |].
+      simpl in Hvs, Hvt, Hds, Hdt, Hn.
+      repeat match goal with H : _ || _ = false |- _ =>
+               apply orb_false_iff in H as [? ?] end.
+      apply andb_prop in HF as [HF HFs]. apply andb_prop in HF as [Hxy HeE].
+      apply andb_prop in HG as [HG HGs]. apply andb_prop in HG as [Hxw HeE'].
+      apply String.eqb_eq in Hxy as <-. apply String.eqb_eq in Hxw as <-.
+      rewrite String.eqb_refl. cbn [andb].
+      apply andb_true_intro. split; [apply He | apply IHus]; assumption.
+    - (* A trait type: [principal], or a trait it is a sub-trait of,
+         itself included, since it is defined. *)
+      assert (Hup : forall r, has_undefined_trait defs r = false ->
+                    sub (TTrait z) r = true ->
+                    r = TPrincipal \/ exists a, r = TTrait a /\ sub_trait defs z a = true).
+      { intros r Hd Hr. destruct (above_trait z r Hr) as [-> | [-> | (a & -> & Ha)]].
+        - now left.
+        - right. exists z. split; [reflexivity |].
+          unfold has_undefined_trait in Hd. simpl in Hd.
+          destruct (defs z) as [sz |] eqn:E; [| discriminate Hd].
+          exact (sub_trait_refl defs z sz E).
+        - right. eauto. }
+      destruct (Hup s Hds Hs) as [-> | (a & -> & Ha)],
+               (Hup t Hdt Ht) as [-> | (b & -> & Hb)]; try reflexivity.
+      cbn [meetb]. apply (traits_meetb_spec defs conforms conforms_sub_trait).
+      exact (traits_meet_sub_trait z a b Ha Hb).
+    - (* A contract literal: [principal], itself, or a trait it conforms
+         to. *)
+      destruct (above_contract c s Hs) as [-> | [-> | (a & -> & Ha)]],
+               (above_contract c t Ht) as [-> | [-> | (b & -> & Hb)]];
+        cbn [meetb]; try reflexivity; try assumption.
+      + now destruct (contract_id_eq_dec c c).
+      + apply (traits_meetb_spec defs conforms conforms_sub_trait).
+        exact (traits_meet_conforms c a b Ha Hb).
+    - (* A type variable is above only itself, which is not closed. *)
+      apply above_var in Hs. subst. unfold has_var in Hvs. simpl in Hvs.
+      discriminate Hvs.
+  Qed.
+
+  Theorem meets_sound (u s t : ty) :
+    has_never u = false ->
+    has_var s = false -> has_var t = false ->
+    has_undefined_trait defs s = false -> has_undefined_trait defs t = false ->
+    subtype defs conforms u s -> subtype defs conforms u t ->
+    meets defs conforms s t.
+  Proof.
+    intros Hn Hvs Hvt Hds Hdt Hs Ht.
+    apply (meetb_spec defs conforms conforms_sub_trait).
+    apply (meetb_common_subtype u Hn); auto;
+      now apply (subtypeb_spec defs conforms conforms_sub_trait).
+  Qed.
+
+  (** The contrapositive, in the words of the definition: when two
+      closed types do not meet, every type below both mentions
+      [never]. *)
+  Corollary no_meet_common_subtype (s t : ty) :
+    has_var s = false -> has_var t = false ->
+    has_undefined_trait defs s = false -> has_undefined_trait defs t = false ->
+    ~ meets defs conforms s t ->
+    forall u, subtype defs conforms u s -> subtype defs conforms u t ->
+              has_never u = true.
+  Proof.
+    intros Hvs Hvt Hds Hdt Hm u Hs Ht.
+    destruct (has_never u) eqn:E; [reflexivity |].
+    exfalso. apply Hm. now apply (meets_sound u).
+  Qed.
+
+End MeetSound.
