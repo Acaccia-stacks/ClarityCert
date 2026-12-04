@@ -2565,3 +2565,250 @@ Section MeetSound.
   Qed.
 
 End MeetSound.
+
+(** ** Meet and the join
+
+    "Outside the principal-like types [meet] is exactly the condition
+    under which [lub] is defined" (2.3.2). [meets_iff_join] proves it
+    for closed types that contain no principal-like type at any depth
+    ([has_principal_like]). That is how "outside the principal-like
+    types" is read here: not only types that are not principal-like
+    themselves, but types that contain none. [(optional (trait X))] and
+    [(optional (trait Y))] have the join [(optional principal)], and
+    meet only when [(trait X)] and [(trait Y)] do.
+
+    One direction holds of every closed type ([meets_join]): two types
+    that meet have a closed common upper bound ([meets_upper_bound]),
+    so a join ([join_of_upper_bound]). The other needs the premise: two
+    traits that no contract can implement have the join [principal],
+    and do not meet. Its proof goes through the join as an upper bound
+    ([join_upper_bound]): by induction on an upper bound, two types
+    below it, with no principal-like type inside, meet
+    ([below_meets]). *)
+
+Definition has_principal_like (t : ty) : bool :=
+  ty_existsb principal_like (fun _ => false) t.
+
+(** Unfold the structural predicates and split them over the components
+    of a type. *)
+Local Ltac split_preds :=
+  unfold has_var, has_principal_like in *; simpl in *;
+  repeat match goal with H : _ || _ = false |- _ =>
+           apply orb_false_iff in H as [? ?] end.
+
+Lemma no_principal_like_head (t : ty) :
+  has_principal_like t = false -> principal_like t = false.
+Proof. unfold has_principal_like. destruct t; simpl; auto. Qed.
+
+Section MeetJoin.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+
+  (** The hypothesis of [JoinSpec] ([conforms_sub_trait]):
+      [join_of_upper_bound] and [subtypeb_spec] need it. It is a
+      hypothesis because [conforms] is a parameter, provided by the host
+      ([Host.Abi]), where it will become a lemma. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+
+  Local Abbreviation sub := (subtypeb defs conforms).
+
+  (** *** Types that meet have a join *)
+
+  (** Each rule of [meets] names an upper bound: the larger bound and
+      the components' upper bounds for a shape, the other type next to
+      [never], and among principal-like types, the trait or [principal]
+      above both. *)
+  Lemma meets_upper_bound (s t : ty) :
+    meets defs conforms s t -> has_var s = false -> has_var t = false ->
+    exists P, has_var P = false /\
+              subtype defs conforms s P /\ subtype defs conforms t P.
+  Proof.
+    revert s t.
+    apply (meets_mut defs conforms
+      (fun s t _ => has_var s = false -> has_var t = false ->
+         exists P, has_var P = false /\
+                   subtype defs conforms s P /\ subtype defs conforms t P)
+      (fun fs gs _ => has_var (TTuple fs) = false -> has_var (TTuple gs) = false ->
+         exists hs, has_var (TTuple hs) = false /\
+                    fields_subtype defs conforms fs hs /\
+                    fields_subtype defs conforms gs hs)).
+    - (* [never] on the left: the other type. *)
+      intros t _ Ht. exists t. repeat split; [exact Ht | apply ST_never | apply ST_refl].
+    - intros t Ht _. exists t. repeat split; [exact Ht | apply ST_refl | apply ST_never].
+    - intros _ _. exists TInt. repeat split; apply ST_refl.
+    - intros _ _. exists TUInt. repeat split; apply ST_refl.
+    - intros _ _. exists TBool. repeat split; apply ST_refl.
+    - (* Buffers and strings: the larger bound. *)
+      intros n m _ _. exists (TBuff (SLit (N.max n m))).
+      repeat split; apply ST_buff; lia.
+    - intros n m _ _. exists (TAscii (SLit (N.max n m))).
+      repeat split; apply ST_ascii; lia.
+    - intros n m _ _. exists (TUtf8 (SLit (N.max n m))).
+      repeat split; apply ST_utf8; lia.
+    - (* Lists, optionals and responses: the components' upper bounds. *)
+      intros n m s t _ IH Hvs Hvt. split_preds.
+      edestruct IH as (P & HP & HsP & HtP); [eassumption | eassumption |].
+      exists (TList (SLit (N.max n m)) P).
+      split; [simpl; exact HP | split; apply ST_list; auto; lia].
+    - intros s t _ IH Hvs Hvt. split_preds.
+      edestruct IH as (P & HP & HsP & HtP); [eassumption | eassumption |].
+      exists (TOptional P). split; [simpl; exact HP | split; now apply ST_optional].
+    - intros s1 s2 t1 t2 _ IH1 _ IH2 Hvs Hvt. split_preds.
+      edestruct IH1 as (P1 & HP1 & HsP1 & HtP1); [eassumption | eassumption |].
+      edestruct IH2 as (P2 & HP2 & HsP2 & HtP2); [eassumption | eassumption |].
+      exists (TResponse P1 P2).
+      split; [simpl; now rewrite HP1, HP2 | split; now apply ST_response].
+    - (* Tuples: field by field. *)
+      intros fs gs _ IH Hvs Hvt.
+      destruct (IH Hvs Hvt) as (hs & Hh & Hfs & Hgs).
+      exists (TTuple hs). split; [exact Hh | split; now apply ST_tuple].
+    - (* Principal-like types: [principal], or the trait. *)
+      intros t Hp _ _. exists TPrincipal. split; [reflexivity | split; [apply ST_refl |]].
+      destruct t; try discriminate Hp;
+        first [apply ST_refl | apply ST_contract_principal | apply ST_trait_principal].
+    - intros t Hp _ _. exists TPrincipal. split; [reflexivity | split; [| apply ST_refl]].
+      destruct t; try discriminate Hp;
+        first [apply ST_refl | apply ST_contract_principal | apply ST_trait_principal].
+    - intros c _ _. exists (TContract c). repeat split; apply ST_refl.
+    - intros c x Hc _ _. exists (TTrait x).
+      split; [reflexivity | split; [now apply ST_contract_trait | apply ST_refl]].
+    - intros x c Hc _ _. exists (TTrait x).
+      split; [reflexivity | split; [apply ST_refl | now apply ST_contract_trait]].
+    - intros x y _ _ _. exists TPrincipal.
+      split; [reflexivity | split; apply ST_trait_principal].
+    - intros _ _. exists []. split; [reflexivity | split; constructor].
+    - intros x s t fs gs _ IH _ IHfs Hvs Hvt. split_preds.
+      edestruct IH as (P & HP & HsP & HtP); [eassumption | eassumption |].
+      edestruct IHfs as (hs & Hh & Hfs & Hgs); [eassumption | eassumption |].
+      exists ((x, P) :: hs).
+      split; [simpl; now rewrite HP, Hh | split; now apply FS_cons].
+  Qed.
+
+  Theorem meets_join (s t : ty) :
+    has_var s = false -> has_var t = false ->
+    meets defs conforms s t -> exists u, is_join defs conforms [s; t] u.
+  Proof.
+    intros Hvs Hvt Hm.
+    destruct (meets_upper_bound s t Hm Hvs Hvt) as (P & HP & Hs & Ht).
+    apply (join_of_upper_bound defs conforms conforms_sub_trait P HP); [discriminate |].
+    apply (subtypeb_spec defs conforms conforms_sub_trait) in Hs, Ht.
+    repeat constructor; assumption.
+  Qed.
+
+  (** *** Types below an upper bound meet *)
+
+  (** A closed type other than [never] is not below a type whose head
+      has a variable: only that type itself is. *)
+  Lemma below_open (P r : ty) :
+    has_var r = false -> is_never r = false -> sub r P = true ->
+    match P with
+    | TBuff (SVar _) | TAscii (SVar _) | TUtf8 (SVar _) | TList (SVar _) _
+    | TVar _ => False
+    | _ => True
+    end.
+  Proof.
+    intros Hv Hn Hs.
+    destruct P; repeat match goal with n : size |- _ => destruct n end; try exact I;
+      destruct r; repeat match goal with n : size |- _ => destruct n end;
+      try discriminate Hn;
+      cbn [subtypeb] in Hs; apply orb_true_iff in Hs as [Hs | Hs]; try discriminate Hs;
+      apply ty_eqb_true in Hs; inversion Hs; subst;
+      unfold has_var in Hv; simpl in Hv; discriminate Hv.
+  Qed.
+
+  (** By induction on the upper bound [P]: [never] meets every type;
+      otherwise both types have the shape of [P] (the [below_] lemmas),
+      and their components meet by induction. A principal-like [P] has
+      only principal-like types below it, other than [never], which the
+      premises exclude. *)
+  Lemma below_meets (P : ty) :
+    forall s t, has_var s = false -> has_var t = false ->
+    has_principal_like s = false -> has_principal_like t = false ->
+    sub s P = true -> sub t P = true -> meets defs conforms s t.
+  Proof.
+    induction P as [| | | | | n | n | n | n E IH | E IH | E1 E2 IH1 IH2
+                    | Fs IH | x | c | x];
+      intros s t Hvs Hvt Hps Hpt Hs Ht;
+      (* [never] on either side. *)
+      (destruct (is_never s) eqn:Ens;
+       [destruct s; try discriminate Ens; apply M_never_l |]);
+      (destruct (is_never t) eqn:Ent;
+       [destruct t; try discriminate Ent; apply M_never_r |]);
+      (* A variable in [P]: nothing closed is below it. *)
+      repeat match goal with n : size |- _ =>
+               destruct n as [n | v];
+               [| exfalso; exact (below_open _ s Hvs Ens Hs)]
+             end;
+      try (exfalso; exact (below_open _ s Hvs Ens Hs)).
+    - rewrite (below_int defs conforms s Ens Hs), (below_int defs conforms t Ent Ht).
+      apply M_int.
+    - rewrite (below_uint defs conforms s Ens Hs), (below_uint defs conforms t Ent Ht).
+      apply M_uint.
+    - rewrite (below_bool defs conforms s Ens Hs), (below_bool defs conforms t Ent Ht).
+      apply M_bool.
+    - (* [principal]: only principal-like types are below it. *)
+      exfalso. apply no_principal_like_head in Hps.
+      rewrite (below_principal_like defs conforms TPrincipal eq_refl s Ens Hs) in Hps.
+      discriminate Hps.
+    - exfalso. exact (below_never defs conforms s Ens Hs).
+    - destruct (below_buff defs conforms n s Ens Hs) as [ns [Hns _]].
+      destruct (below_buff defs conforms n t Ent Ht) as [nt [Hnt _]].
+      apply as_buff_inv in Hns, Hnt. subst. apply M_buff.
+    - destruct (below_ascii defs conforms n s Ens Hs) as [ns [Hns _]].
+      destruct (below_ascii defs conforms n t Ent Ht) as [nt [Hnt _]].
+      apply as_ascii_inv in Hns, Hnt. subst. apply M_ascii.
+    - destruct (below_utf8 defs conforms n s Ens Hs) as [ns [Hns _]].
+      destruct (below_utf8 defs conforms n t Ent Ht) as [nt [Hnt _]].
+      apply as_utf8_inv in Hns, Hnt. subst. apply M_utf8.
+    - destruct (below_list defs conforms n E s Ens Hs) as [p [Hp HpE]].
+      destruct (below_list defs conforms n E t Ent Ht) as [q [Hq HqE]].
+      apply as_list_inv in Hp, Hq. subst. clear Hs Ht.
+      apply M_list. split_preds. apply IH; assumption.
+    - destruct (below_optional defs conforms E s Ens Hs) as [u [Hu HuE]].
+      destruct (below_optional defs conforms E t Ent Ht) as [w [Hw HwE]].
+      apply as_optional_inv in Hu, Hw. subst. clear Hs Ht.
+      apply M_optional. split_preds. apply IH; assumption.
+    - destruct (below_response defs conforms E1 E2 s Ens Hs) as [p [Hp [Hp1 Hp2]]].
+      destruct (below_response defs conforms E1 E2 t Ent Ht) as [q [Hq [Hq1 Hq2]]].
+      apply as_response_inv in Hp, Hq. subst. clear Hs Ht.
+      split_preds. apply M_response; [apply IH1 | apply IH2]; assumption.
+    - (* Tuples: field by field. *)
+      destruct (below_tuple defs conforms Fs s Ens Hs) as [fs [Hfs HF]].
+      destruct (below_tuple defs conforms Fs t Ent Ht) as [gs [Hgs HG]].
+      apply as_tuple_inv in Hfs, Hgs. subst. clear Hs Ht.
+      apply M_tuple. split_preds.
+      revert fs gs Hvs Hvt Hps Hpt HF HG.
+      induction IH as [| [x E] Fs HE _ IHFs];
+        intros [| [y e] fs] [| [w e'] gs] Hvs Hvt Hps Hpt HF HG;
+        cbn [fields_forall2b] in HF, HG; try discriminate; [apply FM_nil |].
+      simpl in Hvs, Hvt, Hps, Hpt.
+      repeat match goal with H : _ || _ = false |- _ =>
+               apply orb_false_iff in H as [? ?] end.
+      apply andb_prop in HF as [HF HFs]. apply andb_prop in HF as [Hyx HeE].
+      apply andb_prop in HG as [HG HGs]. apply andb_prop in HG as [Hwx HeE'].
+      apply String.eqb_eq in Hyx as ->. apply String.eqb_eq in Hwx as ->.
+      apply FM_cons; [apply HE | apply IHFs]; assumption.
+    - exfalso. apply no_principal_like_head in Hps.
+      rewrite (below_principal_like defs conforms (TTrait x) eq_refl s Ens Hs) in Hps.
+      discriminate Hps.
+    - exfalso. apply no_principal_like_head in Hps.
+      rewrite (below_principal_like defs conforms (TContract c) eq_refl s Ens Hs) in Hps.
+      discriminate Hps.
+  Qed.
+
+  (** *** Meet is the join, outside the principal-like types *)
+
+  Theorem meets_iff_join (s t : ty) :
+    has_var s = false -> has_var t = false ->
+    has_principal_like s = false -> has_principal_like t = false ->
+    meets defs conforms s t <-> exists u, is_join defs conforms [s; t] u.
+  Proof.
+    intros Hvs Hvt Hps Hpt. split; [now apply meets_join |].
+    intros [u Hu]. apply join_upper_bound in Hu.
+    inversion Hu as [| ? ? Hs Hrest]; subst.
+    inversion Hrest as [| ? ? Ht _]; subst.
+    apply (below_meets u); auto; now apply (subtypeb_spec defs conforms conforms_sub_trait).
+  Qed.
+
+End MeetJoin.
