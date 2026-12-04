@@ -1882,3 +1882,311 @@ Example meetb_examples :
 Proof. vm_compute. repeat split. Qed.
 
 End MeetBExamples.
+
+(** ** A set with an upper bound has a join
+
+    [join_of_upper_bound]: a non-empty set of types that are all
+    subtypes of one closed type [P] has a join. With [join_upper_bound]
+    (the join is an upper bound), the join is defined exactly when the
+    set has a closed upper bound. Meet needs this: when a contract's
+    parameter type is above the parameter types two traits require,
+    those types have a join, so the traits meet ([traits_meet]).
+
+    [P] must be closed, with no type or size variable ([has_var]): a
+    variable is below only itself and [never], and the join, like
+    subtyping, compares closed types, so [{(buff N)}] has no join.
+
+    The proof is by induction on [P]. The members other than [never]
+    have the shape of [P] (the [below_] lemmas), so their components
+    are below the components of [P], and have a join by induction. Among
+    principal-like types the join always exists
+    ([principal_join_exists]). *)
+
+(** [all_some f] succeeds when [f] succeeds on every element, and a
+    property of each result holds of the list of results. *)
+Lemma all_some_forall {A B} (f : A -> option B) (C : B -> Prop) (l : list A) :
+  Forall (fun a => exists b, f a = Some b /\ C b) l ->
+  exists bs, all_some f l = Some bs /\ Forall C bs.
+Proof.
+  induction 1 as [| a l [b [Hb Hc]] _ [bs [Hbs Hcs]]]; [now exists [] |].
+  exists (b :: bs). simpl. rewrite Hb, Hbs. auto.
+Qed.
+
+Lemma drop_never_not_never (ts : list ty) :
+  Forall (fun t => is_never t = false) (drop_never ts).
+Proof.
+  apply Forall_forall. intros t Ht.
+  unfold drop_never in Ht. apply filter_In in Ht as [_ Ht].
+  now apply negb_true_iff.
+Qed.
+
+Lemma fields_forall2b_refl (R : ty -> ty -> bool) (fs : list (string * ty)) :
+  (forall t, R t t = true) -> fields_forall2b R fs fs = true.
+Proof.
+  intros H. induction fs as [| [x t] fs IH]; [reflexivity |].
+  cbn [fields_forall2b]. now rewrite String.eqb_refl, H, IH.
+Qed.
+
+(** The members of a type with a component are closed when it is. *)
+Lemma has_var_fields (fs : list (string * ty)) :
+  has_var (TTuple fs) = false -> Forall (fun f => has_var (snd f) = false) fs.
+Proof.
+  unfold has_var. simpl. intros H.
+  apply Forall_forall. intros f Hf. apply not_true_iff_false. intros Ht.
+  apply (proj2 (not_true_iff_false _) H). apply existsb_exists. now exists f.
+Qed.
+
+Section UpperBound.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+
+  (** The hypothesis of [JoinSpec] ([conforms_sub_trait]): the
+      principal-like case uses [principal_join_sound], which needs it.
+      It is a hypothesis because [conforms] is a parameter, provided by
+      the host ([Host.Abi]), where it will become a lemma. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+
+  Local Abbreviation sub := (subtypeb defs conforms).
+
+  (** *** Below a type, the shape of that type
+
+      A type other than [never] below [P] has the shape of [P], and its
+      components are below those of [P]: either it is [P] itself, or one
+      rule of [subtypeb] applies at the head. *)
+
+  Local Ltac below :=
+    intros r Hn Hs; destruct r; try discriminate Hn;
+    repeat match goal with s : size |- _ => destruct s end;
+    cbn [subtypeb] in Hs;
+    (apply orb_true_iff in Hs as [Hs | Hs];
+     [ apply ty_eqb_true in Hs; inversion Hs; subst | ]);
+    try discriminate Hs.
+
+  Lemma below_never : forall r, is_never r = false -> sub r TNever = true -> False.
+  Proof. below. Qed.
+
+  Lemma below_int : forall r, is_never r = false -> sub r TInt = true -> r = TInt.
+  Proof. below. reflexivity. Qed.
+
+  Lemma below_uint : forall r, is_never r = false -> sub r TUInt = true -> r = TUInt.
+  Proof. below. reflexivity. Qed.
+
+  Lemma below_bool : forall r, is_never r = false -> sub r TBool = true -> r = TBool.
+  Proof. below. reflexivity. Qed.
+
+  Lemma below_buff (m : N) : forall r, is_never r = false ->
+    sub r (TBuff (SLit m)) = true -> exists n, as_buff r = Some n /\ True.
+  Proof. below; eexists; split; reflexivity. Qed.
+
+  Lemma below_ascii (m : N) : forall r, is_never r = false ->
+    sub r (TAscii (SLit m)) = true -> exists n, as_ascii r = Some n /\ True.
+  Proof. below; eexists; split; reflexivity. Qed.
+
+  Lemma below_utf8 (m : N) : forall r, is_never r = false ->
+    sub r (TUtf8 (SLit m)) = true -> exists n, as_utf8 r = Some n /\ True.
+  Proof. below; eexists; split; reflexivity. Qed.
+
+  Lemma below_list (m : N) (E : ty) : forall r, is_never r = false ->
+    sub r (TList (SLit m) E) = true ->
+    exists p, as_list r = Some p /\ sub (snd p) E = true.
+  Proof.
+    below; eexists; split; try reflexivity; cbn [snd].
+    - apply subtypeb_refl.
+    - now apply andb_prop in Hs as [_ Hs].
+  Qed.
+
+  Lemma below_optional (E : ty) : forall r, is_never r = false ->
+    sub r (TOptional E) = true -> exists u, as_optional r = Some u /\ sub u E = true.
+  Proof.
+    below; eexists; split; try reflexivity; [apply subtypeb_refl | exact Hs].
+  Qed.
+
+  Lemma below_response (E1 E2 : ty) : forall r, is_never r = false ->
+    sub r (TResponse E1 E2) = true ->
+    exists p, as_response r = Some p /\ sub (fst p) E1 = true /\ sub (snd p) E2 = true.
+  Proof.
+    below; eexists; split; try reflexivity; cbn [fst snd].
+    - split; apply subtypeb_refl.
+    - now apply andb_prop in Hs.
+  Qed.
+
+  Lemma below_tuple (Fs : list (string * ty)) : forall r, is_never r = false ->
+    sub r (TTuple Fs) = true ->
+    exists fs, as_tuple r = Some fs /\ fields_forall2b sub fs Fs = true.
+  Proof.
+    below; eexists; split; try reflexivity.
+    - apply fields_forall2b_refl, subtypeb_refl.
+    - exact Hs.
+  Qed.
+
+  Lemma below_principal_like (P : ty) : principal_like P = true ->
+    forall r, is_never r = false -> sub r P = true -> principal_like r = true.
+  Proof. intros HP. destruct P; try discriminate HP; below; reflexivity. Qed.
+
+  (** *** The join exists *)
+
+  (** A set of principal-like types has a join: [principal_join] always
+      answers. *)
+  Lemma principal_join_exists (rs : list ty) :
+    rs <> [] -> Forall (fun t => principal_like t = true) rs ->
+    exists u, join_shape defs conforms rs u.
+  Proof.
+    intros Hne Hp.
+    destruct (principal_join defs conforms rs) as [u |] eqn:E.
+    - exists u. now apply (principal_join_sound defs conforms conforms_sub_trait).
+    - unfold principal_join in E.
+      rewrite (proj2 (forallb_principal_like rs) Hp) in E.
+      destruct (candidates defs conforms rs) as [| c cs]; [discriminate |].
+      destruct (forallb (ty_eqb c) cs); discriminate.
+  Qed.
+
+  (** The [never] step: a set has a join when the members other than
+      [never], with a property [Q] of every member, have one. *)
+  Lemma is_join_intro (Q : ty -> Prop) (ts : list ty) :
+    ts <> [] -> Forall Q ts ->
+    (forall rs, rs <> [] -> Forall (fun t => is_never t = false /\ Q t) rs ->
+                exists u, join_shape defs conforms rs u) ->
+    exists u, is_join defs conforms ts u.
+  Proof.
+    intros Hne HQ H.
+    destruct (drop_never ts) as [| r rs] eqn:E.
+    - exists TNever. apply J_never; [exact Hne | now apply drop_never_nil].
+    - destruct (H (r :: rs)) as [u Hu]; [discriminate | | exists u; apply J_shape; now rewrite E].
+      rewrite <- E. apply Forall_forall. intros t Ht. split.
+      + exact (proj1 (Forall_forall _ _) (drop_never_not_never ts) t Ht).
+      + exact (proj1 (Forall_forall _ _) (Forall_drop_never Q ts HQ) t Ht).
+  Qed.
+
+  (** Field lists below the field list [Fs], where each field type of
+      [Fs] has the property of the induction ([IH]), have a join. *)
+  Lemma fields_join_of_upper_bound (Fs : list (string * ty)) :
+    Forall (fun F => has_var (snd F) = false ->
+                     forall ts, ts <> [] -> Forall (fun t => sub t (snd F) = true) ts ->
+                     exists u, is_join defs conforms ts u) Fs ->
+    Forall (fun F => has_var (snd F) = false) Fs ->
+    forall fss, fss <> [] -> Forall (fun fs => fields_forall2b sub fs Fs = true) fss ->
+    exists gs, fields_join defs conforms fss gs.
+  Proof.
+    induction 1 as [| [x E] Fs IHE _ IH]; intros HFs fss Hne Hfss.
+    - (* Below the empty field list, every field list is empty. *)
+      exists []. apply FJ_nil. eapply Forall_impl; [| exact Hfss].
+      intros [| [y s] fs] H; [reflexivity | discriminate H].
+    - inversion HFs as [| ? ? HE HFs']; subst.
+      (* Every field list starts with [x], at a type below [E]. *)
+      destruct (all_some_forall (as_field x)
+                  (fun p => sub (fst p) E = true /\ fields_forall2b sub (snd p) Fs = true)
+                  fss) as [ps [Hps HC]].
+      { eapply Forall_impl; [| exact Hfss].
+        intros [| [y s] fs] H; cbn [fields_forall2b] in H; [discriminate |].
+        apply andb_prop in H as [H Hrest]. apply andb_prop in H as [Hxy Hs].
+        apply String.eqb_eq in Hxy as ->.
+        exists (s, fs). split; [exact (as_field_cons x (s, fs)) | auto]. }
+      pose proof (all_some_inv (as_field x) (fun p => (x, fst p) :: snd p)
+                    (as_field_inv x) fss ps Hps) as ->.
+      assert (Hps' : ps <> []) by (intros ->; now apply Hne).
+      destruct (IHE HE (map fst ps)) as [u Hu].
+      { intros Hm. apply map_eq_nil in Hm. contradiction. }
+      { apply Forall_map. eapply Forall_impl; [| exact HC]. now intros p [Hp _]. }
+      destruct (IH HFs' (map snd ps)) as [gs Hgs].
+      { intros Hm. apply map_eq_nil in Hm. contradiction. }
+      { apply Forall_map. eapply Forall_impl; [| exact HC]. now intros p [_ Hp]. }
+      exists ((x, u) :: gs). now apply FJ_cons.
+  Qed.
+
+  Theorem join_of_upper_bound (P : ty) :
+    has_var P = false ->
+    forall ts, ts <> [] -> Forall (fun t => sub t P = true) ts ->
+    exists u, is_join defs conforms ts u.
+  Proof.
+    induction P as [| | | | | n | n | n | n E IH | E IH | E1 E2 IH1 IH2
+                    | Fs IH | x | c | x];
+      intros HP ts Hne Hts;
+      (* No variable: a size is a numeral. *)
+      repeat match goal with n : size |- _ =>
+               destruct n as [n | v]; [| unfold has_var in HP; simpl in HP;
+                                         try discriminate HP;
+                                         rewrite orb_true_r in HP; discriminate HP]
+             end;
+      try (unfold has_var in HP; simpl in HP; discriminate HP);
+      apply (is_join_intro _ ts Hne Hts); intros rs Hne' Hrs.
+    (* [int], [uint], [bool]: every member is that type. *)
+    1: exists TInt; apply JS_int; [exact Hne' |];
+       eapply Forall_impl; [| exact Hrs]; intros r [Hn Hs]; cbv beta;
+       now apply below_int.
+    1: exists TUInt; apply JS_uint; [exact Hne' |];
+       eapply Forall_impl; [| exact Hrs]; intros r [Hn Hs]; cbv beta;
+       now apply below_uint.
+    1: exists TBool; apply JS_bool; [exact Hne' |];
+       eapply Forall_impl; [| exact Hrs]; intros r [Hn Hs]; cbv beta;
+       now apply below_bool.
+    (* [never]: no member other than [never] is below it. *)
+    2: destruct rs as [| r rs]; [contradiction |];
+       inversion Hrs as [| ? ? [Hn Hs] _]; exfalso; exact (below_never r Hn Hs).
+    (* Principal-like: the join always exists. *)
+    1, 9, 10: apply principal_join_exists; [exact Hne' |];
+      eapply Forall_impl; [| exact Hrs]; intros r [Hn Hs];
+      (eapply below_principal_like; [| exact Hn | exact Hs]); reflexivity.
+    (* Buffers and strings: the largest bound. *)
+    1: destruct (all_some_forall as_buff (fun _ => True) rs) as [ns [Hns _]];
+       [ eapply Forall_impl; [| exact Hrs]; intros r [Hn Hs]; now apply (below_buff n)
+       | pose proof (all_some_inv as_buff (fun n => TBuff (SLit n)) as_buff_inv
+                       rs ns Hns) as ->;
+         exists (TBuff (SLit (max_bound ns))); apply JS_buff; intros ->; now apply Hne' ].
+    1: destruct (all_some_forall as_ascii (fun _ => True) rs) as [ns [Hns _]];
+       [ eapply Forall_impl; [| exact Hrs]; intros r [Hn Hs]; now apply (below_ascii n)
+       | pose proof (all_some_inv as_ascii (fun n => TAscii (SLit n)) as_ascii_inv
+                       rs ns Hns) as ->;
+         exists (TAscii (SLit (max_bound ns))); apply JS_ascii; intros ->; now apply Hne' ].
+    1: destruct (all_some_forall as_utf8 (fun _ => True) rs) as [ns [Hns _]];
+       [ eapply Forall_impl; [| exact Hrs]; intros r [Hn Hs]; now apply (below_utf8 n)
+       | pose proof (all_some_inv as_utf8 (fun n => TUtf8 (SLit n)) as_utf8_inv
+                       rs ns Hns) as ->;
+         exists (TUtf8 (SLit (max_bound ns))); apply JS_utf8; intros ->; now apply Hne' ].
+    - (* Lists: the largest bound, and the join of the element types. *)
+      destruct (all_some_forall as_list (fun p => sub (snd p) E = true) rs)
+        as [ps [Hps HE]].
+      { eapply Forall_impl; [| exact Hrs]. intros r [Hn Hs]. now apply (below_list n). }
+      pose proof (all_some_inv as_list (fun p => TList (SLit (fst p)) (snd p))
+                    as_list_inv rs ps Hps) as ->.
+      assert (Hps' : ps <> []) by (intros ->; now apply Hne').
+      destruct (IH HP (map snd ps)) as [e He].
+      { intros Hm. apply map_eq_nil in Hm. contradiction. }
+      { now apply Forall_map. }
+      exists (TList (SLit (max_bound (map fst ps))) e). now apply JS_list.
+    - (* Optionals: the join of the contents. *)
+      destruct (all_some_forall as_optional (fun u => sub u E = true) rs)
+        as [us [Hus HE]].
+      { eapply Forall_impl; [| exact Hrs]. intros r [Hn Hs]. now apply below_optional. }
+      pose proof (all_some_inv as_optional TOptional as_optional_inv rs us Hus) as ->.
+      assert (Hus' : us <> []) by (intros ->; now apply Hne').
+      destruct (IH HP us Hus' HE) as [e He].
+      exists (TOptional e). now apply JS_optional.
+    - (* Responses: the joins of the two sides. *)
+      apply orb_false_iff in HP as [HP1 HP2].
+      destruct (all_some_forall as_response
+                  (fun p => sub (fst p) E1 = true /\ sub (snd p) E2 = true) rs)
+        as [ps [Hps HE]].
+      { eapply Forall_impl; [| exact Hrs]. intros r [Hn Hs]. now apply below_response. }
+      pose proof (all_some_inv as_response (fun p => TResponse (fst p) (snd p))
+                    as_response_inv rs ps Hps) as ->.
+      assert (Hps' : ps <> []) by (intros ->; now apply Hne').
+      destruct (IH1 HP1 (map fst ps)) as [a Ha].
+      { intros Hm. apply map_eq_nil in Hm. contradiction. }
+      { apply Forall_map. eapply Forall_impl; [| exact HE]. now intros p [Hp _]. }
+      destruct (IH2 HP2 (map snd ps)) as [b Hb].
+      { intros Hm. apply map_eq_nil in Hm. contradiction. }
+      { apply Forall_map. eapply Forall_impl; [| exact HE]. now intros p [_ Hp]. }
+      exists (TResponse a b). now apply JS_response.
+    - (* Tuples: field by field. *)
+      destruct (all_some_forall as_tuple (fun fs => fields_forall2b sub fs Fs = true) rs)
+        as [fss [Hfss HF]].
+      { eapply Forall_impl; [| exact Hrs]. intros r [Hn Hs]. now apply below_tuple. }
+      pose proof (all_some_inv as_tuple TTuple as_tuple_inv rs fss Hfss) as ->.
+      assert (Hfss' : fss <> []) by (intros ->; now apply Hne').
+      destruct (fields_join_of_upper_bound Fs IH (has_var_fields Fs HP) fss Hfss' HF)
+        as [gs Hgs].
+      exists (TTuple gs). now apply JS_tuple.
+  Qed.
+
+End UpperBound.
