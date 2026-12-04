@@ -1665,3 +1665,220 @@ Proof.
 Qed.
 
 End MeetExamples.
+
+(** ** Deciding meet
+
+    [meetb] decides [meets]: one case per rule, chosen by the heads of
+    the two types, with the premises decided recursively. Where no rule
+    applies, a size or type variable included, the answer is [false].
+    The trait case decides [traits_meet] with [traits_meetb], which
+    asks [join] whether each pair of parameter types has a join
+    ([has_join]); [join_spec] relates it to [is_join]. *)
+
+Section MeetB.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+
+  Definition has_join (ts : list ty) : bool :=
+    match join defs conforms ts with Some _ => true | None => false end.
+
+  Fixpoint params_joinb (ps qs : list ty) : bool :=
+    match ps, qs with
+    | [], [] => true
+    | p :: ps', q :: qs' => has_join [p; q] && params_joinb ps' qs'
+    | _, _ => false
+    end.
+
+  Definition traits_meetb (x y : trait_id) : bool :=
+    match defs x, defs y with
+    | Some sx, Some sy =>
+        forallb (fun f => forallb (fun g =>
+          negb (String.eqb (fs_name f) (fs_name g))
+          || params_joinb (fs_params f) (fs_params g)) sy) sx
+    | _, _ => false
+    end.
+
+  Fixpoint meetb (s t : ty) {struct s} : bool :=
+    match s, t with
+    | TNever, _ | _, TNever => true
+    | TInt, TInt | TUInt, TUInt | TBool, TBool => true
+    | TBuff (SLit _), TBuff (SLit _)
+    | TAscii (SLit _), TAscii (SLit _)
+    | TUtf8 (SLit _), TUtf8 (SLit _) => true
+    | TList (SLit _) s', TList (SLit _) t' => meetb s' t'
+    | TOptional s', TOptional t' => meetb s' t'
+    | TResponse s1 s2, TResponse t1 t2 => meetb s1 t1 && meetb s2 t2
+    | TTuple fs, TTuple gs => fields_forall2b meetb fs gs
+    | TPrincipal, _ => principal_like t
+    | _, TPrincipal => principal_like s
+    | TContract c, TContract d => if contract_id_eq_dec c d then true else false
+    | TContract c, TTrait x | TTrait x, TContract c => conforms c x
+    | TTrait x, TTrait y => traits_meetb x y
+    | _, _ => false
+    end.
+
+  (** The hypothesis of [JoinSpec] ([conforms_sub_trait]): [join_spec]
+      needs it, because the principal-like case of [join] decides
+      subtyping with [subtypeb]. It is a hypothesis because [conforms]
+      is a parameter, provided by the host ([Host.Abi]), where it will
+      become a lemma. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+
+  Lemma has_join_spec (ts : list ty) :
+    has_join ts = true <-> exists u, is_join defs conforms ts u.
+  Proof.
+    unfold has_join. destruct (join defs conforms ts) as [u |] eqn:E; split.
+    - intros _. exists u. now apply (join_spec defs conforms conforms_sub_trait).
+    - reflexivity.
+    - discriminate.
+    - intros [u Hu]. apply (join_spec defs conforms conforms_sub_trait) in Hu.
+      congruence.
+  Qed.
+
+  Lemma params_joinb_spec (ps : list ty) :
+    forall qs, params_joinb ps qs = true <-> params_join defs conforms ps qs.
+  Proof.
+    unfold params_join.
+    induction ps as [| p ps IH]; intros [| q qs]; cbn [params_joinb];
+      split; intros H; try discriminate; try (inversion H; fail).
+    - constructor.
+    - reflexivity.
+    - apply andb_prop in H as [Hpq H].
+      constructor; [now apply has_join_spec | now apply IH].
+    - inversion H as [| ? ? ? ? Hpq Hrest]; subst.
+      apply andb_true_intro. split; [now apply has_join_spec | now apply IH].
+  Qed.
+
+  Lemma traits_meetb_spec (x y : trait_id) :
+    traits_meetb x y = true <-> traits_meet defs conforms x y.
+  Proof.
+    unfold traits_meetb, traits_meet.
+    destruct (defs x) as [sx |], (defs y) as [sy |];
+      split; try discriminate; try (intros (? & ? & H & H' & _); discriminate).
+    - rewrite forallb_forall. intros H. exists sx, sy.
+      split; [reflexivity | split; [reflexivity |]].
+      intros f g Hf Hg Hname.
+      specialize (H f Hf). rewrite forallb_forall in H. specialize (H g Hg).
+      rewrite Hname, String.eqb_refl in H. now apply params_joinb_spec.
+    - intros (sx' & sy' & Hx & Hy & H). injection Hx as <-. injection Hy as <-.
+      apply forallb_forall. intros f Hf. apply forallb_forall. intros g Hg.
+      destruct (String.eqb (fs_name f) (fs_name g)) eqn:E; [| reflexivity].
+      apply String.eqb_eq in E. now apply params_joinb_spec, H.
+  Qed.
+
+  Lemma meetb_sound (s : ty) :
+    forall t, meetb s t = true -> meets defs conforms s t.
+  Proof.
+    induction s as [| | | | | n | n | n | n s IH | s IH | s1 s2 IH1 IH2
+                    | fs IH | x | c | x];
+      intros t H; destruct t;
+      repeat match goal with n : size |- _ => destruct n end;
+      cbn [meetb principal_like] in H; try discriminate.
+    (* The rule, by the shape of the goal. *)
+    all: first
+      [ apply M_never_l | apply M_never_r
+      | apply M_int | apply M_uint | apply M_bool
+      | apply M_buff | apply M_ascii | apply M_utf8
+      | apply M_principal_l; reflexivity | apply M_principal_r; reflexivity
+      | apply M_list; now apply IH
+      | apply M_optional; now apply IH
+      | apply andb_prop in H as [H1 H2];
+        apply M_response; [now apply IH1 | now apply IH2]
+      | apply M_contract_trait, H | apply M_trait_contract, H
+      | apply M_trait_trait, traits_meetb_spec, H
+      | destruct (contract_id_eq_dec c c0) as [<- |]; [apply M_contract | discriminate]
+      | idtac ].
+    (* Tuples, field by field, with equal names. *)
+    lazymatch goal with |- meets _ _ (TTuple _) (TTuple ?gs) => revert gs H end.
+    intros gs H. apply M_tuple. revert gs H.
+    induction IH as [| [x s] fs' Hs _ IHfs];
+      intros [| [y t] gs] H; try discriminate.
+    - apply FM_nil.
+    - cbn [fields_forall2b] in H.
+      apply andb_prop in H as [H Hrest]. apply andb_prop in H as [Hxy Hst].
+      apply String.eqb_eq in Hxy as ->.
+      apply FM_cons; [apply Hs, Hst | apply IHfs, Hrest].
+  Qed.
+
+  Lemma meetb_complete (s t : ty) :
+    meets defs conforms s t -> meetb s t = true.
+  Proof.
+    (* By the joint induction principle; a list of fields decides to
+       [fields_forall2b]. *)
+    revert s t.
+    apply (meets_mut defs conforms
+             (fun s t _ => meetb s t = true)
+             (fun fs gs _ => fields_forall2b meetb fs gs = true));
+      intros.
+    (* [never] on the right, and [principal] on either side: the case
+       depends on the head of the other type. *)
+    all: lazymatch goal with
+         | |- meetb _ TNever = true => destruct t
+         | |- meetb TPrincipal _ = true => destruct t
+         | |- meetb _ TPrincipal = true => destruct t
+         | _ => idtac
+         end;
+      repeat match goal with n : size |- _ => destruct n end;
+      try discriminate; try reflexivity.
+    (* A contract literal and itself. *)
+    all: lazymatch goal with
+         | |- meetb (TContract ?c) _ = true =>
+             cbn [meetb]; now destruct (contract_id_eq_dec c c)
+         | |- meetb (TTrait _) (TTrait _) = true => now apply traits_meetb_spec
+         | _ => idtac
+         end.
+    (* Otherwise the premises decide to [true]. *)
+    all: cbn [meetb fields_forall2b]; rewrite ?String.eqb_refl;
+      repeat match goal with H : _ = true |- _ => rewrite H; clear H end;
+      reflexivity.
+  Qed.
+
+  Lemma meetb_spec (s t : ty) :
+    meetb s t = true <-> meets defs conforms s t.
+  Proof. split; [apply meetb_sound | apply meetb_complete]. Qed.
+
+End MeetB.
+
+(** The cases of clarity-vision#66, decided, with no conformance, which
+    [conforms_sub_trait] admits. Traits [ti] and [tu] require [read] on
+    [int] and on [uint], which have no join, so no contract implements
+    both: they do not meet, and neither do optionals of them, although
+    the join of those is [(optional principal)]. [narrow] and [wide]
+    meet. [int] and [uint] do not meet, nor two different contract
+    literals, nor [(list 3 int)] and [(list 2 uint)]; [(list 0 never)]
+    meets [(list 3 int)]. A size variable meets only [never]. *)
+Section MeetBExamples.
+Local Open Scope string_scope.
+
+#[local] Definition ex_read_ty (t : ty) : fn_sig :=
+  {| fs_name := "read"; fs_kind := IfPublic; fs_params := [t];
+     fs_result := TResponse TBool TUInt |}.
+
+#[local] Definition ex_meetb_defs : trait_defs := fun x =>
+  match ti_name x with
+  | "narrow" => Some [ex_read_ty (TBuff (SLit 4))]
+  | "wide" => Some [ex_read_ty (TBuff (SLit 8))]
+  | "ti" => Some [ex_read_ty TInt]
+  | "tu" => Some [ex_read_ty TUInt]
+  | _ => None
+  end.
+
+#[local] Definition ex_other_contract : contract_id :=
+  {| ci_issuer := example_principal; ci_name := "store"; ci_wf := eq_refl |}.
+
+Example meetb_examples :
+  let m := meetb ex_meetb_defs (fun _ _ => false) in
+  let tr (name : string) := TTrait (ex_trait name) in
+  m (tr "ti") (tr "tu") = false
+  /\ m (TOptional (tr "ti")) (TOptional (tr "tu")) = false
+  /\ m (tr "narrow") (tr "wide") = true
+  /\ m TInt TUInt = false
+  /\ m (TContract example_contract) (TContract ex_other_contract) = false
+  /\ m (TList (SLit 3) TInt) (TList (SLit 2) TUInt) = false
+  /\ m (TList (SLit 0) TNever) (TList (SLit 3) TInt) = true
+  /\ m (TBuff (SVar "N")) (TBuff (SLit 4)) = false
+  /\ m (TBuff (SVar "N")) TNever = true.
+Proof. vm_compute. repeat split. Qed.
+
+End MeetBExamples.
