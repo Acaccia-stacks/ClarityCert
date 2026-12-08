@@ -938,3 +938,31 @@ Example context_sigs_examples :
   match context_record with SgTuple fs => length fs = 12 | _ => False end
   /\ map sg_params (context_sigs CxGetCurrentContext) = [[]].
 Proof. split; reflexivity. Qed.
+
+(** ** 3.10 Events and control
+
+    [emit] takes an event by reference, [(event T)], and a value of [T].
+    Unlike [var], [map] and the tokens, an event reference bounds [T]
+    only from above: the named definition's declared type is a supertype
+    of [T] (2.6.2), so the value may be narrower than the event. That
+    rule is instantiation's; the signature only records the reference.
+    [log] returns its argument; [panic] returns [never]. *)
+
+Section ControlSigs.
+Local Open Scope string_scope.
+
+Definition control_sigs (p : control_prim) : list signature :=
+  match p with
+  (* [((event T) T) -> bool] *)
+  | EvEmit => [ref_sig (REvent (SgVar "T")) [SgVar "T"] SgBool]
+  (* [(T) -> T] *)
+  | EvLog => [fixed_sig [SgVar "T"] (SgVar "T")]
+  (* [() -> never] *)
+  | EvPanic => [fixed_sig [] SgNever]
+  end.
+
+End ControlSigs.
+
+(** [emit] is the example of the signature language. *)
+Example control_sigs_examples : control_sigs EvEmit = [ex_emit].
+Proof. reflexivity. Qed.
