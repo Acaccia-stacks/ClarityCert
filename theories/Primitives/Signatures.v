@@ -228,3 +228,260 @@ Local Open Scope string_scope.
      sg_rest := None; sg_result := SgBool; sg_conds := [] |}.
 
 End SignatureExamples.
+
+(** ** The primitives
+
+    The 71 primitives of chapter 3, one inductive per section (3.1 to
+    3.10), so that the semantics of a section, in its own file, matches
+    on that section's primitives alone. [prim] gathers them, and
+    [prim_name] gives the name a contract writes.
+
+    The count of each section and the total are those of 3.11, and the
+    names are distinct ([prim_counts], [prim_names_distinct]). Every
+    primitive is in [all_prims] ([all_prims_complete]), so the counts
+    are those of the inductives, not of a list that could miss one. *)
+
+(** 3.1 Arithmetic. *)
+Inductive arith_prim :=
+| ArAdd | ArSub | ArMul | ArDiv | ArMod | ArToInt | ArToUInt
+| ArBitAnd | ArBitOr | ArBitXor | ArBitNot | ArBitShiftLeft | ArBitShiftRight.
+
+(** 3.2 Comparison and equality. *)
+Inductive compare_prim :=
+| CmpLt | CmpLe | CmpGt | CmpGe | CmpIsEq.
+
+(** 3.3 Sequences. *)
+Inductive seq_prim :=
+| SqLen | SqConcat | SqElementAt | SqSlice | SqAsMaxLen
+| SqMap | SqFilter | SqFoldLeft | SqFoldRight.
+
+(** 3.4 Conversions and serialization, with Bitcoin transaction
+    parsing. *)
+Inductive conv_prim :=
+| CvBuffToUIntBE | CvUIntToBuffBE | CvUIntToBuffLE | CvIntToBuffBE
+| CvIntToBuffLE | CvToConsensusBuff | CvFromConsensusBuff
+| CvGetBitcoinTxOutput.
+
+(** 3.5 Principals. *)
+Inductive principal_prim :=
+| PrPrincipalToAscii | PrContractHash.
+
+(** 3.6 Cryptography. *)
+Inductive crypto_prim :=
+| CrRipemd160 | CrSha256 | CrSha512 | CrSha512_256 | CrKeccak256
+| CrSecp256k1Recover | CrSecp256k1Verify | CrSecp256k1Decompress
+| CrSecp256r1Verify | CrEd25519Verify.
+
+(** 3.7 Contract storage. *)
+Inductive storage_prim :=
+| StVarGet | StVarSet | StMapGet | StMapSet | StMapDelete.
+
+(** 3.8 Assets. *)
+Inductive asset_prim :=
+| AsFtMint | AsFtBurn | AsFtTransfer | AsFtGetBalance | AsFtGetSupply
+| AsNftMint | AsNftBurn | AsNftTransfer | AsNftGetOwner
+| AsStxTransfer | AsStxBurn | AsStxAccount.
+
+(** 3.9 Transaction and chain context. *)
+Inductive context_prim :=
+| CxGetCurrentContext | CxGetStacksBlockInfo | CxGetTenureInfo
+| CxGetBurnBlockInfo.
+
+(** 3.10 Events and control. *)
+Inductive control_prim :=
+| EvEmit | EvLog | EvPanic.
+
+Inductive prim :=
+| PrimArith (p : arith_prim)
+| PrimCompare (p : compare_prim)
+| PrimSeq (p : seq_prim)
+| PrimConv (p : conv_prim)
+| PrimPrincipal (p : principal_prim)
+| PrimCrypto (p : crypto_prim)
+| PrimStorage (p : storage_prim)
+| PrimAsset (p : asset_prim)
+| PrimContext (p : context_prim)
+| PrimControl (p : control_prim).
+
+(** *** Names *)
+
+Section Names.
+Local Open Scope string_scope.
+
+Definition arith_name (p : arith_prim) : string :=
+  match p with
+  | ArAdd => "+" | ArSub => "-" | ArMul => "*" | ArDiv => "/"
+  | ArMod => "mod" | ArToInt => "to-int" | ArToUInt => "to-uint"
+  | ArBitAnd => "bit-and" | ArBitOr => "bit-or" | ArBitXor => "bit-xor"
+  | ArBitNot => "bit-not" | ArBitShiftLeft => "bit-shift-left"
+  | ArBitShiftRight => "bit-shift-right"
+  end.
+
+Definition compare_name (p : compare_prim) : string :=
+  match p with
+  | CmpLt => "<" | CmpLe => "<=" | CmpGt => ">" | CmpGe => ">="
+  | CmpIsEq => "is-eq"
+  end.
+
+Definition seq_name (p : seq_prim) : string :=
+  match p with
+  | SqLen => "len" | SqConcat => "concat" | SqElementAt => "element-at?"
+  | SqSlice => "slice?" | SqAsMaxLen => "as-max-len?" | SqMap => "map"
+  | SqFilter => "filter" | SqFoldLeft => "fold-left"
+  | SqFoldRight => "fold-right"
+  end.
+
+Definition conv_name (p : conv_prim) : string :=
+  match p with
+  | CvBuffToUIntBE => "buff-to-uint-be"
+  | CvUIntToBuffBE => "uint-to-buff-be"
+  | CvUIntToBuffLE => "uint-to-buff-le"
+  | CvIntToBuffBE => "int-to-buff-be"
+  | CvIntToBuffLE => "int-to-buff-le"
+  | CvToConsensusBuff => "to-consensus-buff"
+  | CvFromConsensusBuff => "from-consensus-buff?"
+  | CvGetBitcoinTxOutput => "get-bitcoin-tx-output?"
+  end.
+
+Definition principal_name (p : principal_prim) : string :=
+  match p with
+  | PrPrincipalToAscii => "principal-to-ascii"
+  | PrContractHash => "contract-hash?"
+  end.
+
+Definition crypto_name (p : crypto_prim) : string :=
+  match p with
+  | CrRipemd160 => "ripemd160" | CrSha256 => "sha256" | CrSha512 => "sha512"
+  | CrSha512_256 => "sha512/256" | CrKeccak256 => "keccak256"
+  | CrSecp256k1Recover => "secp256k1-recover?"
+  | CrSecp256k1Verify => "secp256k1-verify"
+  | CrSecp256k1Decompress => "secp256k1-decompress?"
+  | CrSecp256r1Verify => "secp256r1-verify"
+  | CrEd25519Verify => "ed25519-verify"
+  end.
+
+Definition storage_name (p : storage_prim) : string :=
+  match p with
+  | StVarGet => "var-get" | StVarSet => "var-set" | StMapGet => "map-get?"
+  | StMapSet => "map-set" | StMapDelete => "map-delete"
+  end.
+
+Definition asset_name (p : asset_prim) : string :=
+  match p with
+  | AsFtMint => "ft-mint?" | AsFtBurn => "ft-burn?"
+  | AsFtTransfer => "ft-transfer?" | AsFtGetBalance => "ft-get-balance"
+  | AsFtGetSupply => "ft-get-supply" | AsNftMint => "nft-mint?"
+  | AsNftBurn => "nft-burn?" | AsNftTransfer => "nft-transfer?"
+  | AsNftGetOwner => "nft-get-owner?" | AsStxTransfer => "stx-transfer?"
+  | AsStxBurn => "stx-burn?" | AsStxAccount => "stx-account"
+  end.
+
+Definition context_name (p : context_prim) : string :=
+  match p with
+  | CxGetCurrentContext => "get-current-context"
+  | CxGetStacksBlockInfo => "get-stacks-block-info?"
+  | CxGetTenureInfo => "get-tenure-info?"
+  | CxGetBurnBlockInfo => "get-burn-block-info?"
+  end.
+
+Definition control_name (p : control_prim) : string :=
+  match p with
+  | EvEmit => "emit" | EvLog => "log" | EvPanic => "panic"
+  end.
+
+End Names.
+
+Definition prim_name (p : prim) : string :=
+  match p with
+  | PrimArith p => arith_name p
+  | PrimCompare p => compare_name p
+  | PrimSeq p => seq_name p
+  | PrimConv p => conv_name p
+  | PrimPrincipal p => principal_name p
+  | PrimCrypto p => crypto_name p
+  | PrimStorage p => storage_name p
+  | PrimAsset p => asset_name p
+  | PrimContext p => context_name p
+  | PrimControl p => control_name p
+  end.
+
+(** *** All the primitives, counted *)
+
+Definition all_arith : list arith_prim :=
+  [ArAdd; ArSub; ArMul; ArDiv; ArMod; ArToInt; ArToUInt; ArBitAnd; ArBitOr;
+   ArBitXor; ArBitNot; ArBitShiftLeft; ArBitShiftRight].
+Definition all_compare : list compare_prim :=
+  [CmpLt; CmpLe; CmpGt; CmpGe; CmpIsEq].
+Definition all_seq : list seq_prim :=
+  [SqLen; SqConcat; SqElementAt; SqSlice; SqAsMaxLen; SqMap; SqFilter;
+   SqFoldLeft; SqFoldRight].
+Definition all_conv : list conv_prim :=
+  [CvBuffToUIntBE; CvUIntToBuffBE; CvUIntToBuffLE; CvIntToBuffBE;
+   CvIntToBuffLE; CvToConsensusBuff; CvFromConsensusBuff;
+   CvGetBitcoinTxOutput].
+Definition all_principal : list principal_prim :=
+  [PrPrincipalToAscii; PrContractHash].
+Definition all_crypto : list crypto_prim :=
+  [CrRipemd160; CrSha256; CrSha512; CrSha512_256; CrKeccak256;
+   CrSecp256k1Recover; CrSecp256k1Verify; CrSecp256k1Decompress;
+   CrSecp256r1Verify; CrEd25519Verify].
+Definition all_storage : list storage_prim :=
+  [StVarGet; StVarSet; StMapGet; StMapSet; StMapDelete].
+Definition all_asset : list asset_prim :=
+  [AsFtMint; AsFtBurn; AsFtTransfer; AsFtGetBalance; AsFtGetSupply;
+   AsNftMint; AsNftBurn; AsNftTransfer; AsNftGetOwner; AsStxTransfer;
+   AsStxBurn; AsStxAccount].
+Definition all_context : list context_prim :=
+  [CxGetCurrentContext; CxGetStacksBlockInfo; CxGetTenureInfo;
+   CxGetBurnBlockInfo].
+Definition all_control : list control_prim := [EvEmit; EvLog; EvPanic].
+
+Definition all_prims : list prim :=
+  map PrimArith all_arith ++ map PrimCompare all_compare
+  ++ map PrimSeq all_seq ++ map PrimConv all_conv
+  ++ map PrimPrincipal all_principal ++ map PrimCrypto all_crypto
+  ++ map PrimStorage all_storage ++ map PrimAsset all_asset
+  ++ map PrimContext all_context ++ map PrimControl all_control.
+
+Lemma all_prims_complete (p : prim) : In p all_prims.
+Proof.
+  unfold all_prims. rewrite !in_app_iff, !in_map_iff.
+  destruct p as [p | p | p | p | p | p | p | p | p | p];
+    [left | do 1 right; left | do 2 right; left | do 3 right; left
+    | do 4 right; left | do 5 right; left | do 6 right; left
+    | do 7 right; left | do 8 right; left | do 9 right];
+    exists p; split; trivial; destruct p; simpl; tauto.
+Qed.
+
+(** The counts of 3.11: arithmetic 13, comparison and equality 5,
+    sequences 9, conversions 8, principals 2, cryptography 10, storage
+    5, assets 12, context 4, events and control 3; 71 in all. *)
+Example prim_counts :
+  length all_arith = 13 /\ length all_compare = 5 /\ length all_seq = 9
+  /\ length all_conv = 8 /\ length all_principal = 2
+  /\ length all_crypto = 10 /\ length all_storage = 5
+  /\ length all_asset = 12 /\ length all_context = 4
+  /\ length all_control = 3 /\ length all_prims = 71.
+Proof. repeat split. Qed.
+
+(** A list of names with no repetition, decided. *)
+Fixpoint distinctb (l : list string) : bool :=
+  match l with
+  | [] => true
+  | x :: rest => negb (existsb (String.eqb x) rest) && distinctb rest
+  end.
+
+Lemma distinctb_NoDup (l : list string) : distinctb l = true -> NoDup l.
+Proof.
+  induction l as [| x rest IH]; simpl; intros H; [constructor |].
+  apply andb_prop in H as [Hx Hrest]. constructor; [| now apply IH].
+  intros Hin. apply negb_true_iff in Hx.
+  assert (existsb (String.eqb x) rest = true)
+    by (apply existsb_exists; exists x; split; [exact Hin | apply String.eqb_refl]).
+  congruence.
+Qed.
+
+(** Two primitives never share a name, so a name selects at most one
+    primitive. *)
+Lemma prim_names_distinct : NoDup (map prim_name all_prims).
+Proof. apply distinctb_NoDup. vm_compute. reflexivity. Qed.

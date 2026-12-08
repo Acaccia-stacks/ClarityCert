@@ -24,7 +24,7 @@ they will cover. Written so far:
 | `Syntax/Ast.v` | The abstract syntax of Part S of the grammar: source types; literals; expressions with their induction principle; definitions; contracts |
 | `Typing/Elaborate.v` | Deployer-relative contracts; the values of literals |
 | `Typing/Subtyping.v` | Sub-traits and equivalent traits; the subtyping relation as the spec defines it, and its decision procedure; the join of a set of types as a relation, an upper bound, and as a function proved equivalent to it; the meet relation, with the resolution of clarity-vision#66, and its decision procedure; a set with a closed upper bound has a join; meet is sound: two closed types with a common subtype that does not mention `never` meet; meet and the join agree on types with no principal-like type inside |
-| `Primitives/Signatures.v` | The signature language: kind variables, size arithmetic, size and type parameters, conditions |
+| `Primitives/Signatures.v` | The signature language: kind variables, size arithmetic, size and type parameters, conditions; the 71 primitives by section, with their names, counted as in 3.11 |
 
 Next: the signatures of the 71 primitives, one section per spec section 3.1–3.10. The type depth function
 waits on clarity-vision#60. No metatheorem is stated yet.
