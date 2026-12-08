@@ -772,3 +772,46 @@ Example crypto_sigs_examples :
       [CrRipemd160; CrSha256; CrSha512; CrSha512_256; CrKeccak256]
   = [[buff 20]; [buff 32]; [buff 64]; [buff 32]; [buff 32]].
 Proof. reflexivity. Qed.
+
+(** ** 3.7 Contract storage
+
+    Each primitive takes a data variable or a map by reference, [(var
+    T)] or [(map K V)] (2.3.7), then values. That the named definition's
+    declared types are identical to [T], or to [K] and [V], with no
+    subtyping either way, is part of instantiation (2.6.2), not of the
+    signature. *)
+
+Section StorageSigs.
+Local Open Scope string_scope.
+
+(** A signature whose first parameter is a reference. *)
+Definition ref_sig (r : ref_kind sig_ty) (params : list sig_ty) (result : sig_ty)
+    : signature :=
+  {| sg_params := PReference r :: map PValue params; sg_rest := None;
+     sg_result := result; sg_conds := [] |}.
+
+Definition var_ref : ref_kind sig_ty := RVar (SgVar "T").
+Definition map_ref : ref_kind sig_ty := RMap (SgVar "K") (SgVar "V").
+
+Definition storage_sigs (p : storage_prim) : list signature :=
+  match p with
+  (* [((var T)) -> T] *)
+  | StVarGet => [ref_sig var_ref [] (SgVar "T")]
+  (* [((var T) T) -> bool] *)
+  | StVarSet => [ref_sig var_ref [SgVar "T"] SgBool]
+  (* [((map K V) K) -> (optional V)] *)
+  | StMapGet => [ref_sig map_ref [SgVar "K"] (SgOptional (SgVar "V"))]
+  (* [((map K V) K V) -> bool] *)
+  | StMapSet => [ref_sig map_ref [SgVar "K"; SgVar "V"] SgBool]
+  (* [((map K V) K) -> bool] *)
+  | StMapDelete => [ref_sig map_ref [SgVar "K"] SgBool]
+  end.
+
+End StorageSigs.
+
+(** [map-set] takes the map, a key and a value. *)
+Example storage_sigs_examples :
+  map sg_params (storage_sigs StMapSet)
+  = [[PReference (RMap (SgVar "K") (SgVar "V"));
+      PValue (SgVar "K"); PValue (SgVar "V")]].
+Proof. reflexivity. Qed.
