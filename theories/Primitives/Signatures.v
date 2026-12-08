@@ -708,3 +708,22 @@ Example conv_sigs_examples :
   /\ conv_sigs CvToConsensusBuff = [ex_to_consensus_buff]
   /\ map sg_params (conv_sigs CvIntToBuffLE) = [[PValue SgInt; PSize "W"]].
 Proof. repeat split. Qed.
+
+(** ** 3.5 Principals
+
+    Two fixed signatures. [principal-to-ascii]'s bound, 82, is the
+    longest text form: 41 characters of address, the dot, and 40 of
+    contract name. *)
+
+Definition principal_sigs (p : principal_prim) : list signature :=
+  match p with
+  (* [(principal) -> (string-ascii 82)] *)
+  | PrPrincipalToAscii => [fixed_sig [SgPrincipal] (SgAscii (SzLit 82))]
+  (* [(principal) -> (response (buff 32) uint)] *)
+  | PrContractHash =>
+      [fixed_sig [SgPrincipal] (SgResponse (SgBuff (SzLit 32)) SgUInt)]
+  end.
+
+Example principal_sigs_examples :
+  principal_sigs PrPrincipalToAscii = [fixed_sig [SgPrincipal] (SgAscii (SzLit 82))].
+Proof. reflexivity. Qed.
