@@ -649,3 +649,62 @@ Example seq_sigs_examples :
   /\ seq_sigs SqConcat = [ex_concat]
   /\ seq_sigs SqMap = [ex_map].
 Proof. repeat split; repeat constructor. Qed.
+
+(** ** 3.4 Conversions and serialization
+
+    - The four [*-to-buff-*] primitives take a size term, which fixes
+      the width [W] of the result, "at most 16" ([CSizeAtMost]).
+    - [to-consensus-buff]'s result bound is [serialized-size(T)] of its
+      argument's type, which "MUST be storable" ([CStorable]).
+    - [from-consensus-buff?] takes a type expression, which fixes [T],
+      also storable.
+    - [get-bitcoin-tx-output?] returns a tuple. A tuple type keeps its
+      fields in ascending byte order of name (see [Syntax.Types]), so
+      the spec's [{ script, amount, txid }] is written with [amount]
+      first: the same type, as field order does not matter (2.3.1). *)
+
+Section ConvSigs.
+Local Open Scope string_scope.
+
+(** The [*-to-buff-*] row, from an integer type: [(I size) -> (buff W)],
+    [W] at most 16. *)
+Definition to_buff_sig (i : sig_ty) : signature :=
+  {| sg_params := [PValue i; PSize "W"]; sg_rest := None;
+     sg_result := SgBuff (SzVar "W"); sg_conds := [CSizeAtMost "W" 16] |}.
+
+Definition bitcoin_tx_output : sig_ty :=
+  SgTuple [("amount", SgUInt); ("script", SgBuff (SzLit 1024));
+           ("txid", SgBuff (SzLit 32))].
+
+Definition conv_sigs (p : conv_prim) : list signature :=
+  match p with
+  (* [((buff 16)) -> uint] *)
+  | CvBuffToUIntBE => [fixed_sig [SgBuff (SzLit 16)] SgUInt]
+  (* [(uint size) -> (buff W)] and [(int size) -> (buff W)] *)
+  | CvUIntToBuffBE | CvUIntToBuffLE => [to_buff_sig SgUInt]
+  | CvIntToBuffBE | CvIntToBuffLE => [to_buff_sig SgInt]
+  (* [(T) -> (buff serialized-size(T))], [T] storable *)
+  | CvToConsensusBuff =>
+      [{| sg_params := [PValue (SgVar "T")]; sg_rest := None;
+          sg_result := SgBuff (SzSerialized (SgVar "T"));
+          sg_conds := [CStorable "T"] |}]
+  (* [(type (buff N)) -> (optional T)], [T] storable *)
+  | CvFromConsensusBuff =>
+      [{| sg_params := [PType "T"; PValue (SgBuff (SzVar "N"))]; sg_rest := None;
+          sg_result := SgOptional (SgVar "T"); sg_conds := [CStorable "T"] |}]
+  (* [((buff N) uint) -> (response { amount: uint, script: (buff 1024),
+     txid: (buff 32) } uint)] *)
+  | CvGetBitcoinTxOutput =>
+      [fixed_sig [SgBuff (SzVar "N"); SgUInt] (SgResponse bitcoin_tx_output SgUInt)]
+  end.
+
+End ConvSigs.
+
+(** [uint-to-buff-be] and [to-consensus-buff] are the examples of the
+    signature language; [int-to-buff-le] takes an [int] and the same
+    size term. *)
+Example conv_sigs_examples :
+  conv_sigs CvUIntToBuffBE = [ex_uint_to_buff_be]
+  /\ conv_sigs CvToConsensusBuff = [ex_to_consensus_buff]
+  /\ map sg_params (conv_sigs CvIntToBuffLE) = [[PValue SgInt; PSize "W"]].
+Proof. repeat split. Qed.
