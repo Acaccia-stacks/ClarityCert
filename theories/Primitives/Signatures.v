@@ -815,3 +815,66 @@ Example storage_sigs_examples :
   = [[PReference (RMap (SgVar "K") (SgVar "V"));
       PValue (SgVar "K"); PValue (SgVar "V")]].
 Proof. reflexivity. Qed.
+
+(** ** 3.8 Assets
+
+    The [ft-*] primitives take a fungible token by reference, which has
+    no type; the [nft-*] primitives take a non-fungible token,
+    [(non-fungible-token T)], and identifiers of its type [T] (as for
+    storage, the declared type must be identical, 2.6.2). The STX
+    primitives take values only. The operations that can fail return
+    [(response bool uint)], with the [err] codes of the table.
+
+    [stx-account]'s tuple is written as the spec writes it: its fields,
+    [locked], [unlock-height] and [unlocked], are already in byte order,
+    since [-] is below [e]. *)
+
+Section AssetSigs.
+Local Open Scope string_scope.
+
+Definition asset_result : sig_ty := SgResponse SgBool SgUInt.
+Definition ft_ref : ref_kind sig_ty := RFungibleToken.
+Definition nft_ref : ref_kind sig_ty := RNonFungibleToken (SgVar "T").
+
+Definition stx_account : sig_ty :=
+  SgTuple [("locked", SgUInt); ("unlock-height", SgUInt); ("unlocked", SgUInt)].
+
+Definition asset_sigs (p : asset_prim) : list signature :=
+  match p with
+  (* [((fungible-token) uint principal) -> (response bool uint)] *)
+  | AsFtMint | AsFtBurn => [ref_sig ft_ref [SgUInt; SgPrincipal] asset_result]
+  (* [((fungible-token) uint principal principal) -> (response bool uint)] *)
+  | AsFtTransfer =>
+      [ref_sig ft_ref [SgUInt; SgPrincipal; SgPrincipal] asset_result]
+  (* [((fungible-token) principal) -> uint] *)
+  | AsFtGetBalance => [ref_sig ft_ref [SgPrincipal] SgUInt]
+  (* [((fungible-token)) -> uint] *)
+  | AsFtGetSupply => [ref_sig ft_ref [] SgUInt]
+  (* [((non-fungible-token T) T principal) -> (response bool uint)] *)
+  | AsNftMint | AsNftBurn =>
+      [ref_sig nft_ref [SgVar "T"; SgPrincipal] asset_result]
+  (* [((non-fungible-token T) T principal principal) -> (response bool uint)] *)
+  | AsNftTransfer =>
+      [ref_sig nft_ref [SgVar "T"; SgPrincipal; SgPrincipal] asset_result]
+  (* [((non-fungible-token T) T) -> (optional principal)] *)
+  | AsNftGetOwner => [ref_sig nft_ref [SgVar "T"] (SgOptional SgPrincipal)]
+  (* [(uint principal principal (optional (buff 34))) -> (response bool uint)] *)
+  | AsStxTransfer =>
+      [fixed_sig [SgUInt; SgPrincipal; SgPrincipal; SgOptional (SgBuff (SzLit 34))]
+         asset_result]
+  (* [(uint principal) -> (response bool uint)] *)
+  | AsStxBurn => [fixed_sig [SgUInt; SgPrincipal] asset_result]
+  (* [(principal) -> { locked: uint, unlock-height: uint, unlocked: uint }] *)
+  | AsStxAccount => [fixed_sig [SgPrincipal] stx_account]
+  end.
+
+End AssetSigs.
+
+(** [ft-get-supply] takes only the token; [nft-transfer?] the token, an
+    identifier, the sender and the recipient. *)
+Example asset_sigs_examples :
+  map sg_params (asset_sigs AsFtGetSupply) = [[PReference RFungibleToken]]
+  /\ map sg_params (asset_sigs AsNftTransfer)
+     = [[PReference (RNonFungibleToken (SgVar "T")); PValue (SgVar "T");
+         PValue SgPrincipal; PValue SgPrincipal]].
+Proof. split; reflexivity. Qed.
