@@ -966,3 +966,169 @@ End ControlSigs.
 (** [emit] is the example of the signature language. *)
 Example control_sigs_examples : control_sigs EvEmit = [ex_emit].
 Proof. reflexivity. Qed.
+
+(** ** All the signatures
+
+    [prim_sigs] gives each primitive its signatures, one per member of
+    its family. Three properties of the whole table are checked by
+    computation:
+    - every primitive has a signature ([prim_sigs_nonempty]);
+    - every tuple has its fields in strictly ascending byte order, as a
+      tuple type must ([prim_sigs_sorted], see [Syntax.Types]);
+    - every variable of a result or a condition occurs in a parameter
+      ([prim_sigs_vars_fixed]). Spec 2.3.5 requires it of a definition,
+      "each MUST occur in at least one parameter", and instantiation
+      relies on it: a variable that no argument fixes has no least
+      instantiation. A size or type parameter fixes the variable it
+      names, and a reference fixes the variables it mentions. *)
+
+Definition prim_sigs (p : prim) : list signature :=
+  match p with
+  | PrimArith p => arith_sigs p
+  | PrimCompare p => compare_sigs p
+  | PrimSeq p => seq_sigs p
+  | PrimConv p => conv_sigs p
+  | PrimPrincipal p => principal_sigs p
+  | PrimCrypto p => crypto_sigs p
+  | PrimStorage p => storage_sigs p
+  | PrimAsset p => asset_sigs p
+  | PrimContext p => context_sigs p
+  | PrimControl p => control_sigs p
+  end.
+
+Lemma prim_sigs_nonempty : forall p, prim_sigs p <> [].
+Proof.
+  assert (H : forallb (fun p => match prim_sigs p with [] => false | _ => true end)
+                all_prims = true) by (vm_compute; reflexivity).
+  intros p Hp. rewrite forallb_forall in H.
+  specialize (H p (all_prims_complete p)). now rewrite Hp in H.
+Qed.
+
+(** *** The types a signature mentions *)
+
+(** Every type a parameter, the rest parameter or the result mentions at
+    its top: the types of value parameters and references. *)
+Definition param_tys (s : signature) : list sig_ty :=
+  flat_map (fun q => match q with
+                     | PValue t => [t]
+                     | PReference r => ref_kind_tys r
+                     | PSize _ | PType _ => []
+                     end) (sg_params s)
+  ++ match sg_rest s with Some t => [t] | None => [] end.
+
+Definition sig_tys (s : signature) : list sig_ty := sg_result s :: param_tys s.
+
+(** *** Sorted tuples *)
+
+(** Strictly ascending, by [String.ltb], which compares byte by byte. *)
+Fixpoint ascending (xs : list string) : bool :=
+  match xs with
+  | x :: ((y :: _) as rest) => String.ltb x y && ascending rest
+  | _ => true
+  end.
+
+Fixpoint ty_sorted (t : sig_ty) : bool :=
+  match t with
+  | SgBuff n | SgAscii n | SgUtf8 n | SgSeq _ n => size_sorted n
+  | SgList n u => size_sorted n && ty_sorted u
+  | SgOptional u => ty_sorted u
+  | SgResponse u e => ty_sorted u && ty_sorted e
+  | SgTuple fields =>
+      ascending (map fst fields)
+      && (fix go (fs : list (string * sig_ty)) : bool :=
+            match fs with
+            | [] => true
+            | (_, u) :: rest => ty_sorted u && go rest
+            end) fields
+  | _ => true
+  end
+
+with size_sorted (n : sig_size) : bool :=
+  match n with
+  | SzAdd a b | SzMul a b => size_sorted a && size_sorted b
+  | SzSerialized t => ty_sorted t
+  | _ => true
+  end.
+
+Lemma prim_sigs_sorted :
+  forallb (fun p => forallb (fun s => forallb ty_sorted (sig_tys s)) (prim_sigs p))
+    all_prims = true.
+Proof. vm_compute. reflexivity. Qed.
+
+(** *** Variables fixed by parameters *)
+
+(** The three kinds of variables, with separate names. *)
+Inductive sig_var :=
+| VType (x : string)
+| VSize (x : string)
+| VKind (x : string).
+
+Definition sig_var_eqb (v w : sig_var) : bool :=
+  match v, w with
+  | VType x, VType y | VSize x, VSize y | VKind x, VKind y => String.eqb x y
+  | _, _ => false
+  end.
+
+Fixpoint ty_vars (t : sig_ty) : list sig_var :=
+  match t with
+  | SgBuff n | SgAscii n | SgUtf8 n => size_vars n
+  | SgList n u => size_vars n ++ ty_vars u
+  | SgOptional u => ty_vars u
+  | SgResponse u e => ty_vars u ++ ty_vars e
+  | SgTuple fields =>
+      (fix go (fs : list (string * sig_ty)) : list sig_var :=
+         match fs with
+         | [] => []
+         | (_, u) :: rest => ty_vars u ++ go rest
+         end) fields
+  | SgVar x => [VType x]
+  | SgSeq s n => VKind s :: size_vars n
+  | SgElem s => [VKind s]
+  | _ => []
+  end
+
+with size_vars (n : sig_size) : list sig_var :=
+  match n with
+  | SzVar x => [VSize x]
+  | SzAdd a b | SzMul a b => size_vars a ++ size_vars b
+  | SzSerialized t => ty_vars t
+  | _ => []
+  end.
+
+(** The variables the parameters fix, and those the result and the
+    conditions use. *)
+Definition fixed_vars (s : signature) : list sig_var :=
+  flat_map ty_vars (param_tys s)
+  ++ flat_map (fun q => match q with
+                        | PSize n => [VSize n]
+                        | PType t => [VType t]
+                        | _ => []
+                        end) (sg_params s).
+
+Definition used_vars (s : signature) : list sig_var :=
+  ty_vars (sg_result s)
+  ++ flat_map (fun c => match c with
+                        | CStorable t => [VType t]
+                        | CSizeAtMost n _ => [VSize n]
+                        end) (sg_conds s).
+
+Definition vars_fixed (s : signature) : bool :=
+  forallb (fun v => existsb (sig_var_eqb v) (fixed_vars s)) (used_vars s).
+
+Lemma prim_sigs_vars_fixed :
+  forallb (fun p => forallb vars_fixed (prim_sigs p)) all_prims = true.
+Proof. vm_compute. reflexivity. Qed.
+
+(** The checks are not vacuous: a tuple out of order, and a result
+    variable that no parameter mentions, are caught. [as-max-len?]
+    passes because its size parameter fixes [M]. *)
+Section CheckExamples.
+Local Open Scope string_scope.
+
+Example check_examples :
+  ty_sorted (SgTuple [("b", SgInt); ("a", SgInt)]) = false
+  /\ vars_fixed (fixed_sig [SgVar "T"] (SgVar "U")) = false
+  /\ forallb vars_fixed (seq_sigs SqAsMaxLen) = true.
+Proof. vm_compute. repeat split. Qed.
+
+End CheckExamples.
