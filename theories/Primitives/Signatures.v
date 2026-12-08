@@ -878,3 +878,63 @@ Example asset_sigs_examples :
      = [[PReference (RNonFungibleToken (SgVar "T")); PValue (SgVar "T");
          PValue SgPrincipal; PValue SgPrincipal]].
 Proof. split; reflexivity. Qed.
+
+(** ** 3.9 Transaction and chain context
+
+    [get-current-context] returns the context record; the three lookups
+    take a height and return an optional record. The records are tuples,
+    written here with their fields in byte order, as every tuple type
+    is: the context record's [sender], [caller], [sponsor], ... become
+    [burn-height], [caller], [chain-id], .... *)
+
+Section ContextSigs.
+Local Open Scope string_scope.
+
+Definition buff32 : sig_ty := SgBuff (SzLit 32).
+
+(** [context] (3.9). *)
+Definition context_record : sig_ty :=
+  SgTuple [("burn-height", SgUInt); ("caller", SgPrincipal);
+           ("chain-id", SgUInt); ("contract", SgPrincipal);
+           ("is-mainnet", SgBool); ("is-regtest", SgBool);
+           ("liquid-supply", SgUInt); ("sender", SgPrincipal);
+           ("sponsor", SgOptional SgPrincipal); ("stacks-height", SgUInt);
+           ("tenure-height", SgUInt); ("time", SgUInt)].
+
+Definition stacks_block_info : sig_ty :=
+  SgTuple [("header-hash", buff32); ("id-header-hash", buff32);
+           ("time", SgUInt)].
+
+Definition tenure_info : sig_ty :=
+  SgTuple [("block-reward", SgOptional SgUInt);
+           ("burnchain-header-hash", buff32);
+           ("miner-address", SgPrincipal); ("miner-spend-total", SgUInt);
+           ("miner-spend-winner", SgUInt); ("time", SgUInt);
+           ("vrf-seed", buff32)].
+
+Definition burn_block_info : sig_ty :=
+  SgTuple [("header-hash", buff32);
+           ("pox-addrs",
+             SgTuple [("addrs",
+                        SgList (SzLit 2)
+                          (SgTuple [("hash-bytes", buff32);
+                                    ("version", SgBuff (SzLit 1))]));
+                      ("payout", SgUInt)])].
+
+Definition context_sigs (p : context_prim) : list signature :=
+  match p with
+  (* [() -> context] *)
+  | CxGetCurrentContext => [fixed_sig [] context_record]
+  (* [(uint) -> (optional { ... })] *)
+  | CxGetStacksBlockInfo => [fixed_sig [SgUInt] (SgOptional stacks_block_info)]
+  | CxGetTenureInfo => [fixed_sig [SgUInt] (SgOptional tenure_info)]
+  | CxGetBurnBlockInfo => [fixed_sig [SgUInt] (SgOptional burn_block_info)]
+  end.
+
+End ContextSigs.
+
+(** The context record has the twelve fields of 3.9. *)
+Example context_sigs_examples :
+  match context_record with SgTuple fs => length fs = 12 | _ => False end
+  /\ map sg_params (context_sigs CxGetCurrentContext) = [[]].
+Proof. split; reflexivity. Qed.
