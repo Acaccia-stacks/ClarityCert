@@ -577,3 +577,75 @@ Example compare_sigs_examples :
        (compare_sigs CmpLt)
   /\ compare_sigs CmpIsEq = [fixed_sig [SgVar "T"; SgVar "T"] SgBool].
 Proof. repeat split; simpl; auto 6. Qed.
+
+(** ** 3.3 Sequences
+
+    Every row ranges over the sequence kind [S], one variable rather
+    than a family (see the signature language): [seq n] is [S[n]] and
+    [elem] is [elem(S)].
+
+    - [concat]'s result bound is [N] plus [SzRestSum], the exact sum of
+      the rest arguments' bounds (2.6.5).
+    - [as-max-len?] takes a size term, which fixes [M], the bound of its
+      result.
+    - [map], [filter] and the two folds take a function by name, a
+      [(function ...)] reference (2.3.7). The accumulator [A] of the
+      folds occurs in the function's parameters and result: its least
+      instantiation is a least fixpoint, which is instantiation's
+      concern (2.6.2), not the signature's. *)
+
+Section SeqSigs.
+Local Open Scope string_scope.
+
+Definition seq (n : sig_size) : sig_ty := SgSeq "S" n.
+Definition elem : sig_ty := SgElem "S".
+
+Definition seq_sigs (p : seq_prim) : list signature :=
+  match p with
+  (* [(S[N]) -> uint] *)
+  | SqLen => [fixed_sig [seq (SzVar "N")] SgUInt]
+  (* [(S[N] S[M]...) -> S[N + M1 + ... + Mk]] *)
+  | SqConcat =>
+      [rest_sig [seq (SzVar "N")] (seq (SzVar "M"))
+         (seq (SzAdd (SzVar "N") SzRestSum))]
+  (* [(S[N] uint) -> (optional elem(S))] *)
+  | SqElementAt => [fixed_sig [seq (SzVar "N"); SgUInt] (SgOptional elem)]
+  (* [(S[N] uint uint) -> (optional S[N])] *)
+  | SqSlice =>
+      [fixed_sig [seq (SzVar "N"); SgUInt; SgUInt] (SgOptional (seq (SzVar "N")))]
+  (* [(S[N] size) -> (optional S[M])] *)
+  | SqAsMaxLen =>
+      [{| sg_params := [PValue (seq (SzVar "N")); PSize "M"]; sg_rest := None;
+          sg_result := SgOptional (seq (SzVar "M")); sg_conds := [] |}]
+  (* [((function (elem(S)) U) S[N]) -> (list N U)] *)
+  | SqMap =>
+      [{| sg_params := [PReference (RFunction [elem] (SgVar "U"));
+                        PValue (seq (SzVar "N"))];
+          sg_rest := None; sg_result := SgList (SzVar "N") (SgVar "U");
+          sg_conds := [] |}]
+  (* [((function (elem(S)) bool) S[N]) -> S[N]] *)
+  | SqFilter =>
+      [{| sg_params := [PReference (RFunction [elem] SgBool);
+                        PValue (seq (SzVar "N"))];
+          sg_rest := None; sg_result := seq (SzVar "N"); sg_conds := [] |}]
+  (* [((function (A elem(S)) A) A S[N]) -> A] *)
+  | SqFoldLeft =>
+      [{| sg_params := [PReference (RFunction [SgVar "A"; elem] (SgVar "A"));
+                        PValue (SgVar "A"); PValue (seq (SzVar "N"))];
+          sg_rest := None; sg_result := SgVar "A"; sg_conds := [] |}]
+  (* [((function (elem(S) A) A) S[N] A) -> A] *)
+  | SqFoldRight =>
+      [{| sg_params := [PReference (RFunction [elem; SgVar "A"] (SgVar "A"));
+                        PValue (seq (SzVar "N")); PValue (SgVar "A")];
+          sg_rest := None; sg_result := SgVar "A"; sg_conds := [] |}]
+  end.
+
+End SeqSigs.
+
+(** Every sequence primitive has one signature, not a family; [concat]
+    and [map] are the examples of the signature language. *)
+Example seq_sigs_examples :
+  Forall (fun p => length (seq_sigs p) = 1) all_seq
+  /\ seq_sigs SqConcat = [ex_concat]
+  /\ seq_sigs SqMap = [ex_map].
+Proof. repeat split; repeat constructor. Qed.
