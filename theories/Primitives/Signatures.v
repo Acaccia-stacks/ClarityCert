@@ -541,3 +541,39 @@ Example arith_sigs_examples :
   /\ In (fixed_sig [SgInt; SgUInt] SgInt) (arith_sigs ArBitShiftRight)
   /\ arith_sigs ArToInt = [fixed_sig [SgUInt] SgInt].
 Proof. repeat split; simpl; auto. Qed.
+
+(** ** 3.2 Comparison and equality
+
+    The order primitives are a family "for [C] in {[int], [uint],
+    [(buff N)], [(string-ascii N)], [(string-utf8 N)]}": five signatures
+    each. In a sequence member both parameters have the bound [N], so
+    the least instantiation takes the larger of the two arguments'
+    bounds, and sequences of different lengths compare.
+
+    [is-eq] is [(T T) -> bool]. Its row adds that "both arguments are
+    admitted at [lub] of their types; an undefined lub is a type error".
+    The signature already says so: the least instantiation of [T] is
+    the [lub] of the two argument types (2.6.2), and when it is
+    undefined there is no instantiation, so the call is not admitted.
+    No rule of its own is needed. *)
+
+Definition comparables : list sig_ty :=
+  [SgInt; SgUInt; SgBuff (SzVar "N"); SgAscii (SzVar "N"); SgUtf8 (SzVar "N")].
+
+Definition compare_sigs (p : compare_prim) : list signature :=
+  match p with
+  (* [(C C) -> bool] *)
+  | CmpLt | CmpLe | CmpGt | CmpGe =>
+      family (fun c => fixed_sig [c; c] SgBool) comparables
+  (* [(T T) -> bool] *)
+  | CmpIsEq => [fixed_sig [SgVar "T"; SgVar "T"] SgBool]
+  end.
+
+(** [<] has five signatures, one at [(string-ascii N)]; [is-eq] has
+    one, generic. *)
+Example compare_sigs_examples :
+  length (compare_sigs CmpLt) = 5
+  /\ In (fixed_sig [SgAscii (SzVar "N"); SgAscii (SzVar "N")] SgBool)
+       (compare_sigs CmpLt)
+  /\ compare_sigs CmpIsEq = [fixed_sig [SgVar "T"; SgVar "T"] SgBool].
+Proof. repeat split; simpl; auto 6. Qed.
