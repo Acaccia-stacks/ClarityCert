@@ -727,3 +727,48 @@ Definition principal_sigs (p : principal_prim) : list signature :=
 Example principal_sigs_examples :
   principal_sigs PrPrincipalToAscii = [fixed_sig [SgPrincipal] (SgAscii (SzLit 82))].
 Proof. reflexivity. Qed.
+
+(** ** 3.6 Cryptography
+
+    Hash functions accept buffers only, of any length, and return a
+    digest of fixed length ([hash_sig]). The signature schemes take
+    fixed-length buffers, except the message of [ed25519-verify], which
+    has any length. *)
+
+Section CryptoSigs.
+Local Open Scope string_scope.
+
+Definition buff (n : N) : sig_ty := SgBuff (SzLit n).
+
+(** [((buff N)) -> (buff k)]. *)
+Definition hash_sig (k : N) : signature :=
+  fixed_sig [SgBuff (SzVar "N")] (buff k).
+
+Definition crypto_sigs (p : crypto_prim) : list signature :=
+  match p with
+  | CrRipemd160 => [hash_sig 20]
+  | CrSha256 | CrSha512_256 | CrKeccak256 => [hash_sig 32]
+  | CrSha512 => [hash_sig 64]
+  (* [((buff 32) (buff 65)) -> (response (buff 33) uint)] *)
+  | CrSecp256k1Recover =>
+      [fixed_sig [buff 32; buff 65] (SgResponse (buff 33) SgUInt)]
+  (* [((buff 32) (buff 64) (buff 33)) -> bool], for both curves *)
+  | CrSecp256k1Verify | CrSecp256r1Verify =>
+      [fixed_sig [buff 32; buff 64; buff 33] SgBool]
+  (* [((buff 33)) -> (response (buff 65) uint)] *)
+  | CrSecp256k1Decompress =>
+      [fixed_sig [buff 33] (SgResponse (buff 65) SgUInt)]
+  (* [((buff N) (buff 64) (buff 32)) -> bool] *)
+  | CrEd25519Verify =>
+      [fixed_sig [SgBuff (SzVar "N"); buff 64; buff 32] SgBool]
+  end.
+
+End CryptoSigs.
+
+(** The digest lengths: 20 for [ripemd160], 32 for [sha256],
+    [sha512/256] and [keccak256], 64 for [sha512]. *)
+Example crypto_sigs_examples :
+  map (fun p => map sg_result (crypto_sigs p))
+      [CrRipemd160; CrSha256; CrSha512; CrSha512_256; CrKeccak256]
+  = [[buff 20]; [buff 32]; [buff 64]; [buff 32]; [buff 32]].
+Proof. reflexivity. Qed.
