@@ -485,3 +485,59 @@ Qed.
     primitive. *)
 Lemma prim_names_distinct : NoDup (map prim_name all_prims).
 Proof. apply distinctb_NoDup. vm_compute. reflexivity. Qed.
+
+(** ** Building signatures
+
+    Most rows have value parameters only and no condition: [fixed_sig]
+    for a fixed arity, [rest_sig] for a last parameter written [T...].
+    A family "for [I] in {...}" is one signature per listed type:
+    [family f ts] applies the row [f] to each. *)
+
+Definition fixed_sig (params : list sig_ty) (result : sig_ty) : signature :=
+  {| sg_params := map PValue params; sg_rest := None;
+     sg_result := result; sg_conds := [] |}.
+
+Definition rest_sig (params : list sig_ty) (rest result : sig_ty) : signature :=
+  {| sg_params := map PValue params; sg_rest := Some rest;
+     sg_result := result; sg_conds := [] |}.
+
+Definition family (f : sig_ty -> signature) (ts : list sig_ty) : list signature :=
+  map f ts.
+
+(** ** 3.1 Arithmetic
+
+    "For [I] in {[int], [uint]}": every row is a family over the two
+    integer types, except the conversions [to-int] and [to-uint], which
+    have one signature each. *)
+
+Definition integers : list sig_ty := [SgInt; SgUInt].
+
+Definition arith_sigs (p : arith_prim) : list signature :=
+  match p with
+  (* [(I I...) -> I] *)
+  | ArAdd | ArSub | ArMul | ArDiv | ArBitAnd | ArBitOr | ArBitXor =>
+      family (fun i => rest_sig [i] i i) integers
+  (* [(I I) -> I] *)
+  | ArMod => family (fun i => fixed_sig [i; i] i) integers
+  (* [(uint) -> int] and [(int) -> uint] *)
+  | ArToInt => [fixed_sig [SgUInt] SgInt]
+  | ArToUInt => [fixed_sig [SgInt] SgUInt]
+  (* [(I) -> I] *)
+  | ArBitNot => family (fun i => fixed_sig [i] i) integers
+  (* [(I uint) -> I]: the shift amount is a [uint] in both members. *)
+  | ArBitShiftLeft | ArBitShiftRight =>
+      family (fun i => fixed_sig [i; SgUInt] i) integers
+  end.
+
+(** [+] is [(int int...) -> int] and [(uint uint...) -> uint];
+    [bit-shift-right] on [int] still takes a [uint] amount; [to-int] has
+    one signature. *)
+Example arith_sigs_examples :
+  arith_sigs ArAdd =
+    [ {| sg_params := [PValue SgInt]; sg_rest := Some SgInt;
+         sg_result := SgInt; sg_conds := [] |};
+      {| sg_params := [PValue SgUInt]; sg_rest := Some SgUInt;
+         sg_result := SgUInt; sg_conds := [] |} ]
+  /\ In (fixed_sig [SgInt; SgUInt] SgInt) (arith_sigs ArBitShiftRight)
+  /\ arith_sigs ArToInt = [fixed_sig [SgUInt] SgInt].
+Proof. repeat split; simpl; auto. Qed.
