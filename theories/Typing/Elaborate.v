@@ -1262,6 +1262,103 @@ Proof.
     + right. apply in_map, filter_In. split; [exact Hp | now rewrite E].
 Qed.
 
+(** ** The aliases are sorted and closed
+
+    [elab_ty_sorted] and [elab_ty_has_var] assume of their context that
+    the aliases which elaborated are sorted ([aliases_sorted]) and have
+    no variable ([aliases_closed]). [alias_ctx_sorted] and
+    [alias_ctx_closed] prove both of [alias_ctx], the context the rest
+    of a contract is elaborated in, so the two theorems hold there with
+    no premise left.
+
+    The rounds keep the invariant [env_good]: every alias with a value
+    among the results so far is sorted and closed. An alias is
+    elaborated in the context of those results, so its value is sorted
+    by [elab_ty_sorted], and closed because [elab_alias] rejects a type
+    with a variable. The aliases on a cycle start with an error, which
+    the invariant does not constrain. *)
+
+Definition env_good (env : list (string * elab ty)) : Prop :=
+  forall x u, In (x, Ok u) env -> sorted_tuples u = true /\ has_var u = false.
+
+(** A context built from good results has sorted, closed aliases. *)
+Lemma env_good_lookup (env : list (string * elab ty)) (x : string) (u : ty) :
+  env_good env -> env_lookup env x = Some (Ok u) ->
+  sorted_tuples u = true /\ has_var u = false.
+Proof.
+  unfold env_lookup. intros Hg H.
+  destruct (find _ env) as [[y r] |] eqn:E; [| discriminate].
+  injection H as ->. apply find_some in E as [Hin _]. exact (Hg y u Hin).
+Qed.
+
+Lemma env_good_sorted (ctx : elab_ctx) (env : list (string * elab ty)) :
+  env_good env -> aliases_sorted (with_aliases ctx (env_lookup env)).
+Proof. intros Hg x u H. exact (proj1 (env_good_lookup env x u Hg H)). Qed.
+
+Lemma env_good_closed (ctx : elab_ctx) (env : list (string * elab ty)) :
+  env_good env -> aliases_closed (with_aliases ctx (env_lookup env)).
+Proof. intros Hg x u H. exact (proj2 (env_good_lookup env x u Hg H)). Qed.
+
+(** An alias elaborated from good results is sorted and closed. *)
+Lemma elab_alias_good (ctx : elab_ctx) (env : list (string * elab ty))
+    (p : string * src_ty) (u : ty) :
+  env_good env -> elab_alias ctx env p = Ok u ->
+  sorted_tuples u = true /\ has_var u = false.
+Proof.
+  unfold elab_alias. intros Hg H.
+  destruct (elab_ty _ (snd p)) as [u' |] eqn:E; [| discriminate].
+  destruct (has_var u') eqn:Hv; [discriminate |]. injection H as <-.
+  split; [| exact Hv].
+  exact (elab_ty_sorted _ (env_good_sorted ctx env Hg) (snd p) u' E).
+Qed.
+
+Lemma alias_round_good (ctx : elab_ctx) (names : list string)
+    (todo : list (string * src_ty)) :
+  forall env, env_good env -> env_good (fst (alias_round ctx names env todo)).
+Proof.
+  induction todo as [| p rest IH]; intros env Hg; cbn [alias_round fst snd]; [exact Hg |].
+  destruct (ready names env (snd p)); cbn [fst snd]; [| exact (IH env Hg)].
+  apply IH. intros x u [Hx | Hx].
+  - injection Hx as _ Hu. exact (elab_alias_good ctx env p u Hg Hu).
+  - exact (Hg x u Hx).
+Qed.
+
+Lemma alias_rounds_good (ctx : elab_ctx) (names : list string) (fuel : nat) :
+  forall env todo, env_good env -> env_good (alias_rounds ctx names fuel env todo).
+Proof.
+  induction fuel as [| fuel IH]; intros env todo Hg; cbn [alias_rounds]; [exact Hg |].
+  apply IH, alias_round_good, Hg.
+Qed.
+
+Lemma alias_env_good (ctx : elab_ctx) (forms : list top_level_form) :
+  env_good (alias_env ctx forms).
+Proof.
+  unfold alias_env. apply alias_rounds_good.
+  (* The aliases on a cycle start with an error, not a value. *)
+  intros x u Hin. apply in_map_iff in Hin as [p [Hp _]]. discriminate.
+Qed.
+
+Theorem alias_ctx_sorted (ctx : elab_ctx) (forms : list top_level_form) :
+  aliases_sorted (alias_ctx ctx forms).
+Proof. apply env_good_sorted, alias_env_good. Qed.
+
+Theorem alias_ctx_closed (ctx : elab_ctx) (forms : list top_level_form) :
+  aliases_closed (alias_ctx ctx forms).
+Proof. apply env_good_closed, alias_env_good. Qed.
+
+(** So the two theorems on types hold in the context of a contract with
+    no premise on its aliases. *)
+Corollary elab_ty_sorted_in (ctx : elab_ctx) (forms : list top_level_form)
+    (t : src_ty) (u : ty) :
+  elab_ty (alias_ctx ctx forms) t = Ok u -> sorted_tuples u = true.
+Proof. apply elab_ty_sorted, alias_ctx_sorted. Qed.
+
+Corollary elab_ty_has_var_in (ctx : elab_ctx) (forms : list top_level_form)
+    (t : src_ty) (u : ty) :
+  elab_ty (alias_ctx ctx forms) t = Ok u ->
+  has_var u = src_has_var (alias_ctx ctx forms) t.
+Proof. apply elab_ty_has_var, alias_ctx_closed. Qed.
+
 (** ** Traits
 
     A [define-trait] lists function signatures, each with a name, a
