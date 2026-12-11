@@ -970,6 +970,298 @@ Section CyclesSpec.
   Qed.
 End CyclesSpec.
 
+(** ** Every alias gets a result
+
+    [alias_rounds] also computes with fuel: as many rounds as there are
+    aliases. [alias_env_complete] proves the fuel is enough: every alias
+    of the contract has a result in [alias_env], so no use of an alias
+    falls back to a type variable for want of one.
+
+    The aliases on a cycle get theirs before the rounds. For the others,
+    the rounds keep an invariant ([rounds_inv]): every alias has a
+    result or is still to do, and what is still to do is not on a
+    cycle. Under it, a round makes progress while aliases remain
+    ([round_ready]): if none were ready, each would name another one
+    still to do; following those names inside the finite list to do
+    repeats an alias, which is then on a cycle, against the invariant.
+    So each round removes at least one alias, and as many rounds as
+    there are aliases empty the list.
+
+    The proof assumes the aliases have distinct names, as every
+    top-level definition does (C1): the name-level checks run before
+    elaboration. With two aliases of one name, [alias_succ] would read
+    the type of the first only. *)
+
+(** *** Lists and walks *)
+
+Lemma forallb_false_exists {A} (f : A -> bool) (l : list A) :
+  forallb f l = false -> exists x, In x l /\ f x = false.
+Proof.
+  induction l as [| a l IH]; cbn [forallb]; [discriminate |].
+  destruct (f a) eqn:E; cbn [andb].
+  - intros H. destruct (IH H) as [x [Hx Hfx]]. exists x. split; [right |]; assumption.
+  - intros _. exists a. split; [left |]; auto.
+Qed.
+
+(** A name with a result has a result to look up. *)
+Lemma in_keys_lookup (env : list (string * elab ty)) (x : string) :
+  In x (map fst env) -> env_lookup env x <> None.
+Proof.
+  unfold env_lookup. intros H. destruct (find _ env) eqn:E; [discriminate |].
+  apply in_map_iff in H as [p [<- Hp]].
+  assert (Hn := find_none _ _ E p Hp). simpl in Hn. rewrite String.eqb_refl in Hn.
+  discriminate.
+Qed.
+
+(** With distinct names, a name finds its own definition. *)
+Lemma find_unique (defs : list (string * src_ty)) (p : string * src_ty) :
+  NoDup (map fst defs) -> In p defs ->
+  find (fun q => String.eqb (fst q) (fst p)) defs = Some p.
+Proof.
+  induction defs as [| q defs IH]; [contradiction |].
+  intros Hnd [<- | Hp]; cbn [find]; [now rewrite String.eqb_refl |].
+  inversion Hnd as [| ? ? Hq Hnd']; subst.
+  destruct (String.eqb (fst q) (fst p)) eqn:E; [| now apply IH].
+  apply String.eqb_eq in E. exfalso. apply Hq. rewrite E. now apply in_map.
+Qed.
+
+(** An alias the type of a definition names is a step from it. *)
+Lemma succ_of_def (defs : list (string * src_ty)) (p : string * src_ty) (y : string) :
+  NoDup (map fst defs) -> In p defs -> In y (alias_deps (snd p)) ->
+  In y (map fst defs) -> alias_edge defs (fst p) y.
+Proof.
+  intros Hnd Hp Hy Hn. unfold alias_edge, alias_succ. rewrite (find_unique defs p Hnd Hp).
+  apply filter_In. split; [exact Hy |].
+  unfold is_alias. apply existsb_exists. exists y. split; [exact Hn | apply String.eqb_refl].
+Qed.
+
+Lemma walk_extend (defs : list (string * src_ty)) (a b c : string) (l : list string) :
+  walk defs a l b -> alias_edge defs b c -> walk defs a (l ++ [c]) c.
+Proof. intros Hw He. apply walk_app. exists b. split; [exact Hw | now split]. Qed.
+
+Lemma walk_clos_trans (defs : list (string * src_ty)) (l : list string) :
+  forall a b, walk defs a l b -> l <> [] -> clos_trans _ (alias_edge defs) a b.
+Proof.
+  induction l as [| v r IH]; intros a b Hw Hne; [contradiction |].
+  destruct Hw as [He Hw]. destruct r as [| w r].
+  - simpl in Hw. subst. now apply t_step.
+  - eapply t_trans; [apply t_step, He | apply (IH v b Hw); discriminate].
+Qed.
+
+(** A walk that visits [c] twice goes around a cycle through [c]. *)
+Lemma walk_repeat (defs : list (string * src_ty)) (a b c : string)
+    (l1 l2 l3 : list string) :
+  walk defs a (l1 ++ c :: l2 ++ c :: l3) b -> clos_trans _ (alias_edge defs) c c.
+Proof.
+  intros H. apply walk_app in H as (m & _ & H). destruct H as [_ H].
+  apply walk_app in H as (m2 & H2 & H3). destruct H3 as [Hc _].
+  apply (walk_clos_trans defs (l2 ++ [c])).
+  - now apply walk_extend with m2.
+  - intros E. apply app_eq_nil in E as [_ E]. discriminate.
+Qed.
+
+(** When every alias of [keys] names one of [keys], there are walks of
+    every length inside [keys]. *)
+Lemma walk_long (defs : list (string * src_ty)) (keys : list string) (x0 : string) :
+  In x0 keys ->
+  (forall x, In x keys -> exists y, In y keys /\ alias_edge defs x y) ->
+  forall k, exists l b, length l = k /\ incl l keys /\ In b keys /\ walk defs x0 l b.
+Proof.
+  intros H0 Hsucc k. induction k as [| k IH].
+  - exists [], x0. repeat split; [intros y [] | exact H0].
+  - destruct IH as (l & b & Hlen & Hincl & Hb & Hw).
+    destruct (Hsucc b Hb) as [y [Hy He]].
+    exists (l ++ [y]), y. repeat split.
+    + rewrite length_app. simpl. lia.
+    + apply incl_app; [exact Hincl | intros z [<- | []]; exact Hy].
+    + exact Hy.
+    + now apply walk_extend with b.
+Qed.
+
+(** *** Readiness *)
+
+Lemma ready_true (names : list string) (env : list (string * elab ty)) (t : src_ty) :
+  ready names env t = true <->
+  forall y, In y (alias_deps t) -> In y names -> In y (map fst env).
+Proof.
+  unfold ready. rewrite forallb_forall. split.
+  - intros H y Hy Hn. specialize (H y Hy). apply orb_true_iff in H as [H | H].
+    + apply negb_true_iff in H. exfalso. apply (proj2 (not_true_iff_false _) H).
+      apply existsb_exists. exists y. split; [exact Hn | apply String.eqb_refl].
+    + apply existsb_exists in H as [p [Hp Hyp]]. apply String.eqb_eq in Hyp.
+      rewrite <- Hyp. now apply in_map.
+  - intros H y Hy. apply orb_true_iff.
+    destruct (existsb (String.eqb y) names) eqn:E; [right | left; reflexivity].
+    apply existsb_exists in E as [z [Hz Hyz]]. apply String.eqb_eq in Hyz. subst z.
+    specialize (H y Hy Hz). apply in_map_iff in H as [p [Hpy Hp]].
+    apply existsb_exists. exists p. split; [exact Hp | now apply String.eqb_eq].
+Qed.
+
+(** *** One round *)
+
+Section Round.
+  Variable ctx : elab_ctx.
+  Variable names : list string.
+
+  Lemma round_env_incl (todo : list (string * src_ty)) :
+    forall env, incl (map fst env) (map fst (fst (alias_round ctx names env todo))).
+  Proof.
+    induction todo as [| p rest IH]; intros env; cbn [alias_round fst snd];
+      [apply incl_refl |].
+    destruct (ready names env (snd p)); cbn [fst snd].
+    - intros y Hy. apply IH. now right.
+    - apply IH.
+  Qed.
+
+  Lemma round_todo_incl (todo : list (string * src_ty)) :
+    forall env, incl (snd (alias_round ctx names env todo)) todo.
+  Proof.
+    induction todo as [| p rest IH]; intros env; cbn [alias_round fst snd];
+      [apply incl_refl |].
+    destruct (ready names env (snd p)); cbn [fst snd].
+    - intros q Hq. right. exact (IH _ q Hq).
+    - intros q [<- | Hq]; [now left | right; exact (IH env q Hq)].
+  Qed.
+
+  (** An alias to do has a result after the round, or is still to do. *)
+  Lemma round_keys (todo : list (string * src_ty)) :
+    forall env x, In x (map fst todo) ->
+    In x (map fst (fst (alias_round ctx names env todo)))
+    \/ In x (map fst (snd (alias_round ctx names env todo))).
+  Proof.
+    induction todo as [| p rest IH]; intros env x Hx; [contradiction |].
+    cbn [alias_round]. destruct (ready names env (snd p)); cbn [fst snd map].
+    - destruct Hx as [<- | Hx].
+      + left. apply round_env_incl. now left.
+      + exact (IH _ x Hx).
+    - destruct Hx as [<- | Hx]; [now right; left |].
+      destruct (IH env x Hx) as [H | H]; [now left | now right; right].
+  Qed.
+
+  (** A round that finds an alias ready removes at least one. *)
+  Lemma round_progress (todo : list (string * src_ty)) :
+    forall env, (exists p, In p todo /\ ready names env (snd p) = true) ->
+    length (snd (alias_round ctx names env todo)) < length todo.
+  Proof.
+    assert (Hle : forall todo env,
+              length (snd (alias_round ctx names env todo)) <= length todo).
+    { induction todo0 as [| p rest IH]; intros env; cbn [alias_round]; [simpl; lia |].
+      destruct (ready names env (snd p)); cbn [fst snd length];
+        [specialize (IH ((fst p, elab_alias ctx env p) :: env)) | specialize (IH env)];
+        lia. }
+    induction todo as [| p rest IH]; intros env (q & Hq & Hr); [contradiction |].
+    cbn [alias_round]. destruct (ready names env (snd p)) eqn:E; cbn [fst snd length].
+    - specialize (Hle rest ((fst p, elab_alias ctx env p) :: env)). lia.
+    - destruct Hq as [<- | Hq]; [congruence |].
+      assert (H := IH env (ex_intro _ q (conj Hq Hr))). lia.
+  Qed.
+End Round.
+
+(** *** The rounds *)
+
+(** Every alias has a result or is still to do, and what is still to do
+    is an alias not on a cycle. *)
+Definition rounds_inv (defs : list (string * src_ty)) (env : list (string * elab ty))
+    (todo : list (string * src_ty)) : Prop :=
+  (forall p, In p todo -> In p defs /\ on_cycle defs (fst p) = false)
+  /\ (forall x, In x (map fst defs) -> In x (map fst env) \/ In x (map fst todo)).
+
+(** While aliases remain to do, one of them is ready. *)
+Lemma round_ready (defs : list (string * src_ty)) (env : list (string * elab ty))
+    (todo : list (string * src_ty)) :
+  NoDup (map fst defs) -> rounds_inv defs env todo -> todo <> [] ->
+  exists p, In p todo /\ ready (map fst defs) env (snd p) = true.
+Proof.
+  intros Hnd [Htodo Hkeys] Hne.
+  destruct (existsb (fun p => ready (map fst defs) env (snd p)) todo) eqn:E.
+  { apply existsb_exists in E. exact E. }
+  exfalso.
+  (* No alias is ready, so each names another one still to do. *)
+  assert (Hsucc : forall x, In x (map fst todo) ->
+                  exists y, In y (map fst todo) /\ alias_edge defs x y).
+  { intros x Hx. apply in_map_iff in Hx as [p [<- Hp]].
+    assert (Hr : ready (map fst defs) env (snd p) = false).
+    { destruct (ready _ env (snd p)) eqn:Er; [| reflexivity].
+      assert (existsb (fun p => ready (map fst defs) env (snd p)) todo = true)
+        by (apply existsb_exists; exists p; auto).
+      congruence. }
+    unfold ready in Hr. apply forallb_false_exists in Hr as [y [Hy Hry]].
+    apply orb_false_iff in Hry as [Hn Hk]. apply negb_false_iff in Hn.
+    apply existsb_exists in Hn as [z [Hz Hyz]]. apply String.eqb_eq in Hyz. subst z.
+    destruct (Hkeys y Hz) as [Hin | Hin].
+    - (* It has no result: [existsb] found none. *)
+      exfalso. apply in_map_iff in Hin as [q [Hqy Hq]].
+      assert (existsb (fun p => String.eqb (fst p) y) env = true)
+        by (apply existsb_exists; exists q; split; [exact Hq | now apply String.eqb_eq]).
+      congruence.
+    - exists y. split; [exact Hin |].
+      apply succ_of_def; [exact Hnd | exact (proj1 (Htodo p Hp)) | exact Hy | exact Hz]. }
+  (* A walk longer than the list to do repeats an alias: a cycle. *)
+  destruct todo as [| p0 rest]; [contradiction |].
+  destruct (walk_long defs (map fst (p0 :: rest)) (fst p0) (or_introl eq_refl) Hsucc
+              (S (length (p0 :: rest)))) as (l & b & Hlen & Hincl & _ & Hw).
+  destruct (NoDup_dec string_dec l) as [Hnd' | Hnd'].
+  - pose proof (NoDup_incl_length Hnd' Hincl) as H. rewrite length_map in H. lia.
+  - apply (not_NoDup string_decidable) in Hnd' as (c & l1 & l2 & l3 & ->).
+    apply walk_repeat, on_cycle_spec in Hw.
+    assert (Hc : In c (map fst (p0 :: rest)))
+      by (apply Hincl, in_or_app; right; now left).
+    apply in_map_iff in Hc as [q [<- Hq]].
+    destruct (Htodo q Hq) as [_ Hq']. congruence.
+Qed.
+
+Lemma rounds_inv_round (ctx : elab_ctx) (defs : list (string * src_ty))
+    (env : list (string * elab ty)) (todo : list (string * src_ty)) :
+  rounds_inv defs env todo ->
+  rounds_inv defs (fst (alias_round ctx (map fst defs) env todo))
+    (snd (alias_round ctx (map fst defs) env todo)).
+Proof.
+  intros [Htodo Hkeys]. split.
+  - intros p Hp. apply Htodo. exact (round_todo_incl ctx _ todo env p Hp).
+  - intros x Hx. destruct (Hkeys x Hx) as [H | H].
+    + left. exact (round_env_incl ctx _ todo env x H).
+    + exact (round_keys ctx _ todo env x H).
+Qed.
+
+Lemma rounds_complete (ctx : elab_ctx) (defs : list (string * src_ty)) (fuel : nat) :
+  NoDup (map fst defs) ->
+  forall env todo, rounds_inv defs env todo -> length todo <= fuel ->
+  forall x, In x (map fst defs) ->
+  In x (map fst (alias_rounds ctx (map fst defs) fuel env todo)).
+Proof.
+  intros Hnd. induction fuel as [| fuel IH]; intros env todo Hinv Hlen x Hx;
+    cbn [alias_rounds].
+  - destruct todo; [| simpl in Hlen; lia].
+    destruct (proj2 Hinv x Hx) as [H | H]; [exact H | contradiction].
+  - assert (Hlen' : length (snd (alias_round ctx (map fst defs) env todo)) <= fuel).
+    { destruct todo as [| p rest]; [simpl; lia |].
+      pose proof (round_progress ctx (map fst defs) (p :: rest) env
+                    (round_ready defs env (p :: rest) Hnd Hinv ltac:(discriminate)))
+        as H.
+      cbn [length] in Hlen, H. lia. }
+    exact (IH _ _ (rounds_inv_round ctx defs env todo Hinv) Hlen' x Hx).
+Qed.
+
+(** *** The fuel is enough *)
+
+Theorem alias_env_complete (ctx : elab_ctx) (forms : list top_level_form) :
+  NoDup (map fst (alias_defs forms)) ->
+  forall x, In x (map fst (alias_defs forms)) -> env_lookup (alias_env ctx forms) x <> None.
+Proof.
+  intros Hnd x Hx. apply in_keys_lookup. unfold alias_env.
+  apply rounds_complete; [exact Hnd | | apply filter_length_le | exact Hx].
+  split.
+  - (* Still to do: the aliases not on a cycle. *)
+    intros p Hp. apply filter_In in Hp as [Hp Hc]. split; [exact Hp |].
+    now apply negb_true_iff in Hc.
+  - (* Every alias is on a cycle, with its result, or still to do. *)
+    intros y Hy. apply in_map_iff in Hy as [p [<- Hp]].
+    destruct (on_cycle (alias_defs forms) (fst p)) eqn:E.
+    + left. rewrite map_map. apply in_map_iff. exists p.
+      split; [reflexivity | apply filter_In; auto].
+    + right. apply in_map, filter_In. split; [exact Hp | now rewrite E].
+Qed.
+
 (** ** Traits
 
     A [define-trait] lists function signatures, each with a name, a
