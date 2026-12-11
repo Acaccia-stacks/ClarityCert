@@ -9,6 +9,8 @@
     name-level static checks, which make the names it resolves unique
     (2.4). *)
 
+From Stdlib Require Import ListDec Relations.
+
 From ClarityCert Require Import
   Common.Base
   Syntax.Principals
@@ -800,6 +802,173 @@ Example alias_examples :
 Proof. repeat split; vm_compute; reflexivity. Qed.
 
 End AliasExamples.
+
+(** ** The cycles are found
+
+    [on_cycle] computes with fuel: [reach] follows the aliases a type
+    names for as many steps as there are aliases. [on_cycle_spec] proves
+    the fuel is enough: [on_cycle defs x] holds exactly when [x] reaches
+    itself through one step or more of [alias_edge].
+
+    One direction holds at any fuel: everything [reach] adds is
+    reachable ([reach_closed]). The other needs two facts:
+    - [reach] with fuel [f] finds every alias at most [f] steps away
+      ([reach_walk]);
+    - a walk can be shortened to one that repeats no alias, by cutting
+      out the part between two visits of the same alias
+      ([walk_shorten]). A walk that repeats no alias visits each at
+      most once, so it has at most as many steps as there are aliases
+      ([NoDup_incl_length]).
+    So a cycle through [x] has a version of at most that many steps,
+    which [reach] finds. *)
+
+Section CyclesSpec.
+  Variable defs : list (string * src_ty).
+
+  (** [x] names [y] in its type, and [y] is an alias. *)
+  Definition alias_edge (x y : string) : Prop := In y (alias_succ defs x).
+
+  (** [walk a l b]: from [a], through the aliases [l] in order, to [b].
+      [l] lists the alias reached by each step, [b] last. *)
+  Fixpoint walk (a : string) (l : list string) (b : string) : Prop :=
+    match l with
+    | [] => a = b
+    | v :: r => alias_edge a v /\ walk v r b
+    end.
+
+  Lemma walk_app (l1 l2 : list string) :
+    forall a b, walk a (l1 ++ l2) b <-> exists m, walk a l1 m /\ walk m l2 b.
+  Proof.
+    induction l1 as [| v l1 IH]; intros a b; simpl.
+    - split; [intros H; exists a; auto | intros (m & -> & H); exact H].
+    - rewrite IH. split.
+      + intros [He (m & H1 & H2)]. exists m. auto.
+      + intros (m & [He H1] & H2). split; [exact He | exists m; auto].
+  Qed.
+
+  (** Cutting out the part between two visits of [c]. *)
+  Lemma walk_cut (a b c : string) (l1 l2 l3 : list string) :
+    walk a (l1 ++ c :: l2 ++ c :: l3) b -> walk a (l1 ++ c :: l3) b.
+  Proof.
+    intros H. apply walk_app in H as (m & H1 & H2). destruct H2 as [Hc H2].
+    apply walk_app in H2 as (m2 & _ & H3). destruct H3 as [_ H3].
+    apply walk_app. exists m. split; [exact H1 | split; [exact Hc | exact H3]].
+  Qed.
+
+  (** Every step reaches an alias. *)
+  Lemma alias_succ_alias (x y : string) :
+    In y (alias_succ defs x) -> In y (map fst defs).
+  Proof.
+    unfold alias_succ. destruct (find _ defs) as [p |]; [| contradiction].
+    intros H. apply filter_In in H as [_ H]. unfold is_alias in H.
+    apply existsb_exists in H as [z [Hz Hyz]]. apply String.eqb_eq in Hyz. now subst.
+  Qed.
+
+  Lemma walk_aliases (l : list string) :
+    forall a b, walk a l b -> incl l (map fst defs).
+  Proof.
+    induction l as [| v l IH]; intros a b H y Hy; [contradiction |].
+    destruct H as [He H]. destruct Hy as [<- | Hy].
+    - exact (alias_succ_alias a v He).
+    - exact (IH v b H y Hy).
+  Qed.
+
+  Definition string_decidable : decidable_eq string :=
+    fun x y => match string_dec x y with
+               | left h => or_introl h
+               | right h => or_intror h
+               end.
+
+  (** A walk of one step or more has a version that repeats no alias,
+      no longer, and of one step or more. By induction on a bound of its
+      length: a walk that repeats [c] is cut, which makes it shorter. *)
+  Lemma walk_shorten (n : nat) :
+    forall l a b, length l <= n -> walk a l b -> l <> [] ->
+    exists l', l' <> [] /\ NoDup l' /\ length l' <= length l /\ walk a l' b.
+  Proof.
+    induction n as [| n IH]; intros l a b Hlen H Hne.
+    - destruct l; [contradiction | simpl in Hlen; lia].
+    - destruct (NoDup_dec string_dec l) as [Hnd | Hnd].
+      + exists l. auto.
+      + apply (not_NoDup string_decidable) in Hnd as (c & l1 & l2 & l3 & ->).
+        destruct (IH (l1 ++ c :: l3) a b) as (l' & Hne' & Hnd' & Hlen' & Hw').
+        * repeat (rewrite length_app in * ; simpl in * ). lia.
+        * now apply walk_cut with l2.
+        * destruct l1; discriminate.
+        * exists l'. repeat split; auto.
+          repeat (rewrite length_app in * ; simpl in * ). lia.
+  Qed.
+
+  (** *** What [reach] finds *)
+
+  Lemma reach_incl (f : nat) : forall xs, incl xs (reach defs f xs).
+  Proof.
+    induction f as [| f IH]; intros xs y Hy; [exact Hy |].
+    cbn [reach]. apply IH, nodup_In, in_or_app. now left.
+  Qed.
+
+  (** Everything at most [f] steps from [xs]. *)
+  Lemma reach_walk (f : nat) :
+    forall xs a l y, In a xs -> walk a l y -> length l <= f -> In y (reach defs f xs).
+  Proof.
+    induction f as [| f IH]; intros xs a l y Ha Hw Hlen.
+    - destruct l; [simpl in Hw; now subst | simpl in Hlen; lia].
+    - cbn [reach]. destruct l as [| v r].
+      + simpl in Hw. subst. apply reach_incl, nodup_In, in_or_app. now left.
+      + destruct Hw as [He Hw]. apply (IH _ v r); [| exact Hw | simpl in Hlen; lia].
+        apply nodup_In, in_or_app. right. apply in_flat_map. exists a. now split.
+  Qed.
+
+  (** Only what is reachable: a property of [xs] closed under steps
+      holds of everything [reach] adds. *)
+  Lemma reach_closed (P : string -> Prop) (f : nat) :
+    forall xs, (forall z, In z xs -> P z) ->
+    (forall a b, P a -> alias_edge a b -> P b) ->
+    forall y, In y (reach defs f xs) -> P y.
+  Proof.
+    induction f as [| f IH]; intros xs Hxs Hstep y Hy; cbn [reach] in Hy;
+      [exact (Hxs y Hy) |].
+    apply (IH (nodup string_dec (xs ++ flat_map (alias_succ defs) xs)));
+      [| exact Hstep | exact Hy].
+    intros z Hz. apply nodup_In, in_app_or in Hz as [Hz | Hz]; [exact (Hxs z Hz) |].
+    apply in_flat_map in Hz as [a [Ha Hza]]. exact (Hstep a z (Hxs a Ha) Hza).
+  Qed.
+
+  Lemma clos_trans_walk (a b : string) :
+    clos_trans _ alias_edge a b -> exists l, l <> [] /\ walk a l b.
+  Proof.
+    intros H. apply clos_trans_t1n in H.
+    induction H as [a b Hab | a m b Ham _ (l & _ & Hl)].
+    - exists [b]. split; [discriminate | now split].
+    - exists (m :: l). split; [discriminate | now split].
+  Qed.
+
+  (** *** The fuel is enough *)
+
+  Theorem on_cycle_spec (x : string) :
+    on_cycle defs x = true <-> clos_trans _ alias_edge x x.
+  Proof.
+    unfold on_cycle. rewrite existsb_exists. split.
+    - (* Everything [reach] finds from the aliases [x] names is
+         reachable from [x]. *)
+      intros (y & Hy & Heq). apply String.eqb_eq in Heq. subst y.
+      apply (reach_closed (fun z => clos_trans _ alias_edge x z)
+               (length defs) (alias_succ defs x)); [| | exact Hy].
+      + intros z Hz. now apply t_step.
+      + intros a b Ha Hab. eapply t_trans; [exact Ha | now apply t_step].
+    - (* A cycle through [x] that repeats no alias is short enough. *)
+      intros H. apply clos_trans_walk in H as (l & Hne & Hw).
+      destruct (walk_shorten (length l) l x x (le_n _) Hw Hne)
+        as (l' & Hne' & Hnd & _ & Hw').
+      assert (Hlen : length l' <= length defs).
+      { rewrite <- (length_map fst defs).
+        exact (NoDup_incl_length Hnd (walk_aliases l' x x Hw')). }
+      destruct l' as [| v r]; [contradiction |]. destruct Hw' as [Hv Hr].
+      exists x. split; [| apply String.eqb_refl].
+      apply (reach_walk (length defs) (alias_succ defs x) v r x);
+        [exact Hv | exact Hr | simpl in Hlen; lia].
+  Qed.
+End CyclesSpec.
 
 (** ** Traits
 
