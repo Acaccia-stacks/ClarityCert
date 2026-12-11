@@ -299,6 +299,18 @@ specific to them.
   (`value_has_typeb`) decides it, proved equivalent (`_spec`). Its
   answers where no rule applies follow from the relation; they are not
   chosen to make a function total.
+  A resolution that the spec describes by classifying names, with at
+  most one result per input, is a function instead (`elab_ty`): a
+  relation would restate it case for case. Its properties are proved
+  of the function.
+- **Errors form a set.** A check that fails returns every error it
+  finds, not the first: the components of a form are all checked and
+  their errors gathered (`elab_ty`). A conforming compiler may report
+  any one of them, so a conformance vector with several errors accepts
+  each. Phases still come in order (a parse error is reported before
+  any type checking, T4), but within a phase there is no order. This
+  is the resolution taken for clarity-vision#54, to be proposed to the
+  spec once the static checks are formalized.
 - **Decisions end with `Defined`.** A decision such as
   `ty_eq_dec : {s = t} + {s <> t}` is a function that later code branches
   on. Ending it with `Qed` would make it opaque, and an
