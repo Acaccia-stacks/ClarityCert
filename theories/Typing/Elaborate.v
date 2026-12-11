@@ -120,7 +120,15 @@ Inductive elab_error :=
    in 5.4). *)
 | EUnknownTrait (x : string)
 (* Two fields with the same name in one tuple type (C15). *)
-| EDuplicateField (x : string).
+| EDuplicateField (x : string)
+(* A type or size variable in the signature of the trait function [f]
+   (C6). *)
+| ETraitVariable (f : string)
+(* The result of the trait function [f] is not a [response] type
+   (2.4.1, not numbered in 5.4). *)
+| ETraitResult (f : string)
+(* Two functions named [f] in one trait (not numbered in 5.4). *)
+| EDuplicateTraitFunction (f : string).
 
 (** A value, or at least one error. *)
 Inductive elab (A : Type) :=
@@ -620,3 +628,127 @@ Corollary elab_ty_closed (ctx : elab_ctx) (t : src_ty) (u : ty) :
   aliases_closed ctx -> src_has_var ctx t = false ->
   elab_ty ctx t = Ok u -> has_var u = false.
 Proof. intros Hal Ht H. now rewrite (elab_ty_has_var ctx Hal t u H). Qed.
+
+(** ** Traits
+
+    A [define-trait] lists function signatures, each with a name, a
+    kind, parameter types and a result type (2.4.1). Elaborating it
+    elaborates every type of every signature, and checks:
+    - that the types have no type or size variable: a trait is
+      monomorphic (2.3.5, C6). This is checked on the elaborated types,
+      which have a variable exactly where the source names one
+      ([elab_ty_has_var]);
+    - that each result is a [response] type: "a set of function names
+      with interface-typed signatures whose result types are [response]
+      types" (2.4.1). An interface type is one with no variable and no
+      contract-literal type (2.3.4); no source type elaborates to the
+      latter, so the first check covers it;
+    - that the trait names each function once, as "a set of function
+      names" implies.
+    The checks on a signature read its elaborated types, so they run
+    when those elaborate; every error found is reported.
+
+    [trait_defs_with] then gives the trait definitions the checker
+    knows ([trait_defs], [Syntax.Types]): the traits of this contract,
+    elaborated here, and those of other contracts, which the host
+    provides from their [abi.types] ([Host.Abi]). *)
+
+(** Elaborate every member of a list, gathering the errors of all. *)
+Definition elab_list {A B} (f : A -> elab B) : list A -> elab (list B) :=
+  fix go (l : list A) : elab (list B) :=
+    match l with
+    | [] => Ok []
+    | a :: rest => elab_map2 cons (f a) (go rest)
+    end.
+
+Definition is_response (t : ty) : bool :=
+  match t with TResponse _ _ => true | _ => false end.
+
+(** The errors of an elaborated signature. *)
+Definition check_trait_sig (s : fn_sig) : list elab_error :=
+  (if existsb has_var (fs_result s :: fs_params s) then [ETraitVariable (fs_name s)] else [])
+  ++ (if is_response (fs_result s) then [] else [ETraitResult (fs_name s)]).
+
+Definition elab_trait_sig (ctx : elab_ctx) (s : trait_signature) : elab fn_sig :=
+  match elab_map2 (fun ps r => {| fs_name := ts_name s; fs_kind := ts_kind s;
+                                  fs_params := ps; fs_result := r |})
+          (elab_list (elab_ty ctx) (ts_params s)) (elab_ty ctx (ts_result s)) with
+  | Ok sg => with_errors (check_trait_sig sg) (Ok sg)
+  | Err e es => Err e es
+  end.
+
+(** A trait's signatures, with its function names distinct. *)
+Definition elab_trait_def (ctx : elab_ctx) (sigs : list trait_signature)
+    : elab (list fn_sig) :=
+  with_errors (map EDuplicateTraitFunction (duplicates (map ts_name sigs)))
+    (elab_list (elab_trait_sig ctx) sigs).
+
+(** The [define-trait] forms of a contract, by name. *)
+Definition local_traits (forms : list top_level_form)
+    : list (string * list trait_signature) :=
+  flat_map (fun f => match f with
+                     | TopDef (DTrait x sigs) => [(x, sigs)]
+                     | _ => []
+                     end) forms.
+
+Definition elab_local_traits (ctx : elab_ctx) (forms : list top_level_form)
+    : elab (list (string * list fn_sig)) :=
+  elab_list (fun p => elab_map (fun sigs => (fst p, sigs)) (elab_trait_def ctx (snd p)))
+    (local_traits forms).
+
+(** The trait definitions: a trait of the contract [here] is looked up
+    among its elaborated traits, any other is the host's. Trait names
+    are distinct within a contract (C1), so the first match is the
+    only one. *)
+Definition trait_defs_with (here : contract_id)
+    (local : list (string * list fn_sig)) (external : trait_defs) : trait_defs :=
+  fun x =>
+    if contract_id_eq_dec (ti_contract x) here
+    then option_map snd (find (fun p => String.eqb (fst p) (ti_name x)) local)
+    else external x.
+
+(** A contract that defines [narrow], requiring [read] on [(buff 4)],
+    and [bad], whose [get] is generic, whose [put] returns [bool], and
+    which names [get] twice. [narrow] elaborates and is found in the
+    trait definitions; [bad] has all four errors. *)
+Section TraitExamples.
+Local Open Scope string_scope.
+
+#[local] Definition ex_trait_ctx : elab_ctx := {|
+  ec_contract := example_contract;
+  ec_aliases := fun _ => None;
+  ec_traits := fun x => String.eqb x "narrow" || String.eqb x "bad";
+  ec_values := fun _ => false;
+  ec_static_sizes := fun _ => None;
+|}.
+
+#[local] Definition ex_read : trait_signature :=
+  {| ts_name := "read"; ts_kind := IfPublic; ts_params := [SrcBuff (SizeLit 4)];
+     ts_result := SrcResponse SrcBool SrcUInt |}.
+
+#[local] Definition ex_bad : list trait_signature :=
+  [ {| ts_name := "get"; ts_kind := IfReadOnly; ts_params := [SrcName "T"];
+       ts_result := SrcResponse (SrcName "T") SrcUInt |};
+    {| ts_name := "put"; ts_kind := IfPublic; ts_params := [SrcUInt];
+       ts_result := SrcBool |};
+    {| ts_name := "get"; ts_kind := IfPublic; ts_params := [];
+       ts_result := SrcResponse SrcBool SrcUInt |} ].
+
+Example trait_examples :
+  elab_trait_def ex_trait_ctx [ex_read]
+  = Ok [{| fs_name := "read"; fs_kind := IfPublic; fs_params := [TBuff (SLit 4)];
+           fs_result := TResponse TBool TUInt |}]
+  /\ elab_trait_def ex_trait_ctx ex_bad
+     = Err (ETraitVariable "get") [ETraitResult "put"; EDuplicateTraitFunction "get"]
+  /\ match elab_local_traits ex_trait_ctx [TopDef (DTrait "narrow" [ex_read])] with
+     | Ok local =>
+         trait_defs_with example_contract local (fun _ => None)
+           {| ti_contract := example_contract; ti_name := "narrow" |}
+         = Some [{| fs_name := "read"; fs_kind := IfPublic;
+                    fs_params := [TBuff (SLit 4)];
+                    fs_result := TResponse TBool TUInt |}]
+     | Err _ _ => False
+     end.
+Proof. repeat split; vm_compute; reflexivity. Qed.
+
+End TraitExamples.
