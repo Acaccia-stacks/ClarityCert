@@ -486,3 +486,137 @@ Proof.
     + injection H as <-. exact (Hal x a E).
     + destruct (ec_traits ctx x); [discriminate | injection H as <-; reflexivity].
 Qed.
+
+(** ** Elaboration introduces no variable
+
+    A type variable or size variable in an elaborated type comes from a
+    name in the source that resolves to nothing else: a name in type
+    position with no alias, or a name in size position with no static
+    value ([src_has_var]). [elab_ty_has_var] proves the two agree on
+    every type that elaborates, when the aliases have no variable, as
+    2.3.6 requires of them. So the static check that a definition has no
+    variable (C6) can be made on the elaborated type, with [has_var],
+    and it says the same as a check on the source. *)
+
+Section SrcHasVar.
+  Variable ctx : elab_ctx.
+
+  Definition size_unresolved (n : src_size) : bool :=
+    match n with
+    | SizeLit _ => false
+    | SizeName x => match ec_static_sizes ctx x with Some _ => false | None => true end
+    end.
+
+  Fixpoint src_has_var (t : src_ty) : bool :=
+    match t with
+    | SrcBuff n | SrcAscii n | SrcUtf8 n => size_unresolved n
+    | SrcList n u => size_unresolved n || src_has_var u
+    | SrcOptional u => src_has_var u
+    | SrcResponse u e => src_has_var u || src_has_var e
+    | SrcTuple fields => existsb (fun f => src_has_var (snd f)) fields
+    | SrcName x => match ec_aliases ctx x with Some _ => false | None => true end
+    | _ => false
+    end.
+End SrcHasVar.
+
+(** The aliases of a context have no variable (2.3.6). *)
+Definition aliases_closed (ctx : elab_ctx) : Prop :=
+  forall x a, ec_aliases ctx x = Some a -> has_var a = false.
+
+(** *** [has_var], by shape *)
+
+Definition size_is_var (n : size) : bool :=
+  match n with SVar _ => true | SLit _ => false end.
+
+Lemma has_var_buff n : has_var (TBuff n) = size_is_var n.
+Proof. reflexivity. Qed.
+Lemma has_var_ascii n : has_var (TAscii n) = size_is_var n.
+Proof. reflexivity. Qed.
+Lemma has_var_utf8 n : has_var (TUtf8 n) = size_is_var n.
+Proof. reflexivity. Qed.
+Lemma has_var_list n u : has_var (TList n u) = size_is_var n || has_var u.
+Proof. reflexivity. Qed.
+Lemma has_var_optional u : has_var (TOptional u) = has_var u.
+Proof. reflexivity. Qed.
+Lemma has_var_response u e : has_var (TResponse u e) = has_var u || has_var e.
+Proof. reflexivity. Qed.
+Lemma has_var_tuple fs : has_var (TTuple fs) = existsb (fun f => has_var (snd f)) fs.
+Proof. reflexivity. Qed.
+
+(** *** Lists *)
+
+(** Sorting keeps the fields, so a property holds of some field after
+    sorting exactly when it did before. *)
+Lemma existsb_sort_fields (p : string * ty -> bool) (fs : list (string * ty)) :
+  existsb p (sort_fields fs) = existsb p fs.
+Proof.
+  destruct (existsb p fs) eqn:E.
+  - apply existsb_exists in E as [g [Hg Hpg]].
+    apply existsb_exists. exists g. split; [apply (proj2 (in_sort_fields g fs)), Hg | exact Hpg].
+  - apply not_true_iff_false. intros H.
+    apply existsb_exists in H as [g [Hg Hpg]].
+    apply (proj1 (in_sort_fields g fs)) in Hg.
+    assert (existsb p fs = true) by (apply existsb_exists; eauto). congruence.
+Qed.
+
+(** Two lists related pointwise, by a relation under which two
+    predicates agree, have a member with the first property exactly
+    when they have one with the second. *)
+Lemma existsb_Forall2 {A B} (R : A -> B -> Prop) (p : A -> bool) (q : B -> bool)
+    (l1 : list A) (l2 : list B) :
+  Forall2 R l1 l2 -> (forall a b, In a l1 -> R a b -> p a = q b) ->
+  existsb p l1 = existsb q l2.
+Proof.
+  induction 1 as [| a b l1 l2 Hab _ IH]; intros H; [reflexivity |].
+  cbn [existsb]. rewrite (H a b (or_introl eq_refl) Hab), IH; [reflexivity |].
+  intros a' b' Ha' Hr. apply H; [right |]; assumption.
+Qed.
+
+(** *** Every elaborated type *)
+
+Lemma elab_size_var (ctx : elab_ctx) (n : src_size) (n' : size) :
+  elab_size ctx n = Ok n' -> size_is_var n' = size_unresolved ctx n.
+Proof.
+  destruct n as [k | x]; cbn [elab_size size_unresolved]; intros H.
+  - now injection H as <-.
+  - destruct (ec_static_sizes ctx x); [now injection H as <- |].
+    destruct (ec_values ctx x); [discriminate | now injection H as <-].
+Qed.
+
+Theorem elab_ty_has_var (ctx : elab_ctx) :
+  aliases_closed ctx ->
+  forall t u, elab_ty ctx t = Ok u -> has_var u = src_has_var ctx t.
+Proof.
+  intros Hal t.
+  induction t as [| | | | | n | n | n | n t IH | t IH | t e IHt IHe
+                  | fields IH | x | x];
+    intros u H; cbn [elab_ty src_has_var] in H |- *.
+  (* Types with no component. *)
+  1-5: injection H as <-; reflexivity.
+  (* Buffers and strings: as their size. *)
+  1-3: apply elab_map_ok in H as [n' [Hn ->]]; exact (elab_size_var ctx n n' Hn).
+  - apply elab_map2_ok in H as (n' & t' & Hn & Ht & ->).
+    rewrite has_var_list, (elab_size_var ctx n n' Hn), (IH t' Ht). reflexivity.
+  - apply elab_map_ok in H as [t' [Ht ->]]. exact (IH t' Ht).
+  - apply elab_map2_ok in H as (t' & e' & Ht & He & ->).
+    rewrite has_var_response, (IHt t' Ht), (IHe e' He). reflexivity.
+  - (* Tuples: some field type has one, before and after sorting. *)
+    apply with_errors_ok in H as [_ H].
+    apply elab_map_ok in H as [fs [Hfs ->]].
+    apply elab_fields_ok in Hfs as [_ H2].
+    rewrite has_var_tuple, existsb_sort_fields. symmetry.
+    apply (existsb_Forall2 _ _ _ _ _ H2).
+    intros s g Hs Hsg. rewrite Forall_forall in IH. symmetry. exact (IH s Hs (snd g) Hsg).
+  - (* A trait type has no variable. *)
+    apply elab_map_ok in H as [x' [_ ->]]. reflexivity.
+  - (* A name: an alias has none; a type variable is one. *)
+    destruct (ec_aliases ctx x) as [a |] eqn:E.
+    + injection H as <-. exact (Hal x a E).
+    + destruct (ec_traits ctx x); [discriminate | injection H as <-; reflexivity].
+Qed.
+
+(** A source type that names no variable elaborates to a closed type. *)
+Corollary elab_ty_closed (ctx : elab_ctx) (t : src_ty) (u : ty) :
+  aliases_closed ctx -> src_has_var ctx t = false ->
+  elab_ty ctx t = Ok u -> has_var u = false.
+Proof. intros Hal Ht H. now rewrite (elab_ty_has_var ctx Hal t u H). Qed.
