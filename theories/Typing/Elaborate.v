@@ -185,12 +185,7 @@ Section ElabTy.
 
   (** The names that occur more than once in a list, each once. *)
   Definition duplicates (xs : list string) : list string :=
-    fold_left
-      (fun acc x =>
-         if (1 <? length (filter (String.eqb x) xs))%nat
-            && negb (existsb (String.eqb x) acc)
-         then acc ++ [x] else acc)
-      xs [].
+    nodup string_dec (filter (fun x => (1 <? count_occ string_dec xs x)%nat) xs).
 
   (** Insertion by name into fields sorted by name. *)
   Fixpoint insert_field (f : string * ty) (fs : list (string * ty))
@@ -203,6 +198,16 @@ Section ElabTy.
 
   Definition sort_fields (fs : list (string * ty)) : list (string * ty) :=
     fold_right insert_field [] fs.
+
+  (** The field types of a tuple, elaborated with [f], their errors
+      gathered. [f] is a parameter so that the tuple case of [elab_ty]
+      has a name in proofs. *)
+  Definition elab_fields (f : src_ty -> elab ty) :=
+    fix go (fs : list (string * src_ty)) : elab (list (string * ty)) :=
+      match fs with
+      | [] => Ok []
+      | (x, u) :: rest => elab_map2 (fun u rest => (x, u) :: rest) (f u) (go rest)
+      end.
 
   (** Every component is elaborated, whatever the others give, and the
       errors of all of them are gathered. The repeated names of a tuple
@@ -224,12 +229,7 @@ Section ElabTy.
     | SrcTuple fields =>
         with_errors (map EDuplicateField (duplicates (map fst fields)))
           (elab_map (fun fs => TTuple (sort_fields fs))
-             ((fix go (fs : list (string * src_ty)) : elab (list (string * ty)) :=
-                 match fs with
-                 | [] => Ok []
-                 | (x, u) :: rest =>
-                     elab_map2 (fun u rest => (x, u) :: rest) (elab_ty u) (go rest)
-                 end) fields))
+             (elab_fields elab_ty fields))
     | SrcTrait x => elab_map TTrait (elab_trait x)
     | SrcName x =>
         match ec_aliases ctx x with
@@ -288,3 +288,201 @@ Example elab_ty_examples :
 Proof. repeat split; vm_compute; reflexivity. Qed.
 
 End ElabExamples.
+
+(** ** Successful results
+
+    When a combination of results is a value, so is each part, and the
+    value is built from theirs. The proofs about [elab_ty] go down
+    through these lemmas: a type that elaborates has components that
+    elaborate. *)
+
+Lemma elab_map_ok {A B} (f : A -> B) (x : elab A) (b : B) :
+  elab_map f x = Ok b -> exists a, x = Ok a /\ b = f a.
+Proof. destruct x; simpl; intros H; [injection H as <-; eauto | discriminate]. Qed.
+
+Lemma elab_map2_ok {A B C} (f : A -> B -> C) (x : elab A) (y : elab B) (c : C) :
+  elab_map2 f x y = Ok c -> exists a b, x = Ok a /\ y = Ok b /\ c = f a b.
+Proof.
+  destruct x, y; simpl; intros H; try discriminate. injection H as <-. eauto.
+Qed.
+
+Lemma with_errors_ok {A} (extra : list elab_error) (x : elab A) (a : A) :
+  with_errors extra x = Ok a -> extra = [] /\ x = Ok a.
+Proof. destruct x, extra; simpl; intros H; try discriminate; auto. Qed.
+
+(** The field types elaborate one by one, and keep their names. *)
+Lemma elab_fields_ok (f : src_ty -> elab ty) (fs : list (string * src_ty)) :
+  forall gs, elab_fields f fs = Ok gs ->
+  map fst gs = map fst fs /\ Forall2 (fun s g => f (snd s) = Ok (snd g)) fs gs.
+Proof.
+  induction fs as [| [x u] fs IH]; intros gs H; cbn [elab_fields] in H.
+  - injection H as <-. split; [reflexivity | constructor].
+  - apply elab_map2_ok in H as (v & rest & Hv & Hrest & ->).
+    destruct (IH rest Hrest) as [Hn H2]. simpl. rewrite Hn.
+    split; [reflexivity | now constructor].
+Qed.
+
+(** A member of the right list of [Forall2] has a partner on the left. *)
+Lemma Forall2_in_right {A B} (R : A -> B -> Prop) (l1 : list A) (l2 : list B) :
+  Forall2 R l1 l2 -> forall y, In y l2 -> exists x, In x l1 /\ R x y.
+Proof.
+  induction 1 as [| x y l1 l2 Hxy _ IH]; intros z Hz; [contradiction |].
+  destruct Hz as [<- | Hz]; [exists x; split; [left |]; auto |].
+  destruct (IH z Hz) as [w [Hw Hwz]]. exists w. split; [right |]; auto.
+Qed.
+
+(** ** Elaborated types have sorted tuples
+
+    Every type elaboration produces keeps the fields of each tuple in
+    strictly ascending byte order ([elab_ty_sorted]), as every [ty] is
+    meant to ([sorted_tuples], [Syntax.Types]), when the aliases it
+    expands do. A tuple is elaborated only when its names are distinct,
+    and [sort_fields] orders distinct names strictly
+    ([sort_fields_sorted]). *)
+
+(** *** Sorting distinct names *)
+
+(** Two distinct names: when the first is not below the second, the
+    second is below the first. *)
+Lemma ltb_flip (x y : string) :
+  x <> y -> String.ltb x y = false -> String.ltb y x = true.
+Proof.
+  intros Hne H. unfold String.ltb in *. rewrite String.compare_antisym.
+  destruct (x ?= y)%string eqn:E; simpl in *; try discriminate; try reflexivity.
+  exfalso. apply Hne, String.compare_eq_iff, E.
+Qed.
+
+Lemma fields_sorted_cons2 (f g : string * ty) (rest : list (string * ty)) :
+  fields_sorted (f :: g :: rest)
+  = String.ltb (fst f) (fst g) && fields_sorted (g :: rest).
+Proof. reflexivity. Qed.
+
+Lemma fields_sorted_tail (f : string * ty) (rest : list (string * ty)) :
+  fields_sorted (f :: rest) = true -> fields_sorted rest = true.
+Proof.
+  destruct rest as [| g rest]; [reflexivity |].
+  rewrite fields_sorted_cons2. now intros [_ H]%andb_prop.
+Qed.
+
+Lemma in_insert_field (f g : string * ty) (l : list (string * ty)) :
+  In g (insert_field f l) <-> f = g \/ In g l.
+Proof.
+  induction l as [| h l IH]; cbn [insert_field]; [simpl; tauto |].
+  destruct (String.ltb (fst f) (fst h)); simpl; [tauto | rewrite IH; tauto].
+Qed.
+
+Lemma sort_fields_cons (f : string * ty) (fs : list (string * ty)) :
+  sort_fields (f :: fs) = insert_field f (sort_fields fs).
+Proof. reflexivity. Qed.
+
+Lemma in_sort_fields (g : string * ty) (fs : list (string * ty)) :
+  In g (sort_fields fs) <-> In g fs.
+Proof.
+  induction fs as [| f fs IH]; [simpl; tauto |].
+  rewrite sort_fields_cons, in_insert_field, IH. simpl. tauto.
+Qed.
+
+(** Inserting into a non-empty list puts the new field first, or keeps
+    the first one. *)
+Lemma insert_field_head (f h : string * ty) (l : list (string * ty)) :
+  insert_field f (h :: l) = f :: h :: l
+  \/ exists r, insert_field f (h :: l) = h :: r.
+Proof.
+  cbn [insert_field]. destruct (String.ltb (fst f) (fst h)); [left | right; eexists];
+    reflexivity.
+Qed.
+
+Lemma insert_field_sorted (f : string * ty) (l : list (string * ty)) :
+  fields_sorted l = true -> ~ In (fst f) (map fst l) ->
+  fields_sorted (insert_field f l) = true.
+Proof.
+  induction l as [| g rest IH]; intros Hs Hin; [reflexivity |].
+  cbn [insert_field]. destruct (String.ltb (fst f) (fst g)) eqn:E.
+  - (* [f] goes first. *)
+    rewrite fields_sorted_cons2, E, Hs. reflexivity.
+  - (* [g] stays first, and is below whatever comes next. *)
+    assert (Hgf : String.ltb (fst g) (fst f) = true).
+    { apply ltb_flip; [| exact E]. intros Heq. apply Hin. left. now rewrite Heq. }
+    assert (IH' := IH (fields_sorted_tail g rest Hs) (fun H => Hin (or_intror H))).
+    destruct rest as [| h rest'].
+    + cbn [insert_field]. rewrite fields_sorted_cons2, Hgf. reflexivity.
+    + destruct (insert_field_head f h rest') as [E2 | [r E2]];
+        rewrite E2 in IH' |- *; rewrite fields_sorted_cons2, IH', andb_true_r.
+      * exact Hgf.
+      * rewrite fields_sorted_cons2 in Hs. now apply andb_prop in Hs as [Hs _].
+Qed.
+
+Lemma sort_fields_sorted (fs : list (string * ty)) :
+  NoDup (map fst fs) -> fields_sorted (sort_fields fs) = true.
+Proof.
+  induction fs as [| f fs IH]; intros Hnd; [reflexivity |].
+  cbn [map] in Hnd. inversion Hnd as [| ? ? Hnot Hnd']; subst.
+  rewrite sort_fields_cons. apply insert_field_sorted; [now apply IH |].
+  intros Hin. apply in_map_iff in Hin as [g [Hg Hin]].
+  apply (proj1 (in_sort_fields g fs)) in Hin.
+  apply Hnot. rewrite <- Hg. exact (in_map fst fs g Hin).
+Qed.
+
+(** A list with no repeated name has distinct names. *)
+Lemma duplicates_nil (xs : list string) : duplicates xs = [] -> NoDup xs.
+Proof.
+  unfold duplicates. intros H. apply (NoDup_count_occ string_dec). intros x.
+  destruct (count_occ string_dec xs x) as [| [| n]] eqn:E; [lia | lia | exfalso].
+  assert (Hin : In x xs) by (apply (count_occ_In string_dec); lia).
+  assert (Hf : In x (filter (fun x => (1 <? count_occ string_dec xs x)%nat) xs))
+    by (apply filter_In; split; [exact Hin | rewrite E; reflexivity]).
+  apply (nodup_In string_dec) in Hf. rewrite H in Hf. contradiction.
+Qed.
+
+(** *** Every elaborated type *)
+
+Lemma sorted_tuples_tuple (fs : list (string * ty)) :
+  sorted_tuples (TTuple fs)
+  = fields_sorted fs && forallb (fun f => sorted_tuples (snd f)) fs.
+Proof.
+  unfold sorted_tuples. cbn [ty_existsb]. rewrite negb_orb, negb_involutive.
+  f_equal. induction fs as [| f fs IH]; [reflexivity |].
+  cbn [existsb forallb]. now rewrite negb_orb, IH.
+Qed.
+
+(** The aliases of a context are sorted. They are elaborated types, so
+    [elab_ty_sorted] gives it when they are elaborated in a context
+    that has it. *)
+Definition aliases_sorted (ctx : elab_ctx) : Prop :=
+  forall x a, ec_aliases ctx x = Some a -> sorted_tuples a = true.
+
+Theorem elab_ty_sorted (ctx : elab_ctx) :
+  aliases_sorted ctx ->
+  forall t u, elab_ty ctx t = Ok u -> sorted_tuples u = true.
+Proof.
+  intros Hal t.
+  induction t as [| | | | | n | n | n | n t IH | t IH | t e IHt IHe
+                  | fields IH | x | x];
+    intros u H; cbn [elab_ty] in H.
+  (* Types with no component. *)
+  1-5: injection H as <-; reflexivity.
+  (* Buffers and strings. *)
+  1-3: apply elab_map_ok in H as [n' [_ ->]]; reflexivity.
+  - (* Lists: as their element type. *)
+    apply elab_map2_ok in H as (n' & t' & _ & Ht & ->). exact (IH t' Ht).
+  - apply elab_map_ok in H as [t' [Ht ->]]. exact (IH t' Ht).
+  - apply elab_map2_ok in H as (t' & e' & Ht & He & ->).
+    unfold sorted_tuples in *. cbn [ty_existsb]. rewrite !negb_orb.
+    specialize (IHt t' Ht). specialize (IHe e' He). simpl in *.
+    now rewrite IHt, IHe.
+  - (* Tuples: names distinct, so sorted, and every field type sorted. *)
+    apply with_errors_ok in H as [Hd H].
+    apply elab_map_ok in H as [fs [Hfs ->]].
+    apply elab_fields_ok in Hfs as [Hnames H2].
+    rewrite sorted_tuples_tuple. apply andb_true_intro. split.
+    + apply sort_fields_sorted. rewrite Hnames. apply duplicates_nil.
+      now apply map_eq_nil in Hd.
+    + apply forallb_forall. intros g Hg. apply (proj1 (in_sort_fields g fs)) in Hg.
+      destruct (Forall2_in_right _ _ _ H2 g Hg) as [s [Hs Hsg]].
+      rewrite Forall_forall in IH. exact (IH s Hs (snd g) Hsg).
+  - apply elab_map_ok in H as [x' [_ ->]]. reflexivity.
+  - (* A name: an alias is sorted; a type variable has no tuple. *)
+    destruct (ec_aliases ctx x) as [a |] eqn:E.
+    + injection H as <-. exact (Hal x a E).
+    + destruct (ec_traits ctx x); [discriminate | injection H as <-; reflexivity].
+Qed.
