@@ -90,8 +90,12 @@ Proof. split; reflexivity. Qed.
 
     The context ([elab_ctx]) is what elaboration reads:
     - the contract being deployed, whose issuer is the deployer;
-    - the aliases, already elaborated: an alias has no variable and is
-      not recursive (2.3.6), so aliases elaborate in dependency order;
+    - the aliases, each with the result of its own elaboration: aliases
+      are not recursive (2.3.6), so they elaborate first, in dependency
+      order (section Aliases). A use of an alias gives that result, so a
+      use of an alias with an error reports the alias's errors again,
+      which the set of errors absorbs, instead of reading the name as a
+      type variable;
     - the traits this contract defines;
     - the names bound as values where the type is written (definitions,
       parameters, locals);
@@ -99,14 +103,6 @@ Proof. split; reflexivity. Qed.
       evaluates the constant's initializer at analysis time (2.4.1),
       with the semantics of the primitives; until that exists, it is a
       field of the context, and elaboration only reads it. *)
-
-Record elab_ctx := {
-  ec_contract : contract_id;
-  ec_aliases : string -> option ty;
-  ec_traits : string -> bool;
-  ec_values : string -> bool;
-  ec_static_sizes : string -> option N;
-}.
 
 (** The errors of elaboration, by the rule of 5.4 they break; a check
     that 5.4 does not number says so. *)
@@ -128,7 +124,12 @@ Inductive elab_error :=
    (2.4.1, not numbered in 5.4). *)
 | ETraitResult (f : string)
 (* Two functions named [f] in one trait (not numbered in 5.4). *)
-| EDuplicateTraitFunction (f : string).
+| EDuplicateTraitFunction (f : string)
+(* A type or size variable in the alias [x] (2.3.6, C6). *)
+| EAliasVariable (x : string)
+(* The definition [x] is on a cycle of the definition graph (2.4.3, not
+   numbered in 5.4). *)
+| ECycle (x : string).
 
 (** A value, or at least one error. *)
 Inductive elab (A : Type) :=
@@ -166,6 +167,14 @@ Definition with_errors {A} (extra : list elab_error) (x : elab A) : elab A :=
   | Ok _, e :: es => Err e es
   | Err e es, _ => Err e (es ++ extra)
   end.
+
+Record elab_ctx := {
+  ec_contract : contract_id;
+  ec_aliases : string -> option (elab ty);
+  ec_traits : string -> bool;
+  ec_values : string -> bool;
+  ec_static_sizes : string -> option N;
+}.
 
 Section ElabTy.
   Variable ctx : elab_ctx.
@@ -241,7 +250,7 @@ Section ElabTy.
     | SrcTrait x => elab_map TTrait (elab_trait x)
     | SrcName x =>
         match ec_aliases ctx x with
-        | Some a => Ok a
+        | Some r => r
         | None => if ec_traits ctx x then Err (ETraitInType x) [] else Ok (TVar x)
         end
     end.
@@ -257,7 +266,7 @@ Local Open Scope string_scope.
 #[local] Definition ex_ctx : elab_ctx := {|
   ec_contract := example_contract;
   ec_aliases := fun x => if String.eqb x "price-list"
-                         then Some (TList (SLit 5) TUInt) else None;
+                         then Some (Ok (TList (SLit 5) TUInt)) else None;
   ec_traits := fun x => String.eqb x "extension";
   ec_values := fun x => String.eqb x "MAX-LISTINGS" || String.eqb x "owner";
   ec_static_sizes := fun x => if String.eqb x "MAX-LISTINGS" then Some 10%N else None;
@@ -453,11 +462,11 @@ Proof.
   cbn [existsb forallb]. now rewrite negb_orb, IH.
 Qed.
 
-(** The aliases of a context are sorted. They are elaborated types, so
-    [elab_ty_sorted] gives it when they are elaborated in a context
-    that has it. *)
+(** The aliases of a context that elaborated are sorted. They are
+    elaborated types, so [elab_ty_sorted] gives it when they are
+    elaborated in a context that has it (section Aliases). *)
 Definition aliases_sorted (ctx : elab_ctx) : Prop :=
-  forall x a, ec_aliases ctx x = Some a -> sorted_tuples a = true.
+  forall x a, ec_aliases ctx x = Some (Ok a) -> sorted_tuples a = true.
 
 Theorem elab_ty_sorted (ctx : elab_ctx) :
   aliases_sorted ctx ->
@@ -490,8 +499,8 @@ Proof.
       rewrite Forall_forall in IH. exact (IH s Hs (snd g) Hsg).
   - apply elab_map_ok in H as [x' [_ ->]]. reflexivity.
   - (* A name: an alias is sorted; a type variable has no tuple. *)
-    destruct (ec_aliases ctx x) as [a |] eqn:E.
-    + injection H as <-. exact (Hal x a E).
+    destruct (ec_aliases ctx x) as [r |] eqn:E.
+    + subst r. exact (Hal x u E).
     + destruct (ec_traits ctx x); [discriminate | injection H as <-; reflexivity].
 Qed.
 
@@ -527,9 +536,9 @@ Section SrcHasVar.
     end.
 End SrcHasVar.
 
-(** The aliases of a context have no variable (2.3.6). *)
+(** The aliases of a context that elaborated have no variable (2.3.6). *)
 Definition aliases_closed (ctx : elab_ctx) : Prop :=
-  forall x a, ec_aliases ctx x = Some a -> has_var a = false.
+  forall x a, ec_aliases ctx x = Some (Ok a) -> has_var a = false.
 
 (** *** [has_var], by shape *)
 
@@ -618,8 +627,8 @@ Proof.
   - (* A trait type has no variable. *)
     apply elab_map_ok in H as [x' [_ ->]]. reflexivity.
   - (* A name: an alias has none; a type variable is one. *)
-    destruct (ec_aliases ctx x) as [a |] eqn:E.
-    + injection H as <-. exact (Hal x a E).
+    destruct (ec_aliases ctx x) as [r |] eqn:E.
+    + subst r. exact (Hal x u E).
     + destruct (ec_traits ctx x); [discriminate | injection H as <-; reflexivity].
 Qed.
 
@@ -628,6 +637,169 @@ Corollary elab_ty_closed (ctx : elab_ctx) (t : src_ty) (u : ty) :
   aliases_closed ctx -> src_has_var ctx t = false ->
   elab_ty ctx t = Ok u -> has_var u = false.
 Proof. intros Hal Ht H. now rewrite (elab_ty_has_var ctx Hal t u H). Qed.
+
+(** ** Aliases
+
+    [(define-type x t)] makes [x] stand for [t] (2.3.6). An alias may
+    use other aliases, but not itself, directly or through others: the
+    definition graph is acyclic (2.4.3). And it has no type or size
+    variable (2.3.6, C6). So aliases are elaborated before the rest of
+    the contract, each in a context holding the aliases it uses, and the
+    context of everything else holds the results ([alias_ctx]).
+
+    [alias_env] does it in three steps:
+    - an alias on a cycle ([on_cycle]: reachable from itself through the
+      aliases its type names) gets the error [ECycle], the class the
+      check of 2.4.3 reports for it;
+    - the other aliases are elaborated by rounds: an alias is ready when
+      every alias its type names has a result ([alias_round]). Each round
+      elaborates at least one ready alias while some remain, so as many
+      rounds as there are aliases are enough ([alias_rounds]);
+    - an alias whose type elaborates to a type with a variable gets the
+      error [EAliasVariable] ([elab_alias]).
+    An alias that uses one with an error gets that error again, by the
+    result it reads ([ec_aliases]). Its own definition is not otherwise
+    in error, and the set of errors absorbs the repetition.
+
+    The order of the [define-type] forms in the source does not matter:
+    an alias may use one defined after it (2.4.2). *)
+
+(** The names in type position of a source type: the aliases it may
+    use. *)
+Fixpoint alias_deps (t : src_ty) : list string :=
+  match t with
+  | SrcList _ u | SrcOptional u => alias_deps u
+  | SrcResponse u e => alias_deps u ++ alias_deps e
+  | SrcTuple fields => flat_map (fun f => alias_deps (snd f)) fields
+  | SrcName x => [x]
+  | _ => []
+  end.
+
+(** The [define-type] forms of a contract, by name. *)
+Definition alias_defs (forms : list top_level_form) : list (string * src_ty) :=
+  flat_map (fun f => match f with
+                     | TopDef (DType x t) => [(x, t)]
+                     | _ => []
+                     end) forms.
+
+(** A context with other aliases. *)
+Definition with_aliases (ctx : elab_ctx) (al : string -> option (elab ty)) : elab_ctx :=
+  {| ec_contract := ec_contract ctx; ec_aliases := al; ec_traits := ec_traits ctx;
+     ec_values := ec_values ctx; ec_static_sizes := ec_static_sizes ctx |}.
+
+(** The results of the aliases elaborated so far, by name. *)
+Definition env_lookup (env : list (string * elab ty)) (x : string) : option (elab ty) :=
+  option_map snd (find (fun p => String.eqb (fst p) x) env).
+
+(** *** Cycles *)
+
+Section Cycles.
+  Variable defs : list (string * src_ty).
+
+  Definition is_alias (x : string) : bool := existsb (String.eqb x) (map fst defs).
+
+  (** The aliases the type of [x] names. *)
+  Definition alias_succ (x : string) : list string :=
+    match find (fun p => String.eqb (fst p) x) defs with
+    | Some p => filter is_alias (alias_deps (snd p))
+    | None => []
+    end.
+
+  (** The aliases reachable from [xs] in at most [fuel] more steps. *)
+  Fixpoint reach (fuel : nat) (xs : list string) : list string :=
+    match fuel with
+    | O => xs
+    | S f => reach f (nodup string_dec (xs ++ flat_map alias_succ xs))
+    end.
+
+  (** [x] is reachable from itself in one step or more. A path with no
+      repeated alias has at most as many steps as there are aliases. *)
+  Definition on_cycle (x : string) : bool :=
+    existsb (String.eqb x) (reach (length defs) (alias_succ x)).
+End Cycles.
+
+(** *** Elaboration by rounds *)
+
+Section AliasRounds.
+  Variable ctx : elab_ctx.
+  Variable names : list string.
+
+  (** An alias: its type elaborated with the aliases done so far, and
+      rejected if it has a variable. *)
+  Definition elab_alias (env : list (string * elab ty)) (p : string * src_ty) : elab ty :=
+    match elab_ty (with_aliases ctx (env_lookup env)) (snd p) with
+    | Ok u => if has_var u then Err (EAliasVariable (fst p)) [] else Ok u
+    | Err e es => Err e es
+    end.
+
+  (** Every alias the type names has a result. A name that is not an
+      alias is no dependency: it is a type variable or a trait. *)
+  Definition ready (env : list (string * elab ty)) (t : src_ty) : bool :=
+    forallb (fun y => negb (existsb (String.eqb y) names)
+                      || existsb (fun p => String.eqb (fst p) y) env)
+      (alias_deps t).
+
+  (** One round: elaborate the ready aliases, keep the others. *)
+  Fixpoint alias_round (env : list (string * elab ty)) (todo : list (string * src_ty))
+      : list (string * elab ty) * list (string * src_ty) :=
+    match todo with
+    | [] => (env, [])
+    | p :: rest =>
+        if ready env (snd p)
+        then alias_round ((fst p, elab_alias env p) :: env) rest
+        else let r := alias_round env rest in (fst r, p :: snd r)
+    end.
+
+  Fixpoint alias_rounds (fuel : nat) (env : list (string * elab ty))
+      (todo : list (string * src_ty)) : list (string * elab ty) :=
+    match fuel with
+    | O => env
+    | S f => let r := alias_round env todo in alias_rounds f (fst r) (snd r)
+    end.
+End AliasRounds.
+
+(** The results of all the aliases of a contract. *)
+Definition alias_env (ctx : elab_ctx) (forms : list top_level_form)
+    : list (string * elab ty) :=
+  let defs := alias_defs forms in
+  let cyclic := filter (fun p => on_cycle defs (fst p)) defs in
+  let acyclic := filter (fun p => negb (on_cycle defs (fst p))) defs in
+  alias_rounds ctx (map fst defs) (length defs)
+    (map (fun p => (fst p, Err (ECycle (fst p)) [])) cyclic) acyclic.
+
+(** The context of everything but the aliases themselves. *)
+Definition alias_ctx (ctx : elab_ctx) (forms : list top_level_form) : elab_ctx :=
+  with_aliases ctx (env_lookup (alias_env ctx forms)).
+
+(** A contract with these aliases:
+    - [listing], a tuple using [price], which is defined after it;
+    - [a] and [b], each defined with the other: a cycle;
+    - [c], using [a]: it reports [a]'s error;
+    - [gen], with a size variable.
+    [listing] elaborates with [price] expanded and its fields sorted;
+    the others have their errors. *)
+Section AliasExamples.
+Local Open Scope string_scope.
+
+#[local] Definition ex_alias_forms : list top_level_form :=
+  [ TopDef (DType "listing" (SrcTuple [("seller", SrcPrincipal); ("price", SrcName "price")]));
+    TopDef (DType "price" SrcUInt);
+    TopDef (DType "a" (SrcName "b"));
+    TopDef (DType "b" (SrcList (SizeLit 2) (SrcName "a")));
+    TopDef (DType "c" (SrcOptional (SrcName "a")));
+    TopDef (DType "gen" (SrcList (SizeName "N") SrcInt)) ].
+
+Example alias_examples :
+  let al := ec_aliases (alias_ctx ex_ctx ex_alias_forms) in
+  al "listing" = Some (Ok (TTuple [("price", TUInt); ("seller", TPrincipal)]))
+  /\ al "a" = Some (Err (ECycle "a") [])
+  /\ al "b" = Some (Err (ECycle "b") [])
+  /\ al "c" = Some (Err (ECycle "a") [])
+  /\ al "gen" = Some (Err (EAliasVariable "gen") [])
+  /\ al "other" = None.
+Proof. repeat split; vm_compute; reflexivity. Qed.
+
+End AliasExamples.
 
 (** ** Traits
 
