@@ -752,3 +752,125 @@ Example trait_examples :
 Proof. repeat split; vm_compute; reflexivity. Qed.
 
 End TraitExamples.
+
+(** ** Elaborated traits are well formed
+
+    A trait definition is well formed ([sigs_wf]) when it names each
+    function once and its parameter types have no variable. The meet
+    soundness proof assumes it of every trait the checker knows
+    ([defs_wf] in [Typing.Subtyping]). [trait_defs_wf] proves it of the
+    traits this contract defines, once they elaborate, and carries it
+    over from the host for the others: a contract's [abi.types] declares
+    traits that were checked when that contract was deployed. *)
+
+Definition sigs_wf (sx : list fn_sig) : Prop :=
+  NoDup (map fs_name sx)
+  /\ Forall (fun f => Forall (fun p => has_var p = false) (fs_params f)) sx.
+
+(** *** Successful lists *)
+
+Lemma elab_list_ok {A B} (f : A -> elab B) (l : list A) :
+  forall bs, elab_list f l = Ok bs -> Forall2 (fun a b => f a = Ok b) l bs.
+Proof.
+  induction l as [| a l IH]; intros bs H; cbn [elab_list] in H.
+  - injection H as <-. constructor.
+  - apply elab_map2_ok in H as (b & rest & Hb & Hrest & ->).
+    constructor; [exact Hb | now apply IH].
+Qed.
+
+(** Related lists that agree pointwise on two maps have equal images. *)
+Lemma Forall2_map_eq {A B C} (R : A -> B -> Prop) (g : A -> C) (h : B -> C)
+    (l1 : list A) (l2 : list B) :
+  Forall2 R l1 l2 -> (forall a b, R a b -> g a = h b) -> map g l1 = map h l2.
+Proof.
+  induction 1 as [| a b l1 l2 Hab _ IH]; intros H; [reflexivity |].
+  cbn [map]. now rewrite (H a b Hab), IH.
+Qed.
+
+(** No member of a list has a property, when [existsb] finds none. *)
+Lemma existsb_false {A} (p : A -> bool) (l : list A) :
+  existsb p l = false -> Forall (fun x => p x = false) l.
+Proof.
+  intros H. apply Forall_forall. intros x Hx. apply not_true_iff_false. intros Hpx.
+  assert (existsb p l = true) by (apply existsb_exists; eauto). congruence.
+Qed.
+
+(** *** One signature, one trait *)
+
+(** An elaborated signature keeps its name, and its parameter types have
+    no variable: the check that rejects a variable found none. *)
+Lemma elab_trait_sig_ok (ctx : elab_ctx) (s : trait_signature) (sg : fn_sig) :
+  elab_trait_sig ctx s = Ok sg ->
+  fs_name sg = ts_name s /\ Forall (fun p => has_var p = false) (fs_params sg).
+Proof.
+  unfold elab_trait_sig. intros H.
+  destruct (elab_map2 _ _ _) as [sg' |] eqn:E; [| discriminate].
+  apply with_errors_ok in H as [Hc Hsg]. injection Hsg as <-.
+  apply elab_map2_ok in E as (ps & r & _ & _ & ->). cbn [fs_name fs_params].
+  split; [reflexivity |].
+  unfold check_trait_sig in Hc. cbn [fs_result fs_params fs_name] in Hc.
+  apply app_eq_nil in Hc as [Hv _].
+  destruct (existsb has_var (r :: ps)) eqn:Ev; [discriminate |].
+  apply existsb_false in Ev. now inversion Ev.
+Qed.
+
+Lemma elab_trait_def_ok (ctx : elab_ctx) (sigs : list trait_signature)
+    (sx : list fn_sig) :
+  elab_trait_def ctx sigs = Ok sx -> sigs_wf sx.
+Proof.
+  unfold elab_trait_def. intros H.
+  apply with_errors_ok in H as [Hd H].
+  apply elab_list_ok in H.
+  split.
+  - (* The names are the source's, which have no repetition. *)
+    rewrite <- (Forall2_map_eq _ ts_name fs_name _ _ H).
+    + apply duplicates_nil. now apply map_eq_nil in Hd.
+    + intros s sg Hs. symmetry. exact (proj1 (elab_trait_sig_ok ctx s sg Hs)).
+  - apply Forall_forall. intros sg Hsg.
+    destruct (Forall2_in_right _ _ _ H sg Hsg) as [s [_ Hs]].
+    exact (proj2 (elab_trait_sig_ok ctx s sg Hs)).
+Qed.
+
+(** *** Every trait the checker knows
+
+    [trait_defs_wf]: when the traits of this contract elaborate, every
+    trait in [trait_defs_with here local external] is well formed,
+    provided the host's are.
+
+    The two kinds of traits get the property differently:
+    - a trait of this contract is looked up in [local], the list
+      [elab_local_traits] built. It came from a [define-trait] of the
+      contract that elaborated, so [elab_trait_def_ok] applies: its
+      function names are its source names, which [duplicates] found
+      without repetition, and its parameter types are closed, since
+      [check_trait_sig] found no variable;
+    - a trait of another contract is the host's, read from that
+      contract's [abi.types]. Elaboration does not see its source, so
+      its well-formedness is a premise: it was checked when that
+      contract was deployed, and [Host.Abi] will prove it once it
+      builds the traits it provides from checked contracts.
+
+    The property is the body of [defs_wf], the hypothesis on trait
+    definitions of the meet soundness proof ([Typing.Subtyping]). So
+    this theorem discharges that hypothesis for the contract's own
+    traits; what remains assumed is the same property of the traits of
+    other contracts, here the premise on [external]. *)
+
+Theorem trait_defs_wf (ctx : elab_ctx) (forms : list top_level_form)
+    (here : contract_id) (local : list (string * list fn_sig))
+    (external : trait_defs) :
+  elab_local_traits ctx forms = Ok local ->
+  (forall x sx, external x = Some sx -> sigs_wf sx) ->
+  forall x sx, trait_defs_with here local external x = Some sx -> sigs_wf sx.
+Proof.
+  intros Hloc Hext x sx. unfold trait_defs_with.
+  destruct (contract_id_eq_dec (ti_contract x) here) as [_ | _]; [| apply Hext].
+  (* A local trait: found in the elaborated list, so elaborated. *)
+  destruct (find _ local) as [p |] eqn:E; [| discriminate].
+  intros H. injection H as <-.
+  apply find_some in E as [Hp _].
+  unfold elab_local_traits in Hloc. apply elab_list_ok in Hloc.
+  destruct (Forall2_in_right _ _ _ Hloc p Hp) as [q [_ Hq]].
+  apply elab_map_ok in Hq as [sigs [Hsigs ->]]. cbn [snd].
+  exact (elab_trait_def_ok ctx (snd q) sigs Hsigs).
+Qed.

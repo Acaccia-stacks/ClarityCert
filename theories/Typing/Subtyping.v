@@ -2286,9 +2286,9 @@ Section MeetSound.
 
       It is a hypothesis because [defs] is a parameter: elaboration
       builds it from [define-trait] forms, and the host provides the
-      traits of other contracts. It becomes a lemma once elaboration
-      builds [defs] and checks distinct function names (the rest of
-      [Typing.Elaborate]). *)
+      traits of other contracts. [Typing.Elaborate] proves it of the
+      traits it builds ([trait_defs_wf], with [sigs_wf] the same
+      property), given that it holds of the host's. *)
   Hypothesis defs_wf : forall x sx, defs x = Some sx ->
     NoDup (map fs_name sx) /\
     Forall (fun f => Forall (fun p => has_var p = false) (fs_params f)) sx.
