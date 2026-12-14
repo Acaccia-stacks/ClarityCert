@@ -12,6 +12,7 @@
 
 From ClarityCert Require Import
   Common.Base
+  Syntax.Principals
   Syntax.Types
   Syntax.Ast.
 
@@ -33,10 +34,15 @@ From ClarityCert Require Import
       [from-consensus-buff?]), besides the reference kinds of 2.3.7.
 
     [sig_ty] is the type of a parameter or result. It has the types of
-    [ty] that signatures use (no trait or contract-literal type), a type
-    variable ([SgVar]), and the two forms of a kind variable ([SgSeq],
-    [SgElem]). Its sizes are [sig_size]s. The three kinds of variables
-    have separate names: [K] is a type variable in [(map K V)].
+    [ty] that a parameter can have, a type variable ([SgVar]), and the
+    two forms of a kind variable ([SgSeq], [SgElem]). Its sizes are
+    [sig_size]s. The three kinds of variables have separate names: [K]
+    is a type variable in [(map K V)]. A trait type ([SgTrait]) occurs
+    in no primitive signature, but a [define-private] may take one, and
+    the generic definitions of a contract are written in the same
+    language, so that one instantiation serves both
+    ([Typing.Instantiation]). The contract-literal type cannot be written
+    in source, so no parameter has it.
 
     [SzRestSum] is the size of [concat]'s result beyond its first
     argument: the exact sum of the bounds [M1 ... Mk] of the rest
@@ -85,7 +91,8 @@ with sig_ty :=
 | SgTuple (fields : list (string * sig_ty))
 | SgVar (x : string)
 | SgSeq (s : string) (n : sig_size)
-| SgElem (s : string).
+| SgElem (s : string)
+| SgTrait (x : trait_id).
 
 Local Set Elimination Schemes.
 
@@ -120,6 +127,7 @@ Section SigInd.
   Hypothesis H_var : forall x, P (SgVar x).
   Hypothesis H_seq : forall s n, Q n -> P (SgSeq s n).
   Hypothesis H_elem : forall s, P (SgElem s).
+  Hypothesis H_trait : forall x, P (SgTrait x).
 
   Fixpoint sig_ty_size_ind (t : sig_ty) : P t :=
     match t with
@@ -146,6 +154,7 @@ Section SigInd.
     | SgVar x => H_var x
     | SgSeq s n => H_seq s n (sig_size_ty_ind n)
     | SgElem s => H_elem s
+    | SgTrait x => H_trait x
     end
 
   with sig_size_ty_ind (n : sig_size) : Q n :=
