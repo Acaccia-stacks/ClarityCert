@@ -632,3 +632,233 @@ Proof.
 Qed.
 
 End RefExamples.
+
+(** ** The least instantiation
+
+    "Among the instantiations that exist, the least one (pointwise under
+    [<:], and smallest size values) is chosen; if no least instantiation
+    exists the candidate does not admit the call" (2.6.2). "Least" is
+    read "the way [lub] is, not as any minimal type in the preorder": a
+    type variable whose lower bounds are the argument types
+    [S1 ... Sk] is instantiated to [lub(S1, ..., Sk)]. Read pointwise in
+    the preorder, the first sentence would reject the spec's own
+    example: arguments of two distinct equivalent traits instantiate the
+    variable to [principal], which is not below either trait. So, for a
+    substitution that is an instantiation ([least_with]):
+    - a type variable is the join of its lower bounds, or [never] when
+      it has none ([join_of]). A lower bound is what an argument's type
+      has at the variable's position in its parameter
+      ([value_lower]): [T] in [(list N T)] against [(list 3 int)] has
+      the lower bound [int]. The result type of a function argument's
+      instance also gives lower bounds, at the variable's positions in
+      the reference's result type [R] ([fun_lower]);
+    - a size variable has the smallest value of any instantiation;
+    - a kind variable has the same kind in every instantiation, since
+      kinds are not ordered: [(len (panic))] has none (2.6.2);
+    - a variable a size or type argument fixes, or that occurs only in
+      event references, is fixed already: every instantiation agrees on
+      it.
+    A candidate admits a call when it has a least instantiation
+    ([admits]).
+
+    A function argument's result is that of the least instantiation of
+    the definition it names, for value arguments only
+    ([least_value]); so the definitions come in two layers, as
+    instantiations do. A fold's accumulator gets a lower bound from the
+    function's result, which depends on the accumulator itself: that is
+    the capped fixpoint of the next section, which replaces this rule
+    for it. *)
+
+Section Least.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable inst_result : signature -> subst -> ty -> Prop.
+
+  (** [t] is the join of the types [L] holds of, or [never] if none. *)
+  Definition join_of (L : ty -> Prop) (t : ty) : Prop :=
+    exists l, (forall u, In u l <-> L u)
+              /\ ((l = [] /\ t = TNever) \/ (l <> [] /\ is_join defs conforms l t)).
+
+  (** A variable is fixed by a type argument, or occurs only in event
+      references. *)
+  Definition type_fixed (s : signature) (x : string) : Prop :=
+    In (PType x) (sg_params s) \/ event_only s (VType x) = true.
+
+  (** [u] is a lower bound of [x]: what a value or rest argument has at a
+      position of [x]. *)
+  Definition value_lower (s : signature) (args : list arg) (ra : option rest_args)
+      (x : string) (u : ty) : Prop :=
+    (exists t a, In (PValue t, AValue a) (combine (sg_params s) args)
+                 /\ In (VType x, CTy u) (positions t a))
+    \/ match sg_rest s, ra with
+       | Some t, Some (RestArgs ts) =>
+           exists a, In a ts /\ In (VType x, CTy u) (positions t a)
+       | Some t, Some (RestSpread (TList _ e)) => In (VType x, CTy u) (positions t e)
+       | _, _ => False
+       end.
+
+  Definition least_with (inst : subst -> Prop) (lower : string -> ty -> Prop)
+      (s : signature) (sb : subst) : Prop :=
+    inst sb
+    /\ (forall x, In (VType x) (fixed_vars s ++ used_vars s) -> ~ type_fixed s x ->
+                  exists t, sb_types sb x = Some t /\ join_of (lower x) t)
+    /\ (forall n k, sb_sizes sb n = Some k -> In (VSize n) (fixed_vars s ++ used_vars s) ->
+                    forall sb' k', inst sb' -> sb_sizes sb' n = Some k' -> (k <= k')%N)
+    /\ (forall v k, sb_kinds sb v = Some k -> In (VKind v) (fixed_vars s ++ used_vars s) ->
+                    forall sb', inst sb' -> sb_kinds sb' v = Some k).
+
+  (** The least instantiation for value arguments only. *)
+  Definition least_value (sb : subst) (s : signature) (args : list arg)
+      (ra : option rest_args) : Prop :=
+    least_with (fun sb' => is_value_instantiation defs conforms serialized_size sb' s args ra)
+      (value_lower s args ra) s sb.
+
+  (** [u] is a lower bound of [x] from a function argument: what the
+      result of its instance has at a position of [x] in [R]. *)
+  Definition fun_lower (sb : subst) (s : signature) (args : list arg)
+      (x : string) (u : ty) : Prop :=
+    exists qs r g, In (PReference (RFunction qs r), AFunction g) (combine (sg_params s) args)
+    /\ exists qs' fixed ra' sb' rt,
+         apply_tys serialized_size sb qs = Some qs' /\ named_at qs' fixed ra'
+         /\ least_value sb' g (map AValue fixed) ra' /\ inst_result g sb' rt
+         /\ In (VType x, CTy u) (positions r rt).
+
+  Definition least (sb : subst) (s : signature) (args : list arg)
+      (ra : option rest_args) : Prop :=
+    least_with (fun sb' => is_instantiation defs conforms serialized_size inst_result sb' s args ra)
+      (fun x u => value_lower s args ra x u \/ fun_lower sb s args x u) s sb.
+
+  Definition admits (s : signature) (args : list arg) (ra : option rest_args) : Prop :=
+    exists sb, least sb s args ra.
+End Least.
+
+Section LeastExamples.
+Local Open Scope string_scope.
+
+(** With no conformance, subtyping is decided by [subtypeb]. *)
+#[local] Definition none_conform : contract_id -> trait_id -> bool := fun _ _ => false.
+
+#[local] Lemma none_conform_sub defs :
+  forall c x y, none_conform c x = true -> sub_trait defs x y = true ->
+                none_conform c y = true.
+Proof. discriminate. Qed.
+
+#[local] Definition sha256_sig : signature := fixed_sig [SgBuff (SzVar "N")] (SgBuff (SzLit 32)).
+
+(** [(sha256 0x0102)]: [((buff N)) -> (buff 32)] with [N := 2], the
+    smallest size that admits [(buff 2)]. *)
+Example sha256_least defs :
+  least defs none_conform no_size prim_result
+    {| sb_types := fun _ => None; sb_sizes := only_size [("N", 2%N)];
+       sb_kinds := fun _ => None |}
+    sha256_sig [AValue (TBuff (SLit 2))] None.
+Proof.
+  split; [| split; [| split]].
+  - split; [split; [| split; [| split]] |].
+    + repeat constructor; cbn; discriminate.
+    + constructor; [left; econstructor; [reflexivity | apply ST_refl] | constructor].
+    + exact I.
+    + constructor.
+    + repeat constructor.
+  - (* No type variable. *)
+    intros x Hx. cbn in Hx. destruct Hx as [Hx | []]. discriminate.
+  - (* Any instantiation gives [N] at least 2: [(buff 2)] is below
+       [(buff N)]. *)
+    intros n k Hk Hn sb' k' [[_ [Hp _]] _] Hk'.
+    cbn in Hn. destruct Hn as [Hn | []]. injection Hn as <-.
+    cbn in Hk. injection Hk as <-.
+    inversion Hp as [| ? ? ? ? [Hv | Hr] _]; subst; [| contradiction].
+    inversion Hv as [t a u Ha Hs | |]; subst.
+    cbn in Ha. rewrite Hk' in Ha. injection Ha as <-.
+    apply (subtypeb_complete defs none_conform (none_conform_sub defs)) in Hs.
+    cbn [subtypeb] in Hs. apply orb_true_iff in Hs as [Hs | Hs].
+    + apply ty_eqb_true in Hs. injection Hs as <-. lia.
+    + apply N.leb_le in Hs. lia.
+  - (* No kind variable. *)
+    intros v k Hk. discriminate.
+Qed.
+
+#[local] Definition len_sig : signature := fixed_sig [SgSeq "S" (SzVar "N")] SgUInt.
+
+(** [(len (panic))]: the argument has type [never], which every kind
+    admits, so two instantiations differ on [S], and none is least: the
+    call is a type error (2.6.2). *)
+Example len_panic_not_admitted defs conforms :
+  ~ admits defs conforms no_size prim_result len_sig [AValue TNever] None.
+Proof.
+  intros [sb (Hinst & _ & _ & Hkinds)].
+  destruct Hinst as [[Hassigned _] _].
+  (* [S] has some kind; another kind gives another instantiation. *)
+  assert (HS : In (VKind "S") (fixed_vars len_sig ++ used_vars len_sig)) by (cbn; auto).
+  rewrite Forall_forall in Hassigned. specialize (Hassigned _ HS). cbn in Hassigned.
+  destruct (sb_kinds sb "S") as [k |] eqn:Ek; [| contradiction].
+  set (other := match k with KBuff => KAscii | _ => KBuff end).
+  set (sb' := {| sb_types := fun _ => None; sb_sizes := fun _ => Some 0%N;
+                 sb_kinds := fun _ => Some other |}).
+  assert (Hinst' : is_instantiation defs conforms no_size prim_result sb' len_sig
+                     [AValue TNever] None).
+  { split; [split; [| split; [| split]] |].
+    - repeat constructor; cbn; discriminate.
+    - constructor; [left; econstructor; [reflexivity | apply ST_never] | constructor].
+    - exact I.
+    - constructor.
+    - repeat constructor. }
+  specialize (Hkinds "S" k Ek HS sb' Hinst'). cbn in Hkinds.
+  injection Hkinds. subst other. destruct k; discriminate.
+Qed.
+
+(** Two equivalent traits [a] and [b], each requiring [f]. *)
+#[local] Definition ab_defs : trait_defs := fun x =>
+  if String.eqb (ti_name x) "a" || String.eqb (ti_name x) "b"
+  then Some [{| fs_name := "f"; fs_kind := IfPublic; fs_params := [];
+                fs_result := TResponse TBool TUInt |}]
+  else None.
+
+#[local] Definition tr (name : string) : ty :=
+  TTrait {| ti_contract := example_contract; ti_name := name |}.
+
+#[local] Definition pick_sig : signature := fixed_sig [SgVar "T"; SgVar "T"] (SgVar "T").
+
+(** [(pick x y)] with [(define-private (pick (x T) (y T)) ...)],
+    [x : (trait a)] and [y : (trait b)], [a] and [b] equivalent: [T] has
+    the lower bounds [(trait a)] and [(trait b)], whose join is
+    [principal], so [T := principal], as 2.6.2 says. [(trait a)] is
+    above both too, but it is not their join. *)
+Example pick_equivalent_least :
+  least ab_defs none_conform no_size prim_result
+    {| sb_types := fun x => if String.eqb x "T" then Some TPrincipal else None;
+       sb_sizes := fun _ => None; sb_kinds := fun _ => None |}
+    pick_sig [AValue (tr "a"); AValue (tr "b")] None.
+Proof.
+  split; [| split; [| split]].
+  - split; [split; [| split; [| split]] |].
+    + repeat constructor; cbn; discriminate.
+    + constructor; [left; econstructor; [reflexivity | apply ST_trait_principal] |].
+      constructor; [left; econstructor; [reflexivity | apply ST_trait_principal] |].
+      constructor.
+    + exact I.
+    + constructor.
+    + repeat constructor.
+  - intros x Hx _. cbn in Hx.
+    assert (x = "T") as -> by (repeat (destruct Hx as [Hx | Hx]; [now injection Hx |]);
+                                contradiction).
+    exists TPrincipal. split; [reflexivity |].
+    exists [tr "a"; tr "b"]. split.
+    + (* The lower bounds are the two argument types. *)
+      intros u. split.
+      * intros [<- | [<- | []]]; left; left.
+        -- exists (SgVar "T"), (tr "a"). split; [now left | now left].
+        -- exists (SgVar "T"), (tr "b"). split; [right; now left | now left].
+      * intros [[(t & a & Hin & Hpos) | []] | (qs & r & g & Hin & _)].
+        -- destruct Hin as [Hin | [Hin | []]]; injection Hin as <- <-;
+             destruct Hpos as [Hpos | []]; injection Hpos as <-; [now left | right; now left].
+        -- destruct Hin as [Hin | [Hin | []]]; discriminate.
+    + right. split; [discriminate |].
+      apply (join_spec ab_defs none_conform (none_conform_sub ab_defs)).
+      vm_compute. reflexivity.
+  - intros n k Hk. discriminate.
+  - intros v k Hk. discriminate.
+Qed.
+
+End LeastExamples.
