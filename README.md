@@ -9,7 +9,7 @@ exact spec revision the formalization is written against.
 
 ## Status
 
-Early work, against spec revision 13080e1. Every module in `theories/`
+Early work, against spec revision 478bd8f. Every module in `theories/`
 exists and builds, but most hold only a header citing the spec sections
 they will cover. Written so far:
 
@@ -23,7 +23,7 @@ they will cover. Written so far:
 | `Syntax/Values.v` | 128-bit integers; string characters; values with their induction principle; values of a type, as a relation with its decision procedure |
 | `Syntax/Ast.v` | The abstract syntax of Part S of the grammar: source types; literals; expressions with their induction principle; definitions; contracts |
 | `Typing/Elaborate.v` | Deployer-relative contracts; the values of literals; the elaboration of source types: aliases, static sizes, trait names, type and size variables, sorted tuple fields, every error reported; elaborated types have sorted tuples, and a variable only where the source names an unresolved name; trait definitions, elaborated and checked, and proved well formed; aliases, elaborated in dependency order, with cycles found exactly and a result for every alias |
-| `Typing/Subtyping.v` | Sub-traits and equivalent traits; the subtyping relation as the spec defines it, and its decision procedure; the join of a set of types as a relation, an upper bound, and as a function proved equivalent to it; the meet relation, with the resolution of clarity-vision#66, and its decision procedure; a set with a closed upper bound has a join; meet is sound: two closed types with a common subtype that does not mention `never` meet; meet and the join agree on types with no principal-like type inside |
+| `Typing/Subtyping.v` | Sub-traits and equivalent traits; the subtyping relation as the spec defines it, and its decision procedure; the join of a set of types as a relation, an upper bound, and as a function proved equivalent to it; the meet relation as the rules of 2.3.2, and its decision procedure; a set with a closed upper bound has a join; meet is sound: two closed types with a common subtype that does not mention `never` meet; meet and the join agree on types with no principal-like type inside |
 | `Primitives/Signatures.v` | The signature language: kind variables, size arithmetic, size and type parameters, conditions; the 71 primitives by section, with their names, counted as in 3.11; the signatures of every primitive, checked to have sorted tuples and every variable fixed by a parameter |
 
 Next: the rest of `Typing/Elaborate.v` (trait definitions from a contract, distinct function names). The type depth function

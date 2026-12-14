@@ -84,11 +84,10 @@ Proof. split; reflexivity. Qed.
     Its result is a [ty], or every error the source type has. A
     contract with several errors may be reported by any one of them:
     the errors of a phase form a set, with no order among them, and a
-    conforming compiler reports one of the set. That is the resolution
-    adopted here for clarity-vision#54, to be proposed to the spec once
-    this part is formalized. So elaboration does not stop at the first
-    error: the components of a type are all elaborated, and their errors
-    gathered, in a list whose order means nothing.
+    conforming compiler reports one of the set. So elaboration does not
+    stop at the first error: the components of a type are all
+    elaborated, and their errors gathered, in a list whose order means
+    nothing.
 
     The context ([elab_ctx]) is what elaboration reads:
     - the contract being deployed, whose issuer is the deployer;
@@ -259,7 +258,7 @@ Section ElabTy.
 End ElabTy.
 
 (** A context for [example_contract] ([.counter]): it defines the trait
-    [extension] and the alias [price-list]; it binds [MAX-LISTINGS], a
+    [extension] and the alias [price-list]; it binds [MAX_LISTINGS], a
     static constant of 10, and [owner], a value that is not a static
     [uint]. *)
 Section ElabExamples.
@@ -270,12 +269,12 @@ Local Open Scope string_scope.
   ec_aliases := fun x => if String.eqb x "price-list"
                          then Some (Ok (TList (SLit 5) TUInt)) else None;
   ec_traits := fun x => String.eqb x "extension";
-  ec_values := fun x => String.eqb x "MAX-LISTINGS" || String.eqb x "owner";
-  ec_static_sizes := fun x => if String.eqb x "MAX-LISTINGS" then Some 10%N else None;
+  ec_values := fun x => String.eqb x "MAX_LISTINGS" || String.eqb x "owner";
+  ec_static_sizes := fun x => if String.eqb x "MAX_LISTINGS" then Some 10%N else None;
 |}.
 
 (** - The listings type of 3.10, with its bound the static constant
-      [MAX-LISTINGS], is the listings type of [Syntax.Types].
+      [MAX_LISTINGS], is the listings type of [Syntax.Types].
     - A size that no definition names is a size variable.
     - A size naming [owner], not a static [uint], is an error.
     - [extension] is [(trait .counter.extension)] when written

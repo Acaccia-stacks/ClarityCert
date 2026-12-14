@@ -124,10 +124,10 @@ End SrcTyInd.
 Register Scheme src_ty_ind as ind_nodep for src_ty.
 
 (** The listings type of 3.10 as written, with its bound a static
-    constant [MAX-LISTINGS]; the reference to a map of listings by id;
+    constant [MAX_LISTINGS]; the reference to a map of listings by id;
     and [(trait .registry.extension)], relative to the deployer. *)
 Example example_src_listings : src_ty :=
-  SrcList (SizeName "MAX-LISTINGS")
+  SrcList (SizeName "MAX_LISTINGS")
     (SrcTuple [("id"%string, SrcUInt); ("price"%string, SrcUInt);
                ("seller"%string, SrcPrincipal)]).
 
@@ -528,13 +528,13 @@ Record contract := {
   ct_forms : list top_level_form;
 }.
 
-(** A contract of 2.4.1: [(define-constant ERR-NOT-FOUND (err u404))],
+(** A contract of 2.4.1: [(define-constant ERR_NOT_FOUND (err u404))],
     of type [(response never uint)], after the declaration
     [(clarity-version 1)]. *)
 Example example_contract_ast : contract := {|
   ct_version := {| rval := 1%Z; rwf := eq_refl |};
   ct_forms :=
-    [TopDef (DConstant "ERR-NOT-FOUND"
+    [TopDef (DConstant "ERR_NOT_FOUND"
        (EErr (ELit (LUInt {| rval := 404%Z; rwf := eq_refl |}))))];
 |}.
 

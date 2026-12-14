@@ -1506,44 +1506,38 @@ End JoinSpec.
 
 (** ** Meet
 
-    Two types meet when a value could be admitted by both; overloads of
-    a name are required not to meet at every parameter position (spec
-    2.3.2, 2.6.2). The spec states meet twice, as a definition ("some
-    type that does not mention [never] is a subtype of both") and as
-    rules, and the two disagree (clarity-vision#66). [meets] takes the
-    rules as the reference, with two corrections:
+    Overloads of a name are required not to meet at every parameter
+    position, so that two of them admit the same call only when an
+    argument's type mentions [never] (spec 2.3.2, 2.6.2). [meets] states
+    the rules of 2.3.2, one constructor per rule, applied at any depth.
 
-    - Two trait types meet when one contract can conform to both under
-      the rule of value layer 5.2, and not only when "no function is
-      required by both with different signatures". Conformance is
-      variant: each parameter type of the trait is a subtype of the
-      contract's, and the contract's result type is a subtype of the
-      trait's. So a function required by both traits, with parameter
-      types [P1 ... Pn] in one and [Q1 ... Qn] in the other, can be
-      implemented once when each pair [Pi], [Qi] has a join: the
-      contract takes the join at position [i] ([traits_meet]). Kinds
-      and results do not prevent it: a read-only function implements
-      both kinds, and a result of [(response never never)] is below the
-      result of any trait function, which is a response.
-    - Outside the principal-like types, two types meet when their join
-      is defined. This includes [never] and types that contain it:
-      [never] meets every type, and [(list 0 never)] meets
-      [(list 3 int)]. The definition says otherwise, since every type
-      below [(list 0 never)] mentions [never]. The rules are kept
-      because an overload on [(response int never)] next to one on
-      [(response int uint)] would make [(f (ok 1))] ambiguous at every
-      call; meeting rejects the pair where the definitions are written,
-      which is the point of the overlap check. A later section proves
-      the direction of the definition that still holds: two types that
-      do not meet have no common subtype that does not mention
-      [never].
+    - Two trait types meet when one contract could conform to both
+      (value layer 5.2). Conformance is variant: each parameter type of
+      the trait is a subtype of the contract's, and the contract's
+      result type is a subtype of the trait's. So a function required by
+      both traits, with parameter types [P1 ... Pn] in one and
+      [Q1 ... Qn] in the other, can be implemented once when each pair
+      [Pi], [Qi] has a join: the contract takes the join at position [i]
+      ([traits_meet]). Kinds and results do not prevent it: a read-only
+      implementation satisfies both kinds, and [(response never never)]
+      is below the result of any trait function, which is a response.
+    - [never] meets every type, and types of the same shape meet when
+      their components do: [(list 0 never)] meets [(list 3 int)],
+      although every type below both mentions [never]. Meet is not the
+      same as having a common subtype that does not mention [never]:
+      overloads on [(response int never)] and [(response int uint)] are
+      rejected where they are written, since every call with [(ok 1)]
+      would be admitted by both. A later section proves the direction
+      that holds: two types that do not meet have no common subtype
+      that does not mention [never].
 
     The rules go down through the shapes as the join does, and apply the
     rules of the principal-like types where they are found, at any
     depth: [(optional (trait X))] and [(optional (trait Y))] meet when
-    [(trait X)] and [(trait Y)] do. Taken literally, "outside the
-    principal-like types, meet when [lub] is defined" would say they
-    always meet, since their join is [(optional principal)].
+    [(trait X)] and [(trait Y)] do, although their join,
+    [(optional principal)], is defined. For types that contain no
+    principal-like type at any depth, meet holds exactly when the join
+    is defined (section Meet and the join).
 
     As for subtyping and the join, the rules compare closed types, with
     numeral sizes: overlap is checked under each instantiation of the
@@ -1616,7 +1610,7 @@ End Meet.
 Scheme meets_mut := Induction for meets Sort Prop
   with fields_meet_mut := Induction for fields_meet Sort Prop.
 
-(** The cases of clarity-vision#66. Traits [narrow] and [wide] require
+(** The cases of 2.3.2 and 2.6.2. Traits [narrow] and [wide] require
     [read] on [(buff 4)] and on [(buff 8)]: they meet, since a contract
     whose [read] takes [(buff 8)] conforms to both, and so do optionals
     of them. [(list 0 never)] meets [(list 3 int)], and
@@ -1840,7 +1834,7 @@ Section MeetB.
 
 End MeetB.
 
-(** The cases of clarity-vision#66, decided, with no conformance, which
+(** The cases of 2.3.2 and 2.6.2, decided, with no conformance, which
     [conforms_sub_trait] admits. Traits [ti] and [tu] require [read] on
     [int] and on [uint], which have no join, so no contract implements
     both: they do not meet, and neither do optionals of them, although
@@ -2195,16 +2189,15 @@ End UpperBound.
 
     [meets_sound]: two types that have a common subtype that does not
     mention [never] meet. Equivalently ([no_meet_common_subtype]), when
-    two types do not meet, every type below both mentions [never]: the
-    direction of the definition of 2.3.2 that the rules keep. The other
-    direction fails on purpose: [never] meets every type (section
-    Meet).
+    two types do not meet, every type below both mentions [never], as
+    2.3.2 states: "Two types that do not meet have no such subtype". The
+    converse fails on purpose: [never] meets every type (section Meet).
 
     So overloads whose parameters do not meet admit no common argument
     unless its type mentions [never], which is the case 2.6.2 reports at
-    the call. This is what clarity-vision#66 found false of the trait
-    rule of the spec: with [narrow] and [wide], the contract literal type
-    of [reader] is below both.
+    the call. With [narrow] and [wide], the contract literal type of
+    [reader] is below both, so the two traits meet, as [traits_meet]
+    says.
 
     Premises on the two types: they are closed ([has_var]), since
     overlap compares instances (2.6.2); and every trait they name is
