@@ -653,8 +653,16 @@ End RefExamples.
       instance also gives lower bounds, at the variable's positions in
       the reference's result type [R] ([fun_lower]);
     - a size variable has the smallest value of any instantiation;
-    - a kind variable has the same kind in every instantiation, since
-      kinds are not ordered: [(len (panic))] has none (2.6.2);
+    - a kind variable is the join of its lower bounds, the kinds the
+      arguments have at its positions ([kind_join_of]). Kinds are
+      ordered as their sequences are at one bound: [buff], [string-ascii]
+      and [string-utf8] each only below itself, and [(list _ T)] below
+      [(list _ U)] when [T <: U]. A kind variable has no least
+      instantiation when it has no lower bound, since no kind is below
+      all the others: [(len (panic))] is a type error (2.6.2). Read as
+      "the same kind in every instantiation" instead, [S] in
+      [(len (list 0x01 0x0203))] would have none either, since
+      [(list _ (buff 5))] fits as well as [(list _ (buff 2))];
     - a variable a size or type argument fixes, or that occurs only in
       event references, is fixed already: every instantiation agrees on
       it.
@@ -685,36 +693,48 @@ Section Least.
   Definition type_fixed (s : signature) (x : string) : Prop :=
     In (PType x) (sg_params s) \/ event_only s (VType x) = true.
 
-  (** [u] is a lower bound of [x]: what a value or rest argument has at a
-      position of [x]. *)
+  (** [k] is the join of the kinds [L] holds of: list kinds join by
+      their element types, and the other kinds only with themselves.
+      With no kind in [L], there is none. *)
+  Definition kind_join_of (L : seq_kind -> Prop) (k : seq_kind) : Prop :=
+    exists l, (forall k', In k' l <-> L k') /\ l <> []
+              /\ ((exists ts e, l = map KList ts /\ is_join defs conforms ts e
+                                /\ k = KList e)
+                  \/ (Forall (fun k' => k' = k) l /\ forall e, k <> KList e)).
+
+  (** [c] is a lower bound of [v]: what a value or rest argument has at a
+      position of [v], a type for a type variable and a kind for a kind
+      variable. *)
   Definition value_lower (s : signature) (args : list arg) (ra : option rest_args)
-      (x : string) (u : ty) : Prop :=
+      (v : sig_var) (c : comp) : Prop :=
     (exists t a, In (PValue t, AValue a) (combine (sg_params s) args)
-                 /\ In (VType x, CTy u) (positions t a))
+                 /\ In (v, c) (positions t a))
     \/ match sg_rest s, ra with
        | Some t, Some (RestArgs ts) =>
-           exists a, In a ts /\ In (VType x, CTy u) (positions t a)
-       | Some t, Some (RestSpread (TList _ e)) => In (VType x, CTy u) (positions t e)
+           exists a, In a ts /\ In (v, c) (positions t a)
+       | Some t, Some (RestSpread (TList _ e)) => In (v, c) (positions t e)
        | _, _ => False
        end.
 
   (** A least instantiation, given what each type variable not fixed by
-      an argument must be ([type_ok]). *)
+      an argument must be ([type_ok]). Sizes and kinds are least the
+      same way in both layers. *)
   Definition least_with (inst : subst -> Prop) (type_ok : string -> ty -> Prop)
-      (s : signature) (sb : subst) : Prop :=
+      (s : signature) (args : list arg) (ra : option rest_args) (sb : subst) : Prop :=
     inst sb
     /\ (forall x, In (VType x) (fixed_vars s ++ used_vars s) -> ~ type_fixed s x ->
                   exists t, sb_types sb x = Some t /\ type_ok x t)
     /\ (forall n k, sb_sizes sb n = Some k -> In (VSize n) (fixed_vars s ++ used_vars s) ->
                     forall sb' k', inst sb' -> sb_sizes sb' n = Some k' -> (k <= k')%N)
-    /\ (forall v k, sb_kinds sb v = Some k -> In (VKind v) (fixed_vars s ++ used_vars s) ->
-                    forall sb', inst sb' -> sb_kinds sb' v = Some k).
+    /\ (forall v, In (VKind v) (fixed_vars s ++ used_vars s) ->
+                  exists k, sb_kinds sb v = Some k
+                            /\ kind_join_of (fun k' => value_lower s args ra (VKind v) (CKind k')) k).
 
   (** The least instantiation for value arguments only. *)
   Definition least_value (sb : subst) (s : signature) (args : list arg)
       (ra : option rest_args) : Prop :=
     least_with (fun sb' => is_value_instantiation defs conforms serialized_size sb' s args ra)
-      (fun x t => join_of (value_lower s args ra x) t) s sb.
+      (fun x t => join_of (fun u => value_lower s args ra (VType x) (CTy u)) t) s args ra sb.
 
   (** [u] is a lower bound of [x] from a function argument: what the
       result of its instance has at a position of [x] in [R]. *)
@@ -773,7 +793,7 @@ Section Least.
 
   Definition fold_least (sb : subst) (s : signature) (args : list arg)
       (ra : option rest_args) (x : string) (t : ty) : Prop :=
-    exists a0 n, join_of (value_lower s args ra x) a0
+    exists a0 n, join_of (fun u => value_lower s args ra (VType x) (CTy u)) a0
                  /\ (N.of_nat (S n) <= fixpoint_step_limit)%N
                  /\ fold_chain (fold_step sb s args x) n a0 t.
 
@@ -783,8 +803,9 @@ Section Least.
       (fun x t =>
          (fold_var s x /\ fold_least sb s args ra x t)
          \/ (~ fold_var s x
-             /\ join_of (fun u => value_lower s args ra x u \/ fun_lower sb s args x u) t))
-      s sb.
+             /\ join_of (fun u => value_lower s args ra (VType x) (CTy u)
+                                  \/ fun_lower sb s args x u) t))
+      s args ra sb.
 
   Definition admits (s : signature) (args : list arg) (ra : option rest_args) : Prop :=
     exists sb, least sb s args ra.
@@ -833,36 +854,72 @@ Proof.
     + apply ty_eqb_true in Hs. injection Hs as <-. lia.
     + apply N.leb_le in Hs. lia.
   - (* No kind variable. *)
-    intros v k Hk. discriminate.
+    intros v Hv. cbn in Hv. destruct Hv as [Hv | []]. discriminate.
 Qed.
 
 #[local] Definition len_sig : signature := fixed_sig [SgSeq "S" (SzVar "N")] SgUInt.
 
-(** [(len (panic))]: the argument has type [never], which every kind
-    admits, so two instantiations differ on [S], and none is least: the
-    call is a type error (2.6.2). *)
+(** [(len (panic))]: the argument has type [never], which has no kind,
+    so [S] has no lower bound and no least instantiation: the call is a
+    type error (2.6.2). *)
 Example len_panic_not_admitted defs conforms :
   ~ admits defs conforms no_size prim_result len_sig [AValue TNever] None.
 Proof.
-  intros [sb (Hinst & _ & _ & Hkinds)].
-  destruct Hinst as [[Hassigned _] _].
-  (* [S] has some kind; another kind gives another instantiation. *)
+  intros [sb (_ & _ & _ & Hkinds)].
   assert (HS : In (VKind "S") (fixed_vars len_sig ++ used_vars len_sig)) by (cbn; auto).
-  rewrite Forall_forall in Hassigned. specialize (Hassigned _ HS). cbn in Hassigned.
-  destruct (sb_kinds sb "S") as [k |] eqn:Ek; [| contradiction].
-  set (other := match k with KBuff => KAscii | _ => KBuff end).
-  set (sb' := {| sb_types := fun _ => None; sb_sizes := fun _ => Some 0%N;
-                 sb_kinds := fun _ => Some other |}).
-  assert (Hinst' : is_instantiation defs conforms no_size prim_result sb' len_sig
-                     [AValue TNever] None).
-  { split; [split; [| split; [| split]] |].
-    - repeat constructor; cbn; discriminate.
-    - constructor; [left; econstructor; [reflexivity | apply ST_never] | constructor].
-    - exact I.
-    - constructor.
-    - repeat constructor. }
-  specialize (Hkinds "S" k Ek HS sb' Hinst'). cbn in Hkinds.
-  injection Hkinds. subst other. destruct k; discriminate.
+  destruct (Hkinds "S" HS) as (k & _ & [| k' l] & Hl & Hne & _); [contradiction |].
+  (* A lower bound would come from the argument, at [S]'s position. *)
+  destruct (proj1 (Hl k') (or_introl eq_refl)) as [(t & a & Hin & Hpos) | Hr];
+    [| cbn in Hr; contradiction].
+  destruct Hin as [Hin | []]. injection Hin as <- <-. cbn in Hpos. contradiction.
+Qed.
+
+(** [(len (list 0x01 0x0203))]: [(S[N]) -> uint] with
+    [S := (list _ (buff 2))] and [N := 2]. The kind [(list _ (buff 5))]
+    fits too, but [(list _ (buff 2))] is the join of [S]'s one lower
+    bound, the argument's kind. *)
+Example len_buffers_least defs :
+  least defs none_conform no_size prim_result
+    {| sb_types := fun _ => None; sb_sizes := only_size [("N", 2%N)];
+       sb_kinds := fun s => if String.eqb s "S" then Some (KList (TBuff (SLit 2))) else None |}
+    len_sig [AValue (TList (SLit 2) (TBuff (SLit 2)))] None.
+Proof.
+  split; [| split; [| split]].
+  - split; [split; [| split; [| split]] |].
+    + repeat constructor; cbn; discriminate.
+    + constructor; [left; econstructor; [reflexivity | apply ST_refl] | constructor].
+    + exact I.
+    + constructor.
+    + repeat constructor.
+  - (* No type variable. *)
+    intros x Hx. cbn in Hx. destruct Hx as [Hx | [Hx | []]]; discriminate.
+  - (* Any instantiation gives [N] at least 2: the argument is a list of
+       bound 2, and only a list kind admits it. *)
+    intros n k Hk Hn sb' k' [[_ [Hp _]] _] Hk'.
+    cbn in Hn. destruct Hn as [Hn | [Hn | []]]; [discriminate |]. injection Hn as <-.
+    cbn in Hk. injection Hk as <-.
+    inversion Hp as [| ? ? ? ? [Hv | Hr] _]; subst; [| contradiction].
+    inversion Hv as [t a u Ha Hs | |]; subst.
+    cbn in Ha. rewrite Hk' in Ha.
+    destruct (sb_kinds sb' "S") as [kind |]; [| discriminate]. injection Ha as <-.
+    apply (subtypeb_complete defs none_conform (none_conform_sub defs)) in Hs.
+    destruct kind; cbn [seq_ty subtypeb] in Hs; try discriminate.
+    apply orb_true_iff in Hs as [Hs | Hs].
+    + apply ty_eqb_true in Hs. injection Hs as <- _. lia.
+    + apply andb_true_iff in Hs as [Hs _]. apply N.leb_le in Hs. lia.
+  - (* [S]: the argument's kind is its one lower bound. *)
+    intros v Hv. cbn in Hv. destruct Hv as [Hv | [Hv | []]]; [| discriminate].
+    injection Hv as <-. exists (KList (TBuff (SLit 2))). split; [reflexivity |].
+    exists [KList (TBuff (SLit 2))]. split; [| split; [discriminate |]].
+    + intros k. split.
+      * intros [<- | []]. left. exists (SgSeq "S" (SzVar "N")), (TList (SLit 2) (TBuff (SLit 2))).
+        split; now left.
+      * intros [(t & a & Hin & Hpos) | Hr]; [| cbn in Hr; contradiction].
+        destruct Hin as [Hin | []]. injection Hin as <- <-.
+        destruct Hpos as [Hpos | Hpos]; [injection Hpos as <-; now left |].
+        destruct Hpos as [Hpos | []]. discriminate.
+    + left. exists [TBuff (SLit 2)], (TBuff (SLit 2)). split; [reflexivity | split; [| reflexivity]].
+      apply (join_spec defs none_conform (none_conform_sub defs)). vm_compute. reflexivity.
 Qed.
 
 (** Two equivalent traits [a] and [b], each requiring [f]. *)
@@ -919,7 +976,7 @@ Proof.
       apply (join_spec ab_defs none_conform (none_conform_sub ab_defs)).
       vm_compute. reflexivity.
   - intros n k Hk. discriminate.
-  - intros v k Hk. discriminate.
+  - intros v Hv. cbn in Hv. repeat (destruct Hv as [Hv | Hv]; [discriminate |]). contradiction.
 Qed.
 
 End LeastExamples.
@@ -1134,7 +1191,7 @@ Proof.
       | repeat constructor ]
     | intros x Hx; cbn in Hx; contradiction
     | intros n k Hk; discriminate
-    | intros v k Hk; discriminate ].
+    | intros v Hv; cbn in Hv; contradiction ].
 Qed.
 
 (** A call of [+] that a member admits uses that member's type. *)
