@@ -995,3 +995,225 @@ Proof.
 Qed.
 
 End FoldExamples.
+
+(** ** Overload resolution
+
+    A call [(f a1 ... an)], perhaps with a spread [e...] last, is
+    checked against the candidates of [f]: its definitions, or the
+    signatures of a primitive family (2.6.2, 3). Its arguments are
+    given as the call writes them ([call_arg]): a function argument by
+    every definition of the function it names, [CallFunction gs].
+
+    A candidate admits the call ([admits_with]) when:
+    - it accepts that many arguments ([split_call]): with no rest
+      parameter, exactly as many as its parameters; with one, more
+      arguments than parameters, the extra ones being its rest
+      arguments, or as many plus a spread;
+    - for each function argument, one definition [g] is chosen
+      ([choose]);
+    - it has a least instantiation for those arguments ([least]).
+
+    Overload resolution ([resolves]) requires exactly one candidate to
+    admit the call, and exactly one definition of each function argument
+    to appear in an instantiation (2.6.2). The two are one condition
+    here: exactly one pair of a candidate and a choice of definitions
+    admits the call. Otherwise:
+    - none admits it: a type error. When no candidate even accepts that
+      many arguments, the call is also an arity mismatch
+      ([NoneAdmits true]);
+    - two admit it: an ambiguity error, whether they differ in the
+      candidate or in a definition chosen for a function argument. An
+      argument of type [never] is admitted by every candidate, so a
+      call to an overloaded name with one is ambiguous when two
+      candidates otherwise fit. *)
+
+Inductive call_arg :=
+| CallValue (t : ty)
+| CallSize (n : N)
+| CallType (t : ty)
+| CallRef (r : ref_kind ty)
+| CallFunction (gs : list signature).
+
+(** A call argument, with a definition chosen if it names a function. *)
+Inductive choose : call_arg -> arg -> Prop :=
+| Ch_value t : choose (CallValue t) (AValue t)
+| Ch_size n : choose (CallSize n) (ASize n)
+| Ch_type t : choose (CallType t) (AType t)
+| Ch_ref r : choose (CallRef r) (ARef r)
+| Ch_function gs g : In g gs -> choose (CallFunction gs) (AFunction g).
+
+(** The call's arguments, split into the candidate's fixed arguments
+    and its rest arguments or spread. *)
+Definition split_call (s : signature) (cargs : list call_arg) (spread : option ty)
+    (fixed : list call_arg) (ra : option rest_args) : Prop :=
+  let k := length (sg_params s) in
+  match sg_rest s, spread with
+  | None, None => fixed = cargs /\ ra = None
+  | Some _, None =>
+      k < length cargs /\ fixed = firstn k cargs
+      /\ exists ts, map CallValue ts = skipn k cargs /\ ra = Some (RestArgs ts)
+  | Some _, Some t => fixed = cargs /\ ra = Some (RestSpread t)
+  | None, Some _ => False
+  end.
+
+(** The candidate accepts that many arguments (2.6.2). *)
+Definition arity_ok (s : signature) (cargs : list call_arg) (spread : option ty) : bool :=
+  let k := length (sg_params s) in
+  match sg_rest s, spread with
+  | None, None => Nat.eqb k (length cargs)
+  | Some _, None => Nat.ltb k (length cargs)
+  | Some _, Some _ => Nat.eqb k (length cargs)
+  | None, Some _ => false
+  end.
+
+Inductive outcome :=
+| Resolved (s : signature) (args : list arg) (ra : option rest_args) (sb : subst)
+| NoneAdmits (arity_mismatch : bool)
+| Ambiguous.
+
+Section Resolve.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable inst_result : signature -> subst -> ty -> Prop.
+
+  Definition admits_with (s : signature) (cargs : list call_arg) (spread : option ty)
+      (args : list arg) (ra : option rest_args) (sb : subst) : Prop :=
+    exists fixed, split_call s cargs spread fixed ra /\ Forall2 choose fixed args
+                  /\ least defs conforms serialized_size inst_result sb s args ra.
+
+  Inductive resolves (cands : list signature) (cargs : list call_arg)
+      (spread : option ty) : outcome -> Prop :=
+  | R_resolved s args ra sb :
+      In s cands -> admits_with s cargs spread args ra sb ->
+      (forall s' args' ra' sb', In s' cands -> admits_with s' cargs spread args' ra' sb' ->
+                                s' = s /\ args' = args) ->
+      resolves cands cargs spread (Resolved s args ra sb)
+  | R_none :
+      (forall s args ra sb, In s cands -> ~ admits_with s cargs spread args ra sb) ->
+      resolves cands cargs spread
+        (NoneAdmits (negb (existsb (fun s => arity_ok s cargs spread) cands)))
+  | R_ambiguous s1 args1 ra1 sb1 s2 args2 ra2 sb2 :
+      In s1 cands -> admits_with s1 cargs spread args1 ra1 sb1 ->
+      In s2 cands -> admits_with s2 cargs spread args2 ra2 sb2 ->
+      (s1, args1) <> (s2, args2) ->
+      resolves cands cargs spread Ambiguous.
+End Resolve.
+
+Section ResolveExamples.
+Local Open Scope string_scope.
+
+#[local] Definition add_uint_sig : signature := rest_sig [SgUInt] SgUInt SgUInt.
+
+(** [+] is the family of these two. *)
+Example add_family : arith_sigs ArAdd = [add_int_sig; add_uint_sig].
+Proof. reflexivity. Qed.
+
+#[local] Definition no_subst : subst :=
+  {| sb_types := fun _ => None; sb_sizes := fun _ => None; sb_kinds := fun _ => None |}.
+
+(** A member of [+] admits two arguments of types below its integer
+    type, with nothing to instantiate. *)
+#[local] Lemma add_least defs conforms (i a b : ty) :
+  subtype defs conforms a i -> subtype defs conforms b i ->
+  (i = TInt \/ i = TUInt) ->
+  least defs conforms no_size prim_result no_subst
+    (match i with TInt => add_int_sig | _ => add_uint_sig end)
+    [AValue a] (Some (RestArgs [b])).
+Proof.
+  intros Ha Hb [-> | ->].
+  (* The same proof for both members: no variable, and each argument
+     below the member's type. *)
+  all: split; [| split; [| split]];
+    [ split; [split; [| split; [| split]] |];
+      [ cbn; constructor
+      | constructor; [left; econstructor; [reflexivity | exact Ha] | constructor]
+      | split; [discriminate |]; eexists; split;
+        [reflexivity | constructor; [exact Hb | constructor]]
+      | constructor
+      | repeat constructor ]
+    | intros x Hx; cbn in Hx; contradiction
+    | intros n k Hk; discriminate
+    | intros v k Hk; discriminate ].
+Qed.
+
+(** A call of [+] that a member admits uses that member's type. *)
+#[local] Lemma add_admits_inv defs (s : signature) cargs args ra sb :
+  In s [add_int_sig; add_uint_sig] ->
+  admits_with defs none_conform no_size prim_result s cargs None args ra sb ->
+  exists i, (s = add_int_sig /\ i = TInt \/ s = add_uint_sig /\ i = TUInt)
+            /\ exists fixed, split_call s cargs None fixed ra /\ Forall2 choose fixed args
+            /\ Forall2 (fun p a => param_ok defs none_conform no_size sb p a
+                                   \/ ref_ok defs none_conform no_size prim_result sb p a)
+                 (sg_params s) args
+            /\ rest_ok defs none_conform no_size sb (sg_rest s) ra.
+Proof.
+  intros Hs (fixed & Hsplit & Hch & ((_ & Hp & Hr & _) & _) & _).
+  destruct Hs as [<- | [<- | []]];
+    [exists TInt; split; [now left |] | exists TUInt; split; [now right |]];
+    exists fixed; auto.
+Qed.
+
+(** [(+ 1 2)]: the [int] member admits it, and the [uint] member does
+    not, since [int] is not below [uint]. *)
+Example add_int_resolved defs :
+  resolves defs none_conform no_size prim_result [add_int_sig; add_uint_sig]
+    [CallValue TInt; CallValue TInt] None
+    (Resolved add_int_sig [AValue TInt] (Some (RestArgs [TInt])) no_subst).
+Proof.
+  apply R_resolved; [now left | |].
+  - exists [CallValue TInt]. split; [| split].
+    + cbn. split; [lia | split; [reflexivity |]]. exists [TInt]. split; reflexivity.
+    + repeat constructor.
+    + apply (add_least defs none_conform TInt); [apply ST_refl | apply ST_refl | now left].
+  - intros s' args' ra' sb' Hs' Hadm.
+    destruct (add_admits_inv defs s' _ _ _ _ Hs' Hadm)
+      as (i & [[-> ->] | [-> ->]] & fixed & Hsplit & Hch & Hp & _).
+    + (* The [int] member: the arguments are the call's. *)
+      cbn in Hsplit. destruct Hsplit as (_ & -> & _).
+      inversion Hch as [| ? ? ? ? Hc Hrest]; subst. inversion Hc; subst.
+      inversion Hrest; subst. split; reflexivity.
+    + (* The [uint] member: [int] is not below [uint]. *)
+      exfalso. cbn in Hsplit. destruct Hsplit as (_ & -> & _).
+      inversion Hch as [| ? ? ? ? Hc _]; subst. inversion Hc; subst.
+      inversion Hp as [| ? ? ? ? [Hv | Hr] _]; subst; [| contradiction].
+      inversion Hv as [t a u Ha Hsub | |]; subst. cbn in Ha. injection Ha as <-.
+      apply (subtypeb_complete defs none_conform (none_conform_sub defs)) in Hsub.
+      discriminate.
+Qed.
+
+(** [(+ (panic) (panic))]: both arguments have type [never], which both
+    members admit, so the call is ambiguous (2.6.2). *)
+Example add_never_ambiguous defs conforms :
+  resolves defs conforms no_size prim_result [add_int_sig; add_uint_sig]
+    [CallValue TNever; CallValue TNever] None Ambiguous.
+Proof.
+  apply R_ambiguous with
+    (s1 := add_int_sig) (args1 := [AValue TNever]) (ra1 := Some (RestArgs [TNever]))
+    (sb1 := no_subst) (s2 := add_uint_sig) (args2 := [AValue TNever])
+    (ra2 := Some (RestArgs [TNever])) (sb2 := no_subst).
+  - now left.
+  - exists [CallValue TNever]. split; [| split].
+    + cbn. split; [lia | split; [reflexivity |]]. exists [TNever]. split; reflexivity.
+    + repeat constructor.
+    + apply (add_least defs conforms TInt); [apply ST_never | apply ST_never | now left].
+  - right. now left.
+  - exists [CallValue TNever]. split; [| split].
+    + cbn. split; [lia | split; [reflexivity |]]. exists [TNever]. split; reflexivity.
+    + repeat constructor.
+    + apply (add_least defs conforms TUInt); [apply ST_never | apply ST_never | now right].
+  - discriminate.
+Qed.
+
+(** [(+ 1)]: a rest parameter needs at least one rest argument, so
+    neither member accepts one argument: a type error, which is also an
+    arity mismatch. *)
+Example add_one_arity defs conforms :
+  resolves defs conforms no_size prim_result [add_int_sig; add_uint_sig]
+    [CallValue TInt] None (NoneAdmits true).
+Proof.
+  apply R_none. intros s args ra sb Hs (fixed & Hsplit & _).
+  destruct Hs as [<- | [<- | []]]; cbn in Hsplit; destruct Hsplit as [Hlt _]; lia.
+Qed.
+
+End ResolveExamples.
