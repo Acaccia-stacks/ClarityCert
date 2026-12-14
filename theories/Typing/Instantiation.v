@@ -665,9 +665,9 @@ End RefExamples.
     the definition it names, for value arguments only
     ([least_value]); so the definitions come in two layers, as
     instantiations do. A fold's accumulator gets a lower bound from the
-    function's result, which depends on the accumulator itself: that is
-    the capped fixpoint of the next section, which replaces this rule
-    for it. *)
+    function's result, which depends on the accumulator itself: its
+    least instantiation is a capped fixpoint instead ([fold_least],
+    below). *)
 
 Section Least.
   Variable defs : trait_defs.
@@ -698,11 +698,13 @@ Section Least.
        | _, _ => False
        end.
 
-  Definition least_with (inst : subst -> Prop) (lower : string -> ty -> Prop)
+  (** A least instantiation, given what each type variable not fixed by
+      an argument must be ([type_ok]). *)
+  Definition least_with (inst : subst -> Prop) (type_ok : string -> ty -> Prop)
       (s : signature) (sb : subst) : Prop :=
     inst sb
     /\ (forall x, In (VType x) (fixed_vars s ++ used_vars s) -> ~ type_fixed s x ->
-                  exists t, sb_types sb x = Some t /\ join_of (lower x) t)
+                  exists t, sb_types sb x = Some t /\ type_ok x t)
     /\ (forall n k, sb_sizes sb n = Some k -> In (VSize n) (fixed_vars s ++ used_vars s) ->
                     forall sb' k', inst sb' -> sb_sizes sb' n = Some k' -> (k <= k')%N)
     /\ (forall v k, sb_kinds sb v = Some k -> In (VKind v) (fixed_vars s ++ used_vars s) ->
@@ -712,7 +714,7 @@ Section Least.
   Definition least_value (sb : subst) (s : signature) (args : list arg)
       (ra : option rest_args) : Prop :=
     least_with (fun sb' => is_value_instantiation defs conforms serialized_size sb' s args ra)
-      (value_lower s args ra) s sb.
+      (fun x t => join_of (value_lower s args ra x) t) s sb.
 
   (** [u] is a lower bound of [x] from a function argument: what the
       result of its instance has at a position of [x] in [R]. *)
@@ -724,10 +726,65 @@ Section Least.
          /\ least_value sb' g (map AValue fixed) ra' /\ inst_result g sb' rt
          /\ In (VType x, CTy u) (positions r rt).
 
+  (** *** The fold fixpoint
+
+      A type variable that occurs in a value or rest parameter and in
+      the result type of a function parameter, as the accumulator [A]
+      does in [fold-left], is a fold variable ([fold_var]). Its lower
+      bounds depend on it: the function's result at [A] is one. Its
+      least instantiation is the least type closed under both bounds, a
+      fixpoint, capped (2.6.2):
+      - [A0] is the join of its lower bounds from the value and rest
+        arguments, the initial value's type;
+      - a step takes [A(i)] to [A(i+1)], the join of [A(i)] and of the
+        lower bounds the function's result gives with [A := A(i)]
+        ([fold_step]);
+      - the fixpoint is reached when a step gives back its input; it
+        must be reached within the fixpoint step limit of 2.8
+        ([fixpoint_step_limit]), or the candidate does not admit the
+        call ([fold_least]).
+      The definition a function argument names is fixed for the whole
+      fixpoint: it is part of the arguments, [AFunction g], and
+      overload resolution tries each definition with its own fixpoint
+      (2.6.2). *)
+
+  Definition fold_var (s : signature) (x : string) : Prop :=
+    (exists t, (In (PValue t) (sg_params s) \/ sg_rest s = Some t)
+               /\ In (VType x) (ty_vars t))
+    /\ (exists qs r, In (PReference (RFunction qs r)) (sg_params s)
+                     /\ In (VType x) (ty_vars r)).
+
+  (** [σ] with [x] at [t]. *)
+  Definition update_type (sb : subst) (x : string) (t : ty) : subst :=
+    {| sb_types := fun y => if String.eqb y x then Some t else sb_types sb y;
+       sb_sizes := sb_sizes sb; sb_kinds := sb_kinds sb |}.
+
+  Definition fold_step (sb : subst) (s : signature) (args : list arg) (x : string)
+      (a a' : ty) : Prop :=
+    join_of (fun u => u = a \/ fun_lower (update_type sb x a) s args x u) a'.
+
+  (** From [a], [n] steps that each change the type, then one that does
+      not, ending at [t]. *)
+  Fixpoint fold_chain (step : ty -> ty -> Prop) (n : nat) (a t : ty) : Prop :=
+    match n with
+    | O => step a a /\ t = a
+    | S n' => exists a', step a a' /\ fold_chain step n' a' t
+    end.
+
+  Definition fold_least (sb : subst) (s : signature) (args : list arg)
+      (ra : option rest_args) (x : string) (t : ty) : Prop :=
+    exists a0 n, join_of (value_lower s args ra x) a0
+                 /\ (N.of_nat (S n) <= fixpoint_step_limit)%N
+                 /\ fold_chain (fold_step sb s args x) n a0 t.
+
   Definition least (sb : subst) (s : signature) (args : list arg)
       (ra : option rest_args) : Prop :=
     least_with (fun sb' => is_instantiation defs conforms serialized_size inst_result sb' s args ra)
-      (fun x u => value_lower s args ra x u \/ fun_lower sb s args x u) s sb.
+      (fun x t =>
+         (fold_var s x /\ fold_least sb s args ra x t)
+         \/ (~ fold_var s x
+             /\ join_of (fun u => value_lower s args ra x u \/ fun_lower sb s args x u) t))
+      s sb.
 
   Definition admits (s : signature) (args : list arg) (ra : option rest_args) : Prop :=
     exists sb, least sb s args ra.
@@ -844,6 +901,10 @@ Proof.
     assert (x = "T") as -> by (repeat (destruct Hx as [Hx | Hx]; [now injection Hx |]);
                                 contradiction).
     exists TPrincipal. split; [reflexivity |].
+    (* Not a fold variable: [pick] has no function parameter. *)
+    right. split.
+    { intros [_ (qs & r & Hin & _)]. cbn in Hin.
+      destruct Hin as [Hin | [Hin | []]]; discriminate. }
     exists [tr "a"; tr "b"]. split.
     + (* The lower bounds are the two argument types. *)
       intros u. split.
@@ -862,3 +923,75 @@ Proof.
 Qed.
 
 End LeastExamples.
+
+Section FoldExamples.
+Local Open Scope string_scope.
+
+#[local] Definition fold_left_sig : signature :=
+  {| sg_params := [PReference (RFunction [SgVar "A"; SgElem "S"] (SgVar "A"));
+                   PValue (SgVar "A"); PValue (SgSeq "S" (SzVar "N"))];
+     sg_rest := None; sg_result := SgVar "A"; sg_conds := [] |}.
+
+(** [+] at [int], [(int int...) -> int]. *)
+#[local] Definition add_int_sig : signature := rest_sig [SgInt] SgInt SgInt.
+
+(** The signatures are those of chapter 3. *)
+Example fold_sigs :
+  seq_sigs SqFoldLeft = [fold_left_sig] /\ In add_int_sig (arith_sigs ArAdd).
+Proof. split; [reflexivity | now left]. Qed.
+
+#[local] Definition fold_args : list arg :=
+  [AFunction add_int_sig; AValue TInt; AValue (TList (SLit 3) TInt)].
+
+#[local] Definition fold_sigma : subst :=
+  {| sb_types := fun x => if String.eqb x "A" then Some TInt else None;
+     sb_sizes := only_size [("N", 3%N)];
+     sb_kinds := fun s => if String.eqb s "S" then Some (KList TInt) else None |}.
+
+(** In [fold-left], [A] occurs in the initial value's parameter and in
+    the function's result: a fold variable. *)
+Example fold_left_accumulator : fold_var fold_left_sig "A".
+Proof.
+  split.
+  - exists (SgVar "A"). split; [left; right; now left | now left].
+  - exists [SgVar "A"; SgElem "S"], (SgVar "A"). split; [now left | now left].
+Qed.
+
+(** [(fold-left + 0 xs)] with [xs : (list 3 int)]: [A0] is [int], the
+    initial value's type; [+] at [int] returns [int], so the first step
+    gives back [int], and the fixpoint is reached in one step. *)
+Example fold_left_add_fixpoint defs :
+  fold_least defs none_conform no_size prim_result fold_sigma fold_left_sig
+    fold_args None "A" TInt.
+Proof.
+  exists TInt, O. split; [| split; [vm_compute; discriminate |]].
+  - (* [A0]: the initial value's type is the only lower bound. *)
+    exists [TInt]. split.
+    + intros u. split.
+      * intros [<- | []]. left. exists (SgVar "A"), TInt.
+        split; [right; now left | now left].
+      * intros [(t & a & Hin & Hpos) | []].
+        destruct Hin as [Hin | [Hin | [Hin | []]]]; try discriminate;
+          injection Hin as <- <-.
+        -- destruct Hpos as [Hpos | []]. injection Hpos as <-. now left.
+        -- cbn in Hpos. destruct Hpos as [Hpos | [Hpos | []]]; discriminate.
+    + right. split; [discriminate |].
+      apply (join_spec defs none_conform (none_conform_sub defs)).
+      vm_compute. reflexivity.
+  - (* The step from [int]: [+]'s result is [int] again. *)
+    split; [| reflexivity].
+    exists [TInt]. split.
+    + intros u. split.
+      * intros [<- | []]. now left.
+      * intros [<- | (qs & r & g & Hin & H)]; [now left |].
+        destruct Hin as [Hin | [Hin | [Hin | []]]]; try discriminate.
+        injection Hin as <- <- <-.
+        destruct H as (qs' & fixed & ra' & sb' & rt & _ & _ & _ & Hrt & Hpos).
+        unfold prim_result in Hrt. cbn in Hrt. injection Hrt as <-.
+        destruct Hpos as [Hpos | []]. injection Hpos as <-. now left.
+    + right. split; [discriminate |].
+      apply (join_spec defs none_conform (none_conform_sub defs)).
+      vm_compute. reflexivity.
+Qed.
+
+End FoldExamples.
