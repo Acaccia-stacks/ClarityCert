@@ -1504,6 +1504,149 @@ Section JoinSpec.
 
 End JoinSpec.
 
+(** ** The join of a set
+
+    The join is of a set of types (2.3.2): two lists with the same
+    members, in any order and with any repetitions, have the same join
+    ([is_join_members]). Where the members are given by a property, as
+    the lower bounds of a variable are (2.6.2), any list of them can be
+    taken. *)
+
+Definition same_members {A} (l l' : list A) : Prop := forall a, In a l <-> In a l'.
+
+Lemma same_members_sym {A} (l l' : list A) : same_members l l' -> same_members l' l.
+Proof. intros H a. symmetry. apply H. Qed.
+
+Lemma same_members_nonempty {A} (l l' : list A) :
+  same_members l l' -> l <> [] -> l' <> [].
+Proof.
+  intros H Hne ->. destruct l as [| a l]; [contradiction |].
+  apply (proj1 (H a)). now left.
+Qed.
+
+Lemma same_members_Forall {A} (P : A -> Prop) (l l' : list A) :
+  same_members l l' -> Forall P l -> Forall P l'.
+Proof. rewrite !Forall_forall. intros H HP a Ha. apply HP, H, Ha. Qed.
+
+Lemma same_members_map {A B} (f : A -> B) (l l' : list A) :
+  same_members l l' -> same_members (map f l) (map f l').
+Proof.
+  intros H b. rewrite !in_map_iff.
+  split; intros (a & <- & Ha); exists a; split; auto; apply H, Ha.
+Qed.
+
+Lemma same_members_drop_never (ts ts' : list ty) :
+  same_members ts ts' -> same_members (drop_never ts) (drop_never ts').
+Proof. intros H t. unfold drop_never. rewrite !filter_In, (H t). reflexivity. Qed.
+
+(** A list with the same members as an image is an image too, of a list
+    with the same members, when [g] inverts [f]. *)
+Lemma same_members_image {A B} (f : A -> B) (g : B -> option A) :
+  (forall a, g (f a) = Some a) -> (forall b a, g b = Some a -> b = f a) ->
+  forall ps l', same_members (map f ps) l' ->
+  exists ps', l' = map f ps' /\ same_members ps ps'.
+Proof.
+  intros Hgf Hfg ps l' H.
+  assert (Hinj : forall a a', f a = f a' -> a = a').
+  { intros a a' E. apply (f_equal g) in E. rewrite !Hgf in E. now injection E. }
+  assert (HF : Forall (fun b => exists a, g b = Some a) l').
+  { apply Forall_forall. intros b Hb. apply H, in_map_iff in Hb as (a & <- & _).
+    now exists a. }
+  assert (Hps' : exists ps', all_some g l' = Some ps').
+  { clear H. induction HF as [| b l'' [a Ha] _ [ps'' IH]]; [now exists [] |].
+    exists (a :: ps''). cbn. now rewrite Ha, IH. }
+  destruct Hps' as [ps' Hps'].
+  pose proof (all_some_inv g f Hfg l' ps' Hps') as ->.
+  exists ps'. split; [reflexivity |].
+  intros a. split; intros Ha.
+  - apply (in_map f), H, in_map_iff in Ha as (a' & E & Ha'). now rewrite <- (Hinj _ _ E).
+  - apply (in_map f), H, in_map_iff in Ha as (a' & E & Ha'). now rewrite <- (Hinj _ _ E).
+Qed.
+
+Lemma max_bound_le (k : N) (ns : list N) :
+  Forall (fun n => (n <= k)%N) ns -> (max_bound ns <= k)%N.
+Proof. induction 1; simpl; lia. Qed.
+
+Lemma max_bound_members (ns ns' : list N) :
+  same_members ns ns' -> max_bound ns = max_bound ns'.
+Proof.
+  intros H. apply N.le_antisymm; apply max_bound_le, Forall_forall; intros n Hn;
+    apply max_bound_ge, H, Hn.
+Qed.
+
+Lemma upper_member_members defs conforms (ts ts' : list ty) (m : ty) :
+  same_members ts ts' -> upper_member defs conforms ts m -> upper_member defs conforms ts' m.
+Proof.
+  intros H [Hm Hall]. split; [apply H, Hm | exact (same_members_Forall _ _ _ H Hall)].
+Qed.
+
+Theorem is_join_members defs conforms (ts ts' : list ty) (t : ty) :
+  same_members ts ts' -> is_join defs conforms ts t -> is_join defs conforms ts' t.
+Proof.
+  intros H Hj. revert ts' H. revert ts t Hj.
+  apply (is_join_mut defs conforms
+           (fun ts t _ => forall ts', same_members ts ts' -> is_join defs conforms ts' t)
+           (fun ts t _ => forall ts', same_members ts ts' -> join_shape defs conforms ts' t)
+           (fun fss gs _ => forall fss', same_members fss fss' ->
+                                         fields_join defs conforms fss' gs));
+    intros.
+  (* [never]. *)
+  - apply J_never; [exact (same_members_nonempty _ _ H n) |].
+    exact (same_members_Forall _ _ _ H f).
+  - apply J_shape, H, same_members_drop_never, H0.
+  (* [int], [uint], [bool]. *)
+  - apply JS_int; [exact (same_members_nonempty _ _ H n) | exact (same_members_Forall _ _ _ H f)].
+  - apply JS_uint; [exact (same_members_nonempty _ _ H n) | exact (same_members_Forall _ _ _ H f)].
+  - apply JS_bool; [exact (same_members_nonempty _ _ H n) | exact (same_members_Forall _ _ _ H f)].
+  (* Buffers and strings: the largest bound is that of the same set. *)
+  - destruct (same_members_image (fun n => TBuff (SLit n)) as_buff (fun _ => eq_refl)
+                as_buff_inv ns ts' H) as (ns' & -> & Hns).
+    rewrite (max_bound_members _ _ Hns). apply JS_buff, (same_members_nonempty _ _ Hns n).
+  - destruct (same_members_image (fun n => TAscii (SLit n)) as_ascii (fun _ => eq_refl)
+                as_ascii_inv ns ts' H) as (ns' & -> & Hns).
+    rewrite (max_bound_members _ _ Hns). apply JS_ascii, (same_members_nonempty _ _ Hns n).
+  - destruct (same_members_image (fun n => TUtf8 (SLit n)) as_utf8 (fun _ => eq_refl)
+                as_utf8_inv ns ts' H) as (ns' & -> & Hns).
+    rewrite (max_bound_members _ _ Hns). apply JS_utf8, (same_members_nonempty _ _ Hns n).
+  (* Shapes with components: the components of the same set. *)
+  - destruct (same_members_image (fun p => TList (SLit (fst p)) (snd p)) as_list
+                (fun p => match p with (_, _) => eq_refl end) as_list_inv ps ts' H0)
+      as (ps' & -> & Hps).
+    rewrite (max_bound_members _ _ (same_members_map fst _ _ Hps)).
+    apply JS_list; [exact (same_members_nonempty _ _ Hps n) |].
+    apply H, same_members_map, Hps.
+  - destruct (same_members_image TOptional as_optional (fun _ => eq_refl)
+                as_optional_inv ts ts' H0) as (us & -> & Hus).
+    apply JS_optional; [exact (same_members_nonempty _ _ Hus n) | apply H, Hus].
+  - destruct (same_members_image (fun p => TResponse (fst p) (snd p)) as_response
+                (fun p => match p with (_, _) => eq_refl end) as_response_inv ps ts' H1)
+      as (ps' & -> & Hps).
+    apply JS_response; [exact (same_members_nonempty _ _ Hps n) | |].
+    + apply H, same_members_map, Hps.
+    + apply H0, same_members_map, Hps.
+  - destruct (same_members_image TTuple as_tuple (fun _ => eq_refl)
+                as_tuple_inv fss ts' H0) as (fss' & -> & Hfss).
+    apply JS_tuple; [exact (same_members_nonempty _ _ Hfss n) | apply H, Hfss].
+  (* Principal-like members: the upper members are those of the same set. *)
+  - apply JS_member.
+    + exact (same_members_Forall _ _ _ H f).
+    + exact (upper_member_members _ _ _ _ _ H u).
+    + intros m' Hm'. apply e, (upper_member_members _ _ _ _ _ (same_members_sym _ _ H) Hm').
+  - apply JS_principal.
+    + exact (same_members_nonempty _ _ H n).
+    + exact (same_members_Forall _ _ _ H f).
+    + intros (m & Hm & Hu). apply n0. exists m. split.
+      * exact (upper_member_members _ _ _ _ _ (same_members_sym _ _ H) Hm).
+      * intros m' Hm'. apply Hu, (upper_member_members _ _ _ _ _ H Hm').
+  (* Field lists. *)
+  - apply FJ_nil, (same_members_Forall _ _ _ H f).
+  - destruct (same_members_image (fun p => (x, fst p) :: snd p) (as_field x)
+                (as_field_cons x) (as_field_inv x) ps fss' H1) as (ps' & -> & Hps).
+    apply FJ_cons.
+    + apply H, same_members_map, Hps.
+    + apply H0, same_members_map, Hps.
+Qed.
+
 (** ** Meet
 
     Overloads of a name are required not to meet at every parameter

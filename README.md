@@ -23,9 +23,10 @@ they will cover. Written so far:
 | `Syntax/Values.v` | 128-bit integers; string characters; values with their induction principle; values of a type, as a relation with its decision procedure |
 | `Syntax/Ast.v` | The abstract syntax of Part S of the grammar: source types; literals; expressions with their induction principle; definitions; contracts |
 | `Typing/Elaborate.v` | Deployer-relative contracts; the values of literals; the elaboration of source types: aliases, static sizes, trait names, type and size variables, sorted tuple fields, every error reported; elaborated types have sorted tuples, and a variable only where the source names an unresolved name; trait definitions, elaborated and checked, and proved well formed; aliases, elaborated in dependency order, with cycles found exactly and a result for every alias |
-| `Typing/Subtyping.v` | Sub-traits and equivalent traits; the subtyping relation as the spec defines it, and its decision procedure; the join of a set of types as a relation, an upper bound, and as a function proved equivalent to it; the meet relation as the rules of 2.3.2, and its decision procedure; a set with a closed upper bound has a join; meet is sound: two closed types with a common subtype that does not mention `never` meet; meet and the join agree on types with no principal-like type inside |
+| `Typing/Subtyping.v` | Sub-traits and equivalent traits; the subtyping relation as the spec defines it, and its decision procedure; the join of a set of types as a relation, an upper bound, and as a function proved equivalent to it, depending only on the members of the set; the meet relation as the rules of 2.3.2, and its decision procedure; a set with a closed upper bound has a join; meet is sound: two closed types with a common subtype that does not mention `never` meet; meet and the join agree on types with no principal-like type inside |
 | `Primitives/Signatures.v` | The signature language: kind variables, size arithmetic, size and type parameters, conditions; the 71 primitives by section, with their names, counted as in 3.11; the signatures of every primitive, checked to have sorted tuples and every variable fixed by a parameter |
 | `Typing/Instantiation.v` | Substitutions over type, size and kind variables, and their application to signature types, with size arithmetic evaluated; instantiations of a candidate for the value, size, type and rest arguments of a call, and for reference arguments: identical storage types, events bounded from above, function arguments taken at one definition; the least instantiation, with type variables at the join of their lower bounds and fold accumulators at a capped fixpoint, and when a candidate admits a call; overload resolution: one candidate and one definition per function argument, or a type error, an arity mismatch, or an ambiguity |
+| `Typing/InstantiationDecide.v` | The decision procedure for instantiation, in progress: the lower bounds of each variable, computed from the arguments, and their join, for type and kind variables, proved equal to the relations' |
 
 Next: a decision procedure for instantiation and overload resolution, proved equivalent to the relations. The type depth function
 waits on clarity-vision#60. No metatheorem is stated yet.
@@ -74,7 +75,7 @@ chain ABI documents are at the root of `clarity-vision/`.
 | 2.4.4 Contract interface | `Host/Abi.v` |
 | 2.5.9 Context scoping and allowances | `Semantics/Allowances.v`, `Semantics/Eval.v` |
 | 2.6.1 Visibility (every public invocation rolls back on `err`) | `Semantics/Eval.v` |
-| 2.6.2 Instantiation and overload resolution; overloads do not overlap | `Typing/Instantiation.v`, `Typing/StaticChecks.v` |
+| 2.6.2 Instantiation and overload resolution; overloads do not overlap | `Typing/Instantiation.v`, `Typing/InstantiationDecide.v`, `Typing/StaticChecks.v` |
 | 2.6.3 Macros | `Typing/Macros.v` |
 | 2.6.4 Result type inference; 2.6.5 Rest parameters | `Typing/Typing.v`, `Typing/Instantiation.v` |
 | 2.7 Dynamic semantics | `Semantics/State.v`, `Semantics/Eval.v` |
