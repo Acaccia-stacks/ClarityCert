@@ -1157,6 +1157,87 @@ Proof.
       vm_compute. reflexivity.
 Qed.
 
+(** [(define-private (on-none (f (function ((optional T)) (optional T))))
+    (f none))]: [T] occurs only in [f]'s kind, in its parameter type and
+    its result. *)
+#[local] Definition on_none_sig : signature :=
+  {| sg_params := [PReference (RFunction [SgOptional (SgVar "T")] (SgOptional (SgVar "T")))];
+     sg_rest := None; sg_result := SgOptional (SgVar "T"); sg_conds := [] |}.
+
+(** [(define-private (keep (x (optional U))) x)]. *)
+#[local] Definition keep_sig : signature :=
+  fixed_sig [SgOptional (SgVar "U")] (SgOptional (SgVar "U")).
+
+#[local] Definition no_types : subst :=
+  {| sb_types := fun _ => None; sb_sizes := fun _ => None; sb_kinds := fun _ => None |}.
+
+(** The join of a set whose only member is [never] is [never]. *)
+#[local] Lemma join_of_never defs (L : ty -> Prop) (t : ty) :
+  (forall u, L u <-> u = TNever) -> join_of defs none_conform L t -> t = TNever.
+Proof.
+  intros HL (l & Hl & [[_ ->] | [Hne Hj]]); [reflexivity |].
+  assert (Hs : same_members l [TNever]).
+  { intros w. rewrite Hl, HL. split; [intros ->; now left | intros [<- | []]; reflexivity]. }
+  apply (is_join_members defs none_conform l [TNever] t Hs) in Hj.
+  apply (join_spec defs none_conform (none_conform_sub defs)) in Hj.
+  vm_compute in Hj. now injection Hj as <-.
+Qed.
+
+(** [(on-none keep)]: [keep] returns its argument, so every type for [T]
+    gives itself as its only lower bound. The fixpoint starts at
+    [never], since no value argument bounds [T], and [keep] named at
+    [(optional never)] returns [(optional never)]: [T := never], the
+    least instantiation (2.6.2). *)
+Example on_none_least defs :
+  joint_least defs none_conform no_size prim_result no_types on_none_sig
+    [AFunction keep_sig] None "T" TNever.
+Proof.
+  assert (Hnf : ~ type_fixed on_none_sig "T").
+  { intros [H | [H | H]].
+    - cbn in H. destruct H as [H | []]. discriminate.
+    - cbn in H. contradiction.
+    - vm_compute in H. discriminate. }
+  exists (fun _ => TNever), (fun _ => TNever), O.
+  split; [| split; [vm_compute; discriminate | split; [| reflexivity]]].
+  - (* The start: no value argument, so [never]. *)
+    intros x Hx. cbn in Hx. destruct Hx as [<- | []].
+    right. split; [exact Hnf |].
+    exists []. split; [| left; split; reflexivity].
+    intros u. split; [intros [] |].
+    intros [(t & a & Hin & _) | Hr]; [| cbn in Hr; contradiction].
+    destruct Hin as [Hin | []]. discriminate.
+  - (* The step from [never]: [keep] at [(optional never)] returns
+       [(optional never)]. *)
+    split; [| reflexivity].
+    intros x Hx. cbn in Hx. destruct Hx as [<- | []].
+    right. split; [exact Hnf |].
+    exists [TNever].
+    split; [| right; split; [discriminate | apply J_never; [discriminate | repeat constructor]]].
+    intros u. split; [intros [<- | []]; now left |].
+    intros [<- | (qs & r & g & Hin & H)]; [now left |].
+    destruct Hin as [Hin | []]. injection Hin as <- <- <-.
+    destruct H as (qs' & fixed & ra' & sb' & rt & Hq & Hn & Hl & Hrt & Hpos).
+    cbn in Hq. injection Hq as <-.
+    destruct Hn as [[-> ->] | (q & _ & ->)];
+      [| destruct Hl as ((_ & _ & Hr & _) & _); cbn in Hr; contradiction].
+    (* [keep]'s least instantiation gives [U] the join of [never]. *)
+    destruct Hl as (_ & Htypes & _).
+    destruct (Htypes "U") as (t & Ht & Hj); [cbn; now left | |].
+    { intros [H | [H | H]].
+      - cbn in H. destruct H as [H | []]. discriminate.
+      - cbn in H. contradiction.
+      - vm_compute in H. discriminate. }
+    assert (t = TNever) as ->.
+    { refine (join_of_never defs _ t _ Hj). intros w. split.
+      - intros [(t' & a & Hin & Hpos') | Hr]; [| cbn in Hr; contradiction].
+        destruct Hin as [Hin | []]. injection Hin as <- <-.
+        destruct Hpos' as [Hpos' | []]. now injection Hpos' as <-.
+      - intros ->. left. exists (SgOptional (SgVar "U")), (TOptional TNever).
+        split; now left. }
+    unfold prim_result in Hrt. cbn in Hrt. rewrite Ht in Hrt. injection Hrt as <-.
+    destruct Hpos as [Hpos | []]. injection Hpos as <-. now left.
+Qed.
+
 End FoldExamples.
 
 (** ** Overload resolution
