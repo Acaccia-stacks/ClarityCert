@@ -2055,7 +2055,10 @@ End LeastCompute.
       which are all an instantiation reads ([inst_same]), so it passes
       [check_inst].
     With soundness, a candidate admits a call exactly when [leastb]
-    finds an instantiation ([admits_leastb]). *)
+    finds an instantiation ([admits_leastb]). The least instantiation
+    is unique on the variables of the signature ([least_unique]), which
+    needs neither lowering sizes nor result types growing: two least
+    instantiations have each size at most the other's. *)
 
 (** A size parameter's variable, and a size condition's, are variables of
     the signature. *)
@@ -2381,6 +2384,93 @@ Section LeastComplete.
                (inst_same defs conforms serialized_size inst_result sb _ s args ra
                   (same_on_sym _ _ _ Hsame) Hinst)).
     reflexivity.
+  Qed.
+
+  (** There is one least instantiation: two agree on the variables of
+      the signature, which are all it constrains. Each size is at most
+      the other's, both being the smallest of any instantiation; a fixed
+      variable has its fixed value in both; another type or kind
+      variable the fixpoint does not compute is the one join of its
+      value lower bounds. So the two agree off what the fixpoint
+      computes, have the same fixpoints ([joint_fix_off]), and every
+      fixpoint agrees with the one [jointb] computes ([jointb_complete]):
+      a definition's result is a function of its variables
+      ([inst_result_spec], [inst_result_local]). *)
+  Theorem least_unique (s : signature) (args : list arg) (ra : option rest_args) (sb1 sb2 : subst) :
+    simple_params s = true -> no_kind_in_refs s = true ->
+    (forall g, In (AFunction g) args -> simple_params g = true) ->
+    least defs conforms serialized_size inst_result sb1 s args ra ->
+    least defs conforms serialized_size inst_result sb2 s args ra ->
+    same_on sb1 sb2 (fixed_vars s ++ used_vars s).
+  Proof.
+    intros Hs Hk Hfs ((Hi1 & Ht1 & Hz1 & Hk1) & _) ((Hi2 & Ht2 & Hz2 & Hk2) & _).
+    pose proof Hi1 as ((As1 & _) & _). pose proof Hi2 as ((As2 & _) & _).
+    rewrite Forall_forall in As1, As2.
+    (* Sizes: each the smallest of any instantiation, so equal. *)
+    assert (Hsz : forall n, In (VSize n) (fixed_vars s ++ used_vars s) ->
+                            sb_sizes sb1 n = sb_sizes sb2 n).
+    { intros n Hn. pose proof (As1 _ Hn) as A1. pose proof (As2 _ Hn) as A2.
+      cbn [assigned] in A1, A2.
+      destruct (sb_sizes sb1 n) as [k1 |] eqn:K1; [| now destruct A1].
+      destruct (sb_sizes sb2 n) as [k2 |] eqn:K2; [| now destruct A2].
+      pose proof (Hz1 n k1 K1 Hn sb2 k2 Hi2 K2). pose proof (Hz2 n k2 K2 Hn sb1 k1 Hi1 K1).
+      f_equal. lia. }
+    (* Types the fixpoint does not compute: the fixed value, or the
+       join. *)
+    assert (Hty : forall x, In (VType x) (fixed_vars s ++ used_vars s) ->
+                            ~ (In x (result_vars s) /\ ~ type_fixed s x) ->
+                            sb_types sb1 x = sb_types sb2 x).
+    { intros x Hx Hnr. destruct (type_fixedb s x) eqn:Ef.
+      - apply type_fixedb_spec in Ef.
+        rewrite <- (fixed_type_spec defs conforms serialized_size inst_result conforms_sub_trait
+                      sb1 s args ra x Hs Hi1 Ef),
+                <- (fixed_type_spec defs conforms serialized_size inst_result conforms_sub_trait
+                      sb2 s args ra x Hs Hi2 Ef).
+        reflexivity.
+      - assert (Hnf : ~ type_fixed s x) by (intros H; apply type_fixedb_spec in H; congruence).
+        destruct (Ht1 x Hx Hnf) as (t1 & T1 & [[Hr _] | [_ J1]]); [exfalso; exact (Hnr (conj Hr Hnf)) |].
+        destruct (Ht2 x Hx Hnf) as (t2 & T2 & [[Hr _] | [_ J2]]); [exfalso; exact (Hnr (conj Hr Hnf)) |].
+        rewrite T1, T2. f_equal. exact (join_of_unique defs conforms conforms_sub_trait _ _ _ J1 J2). }
+    (* Kinds: the kind join of the value lower bounds; a function
+       argument gives none. *)
+    assert (Hkd : forall v, In (VKind v) (fixed_vars s ++ used_vars s) ->
+                            sb_kinds sb1 v = sb_kinds sb2 v).
+    { intros v Hv.
+      assert (Hnr : ~ In (VKind v) (ref_vars s)).
+      { unfold no_kind_in_refs in Hk. rewrite forallb_forall in Hk. intros H.
+        specialize (Hk _ (proj2 (in_app_iff _ _ _) (or_introl H))). discriminate. }
+      destruct (Hk1 v Hv Hnr) as (k1 & K1 & J1). destruct (Hk2 v Hv Hnr) as (k2 & K2 & J2).
+      rewrite K1, K2. f_equal.
+      apply (kind_join_of_unique defs conforms conforms_sub_trait
+               (fun k => value_lower s args ra (VKind v) (CKind k))
+               (fun u => value_lower s args ra (VKind v) (CElem u)));
+        [refine (kind_join_of_iff defs conforms _ _ _ _ k1 _ _ J1)
+        | refine (kind_join_of_iff defs conforms _ _ _ _ k2 _ _ J2)];
+        intros w; split; try (now left); intros [H | H]; try exact H;
+        [ destruct (fun_lower_no_kind defs conforms serialized_size inst_result sb1 s args v _ Hk H)
+        | destruct (fun_lower_no_kind defs conforms serialized_size inst_result sb1 s args v _ Hk H)
+        | destruct (fun_lower_no_kind defs conforms serialized_size inst_result sb2 s args v _ Hk H)
+        | destruct (fun_lower_no_kind defs conforms serialized_size inst_result sb2 s args v _ Hk H) ]. }
+    assert (Hoff : agree_off s sb1 sb2)
+      by (split; [exact Hty | split; [intros n Hn _; exact (Hsz n Hn) | exact Hkd]]).
+    intros v Hv. destruct v as [x | n | w]; [| exact (Hsz n Hv) | exact (Hkd w Hv)].
+    destruct (type_fixedb s x) eqn:Ef.
+    { apply (Hty x Hv). intros [_ H]. apply H, type_fixedb_spec, Ef. }
+    assert (Hnf : ~ type_fixed s x) by (intros H; apply type_fixedb_spec in H; congruence).
+    destruct (in_dec String.string_dec x (result_vars s)) as [Hr | Hr];
+      [| apply (Hty x Hv); intros [H _]; contradiction].
+    (* A result variable: the fixpoint's type, the same in both. *)
+    destruct (Ht1 x Hv Hnf) as (t1 & T1 & [[_ (h1 & hz1 & F1 & E1)] | [Hn _]]); [| contradiction].
+    destruct (Ht2 x Hv Hnf) as (t2 & T2 & [[_ (h2 & hz2 & F2 & E2)] | [Hn _]]); [| contradiction].
+    pose proof (joint_fix_off defs conforms serialized_size inst_result sb1 sb2 s args ra h1 hz1 Hoff F1)
+      as F1'.
+    destruct (jointb_complete defs conforms serialized_size inst_result inst_resultb conforms_sub_trait
+                inst_result_spec inst_result_local sb2 s args ra Hfs h1 hz1 F1') as (h & hz & Ej & Ag1).
+    destruct (jointb_complete defs conforms serialized_size inst_result inst_resultb conforms_sub_trait
+                inst_result_spec inst_result_local sb2 s args ra Hfs h2 hz2 F2) as (h' & hz' & Ej' & Ag2).
+    rewrite Ej in Ej'. injection Ej' as <- <-.
+    rewrite T1, T2, <- E1, <- E2. f_equal.
+    rewrite <- (proj1 Ag1 x Hr). exact (proj1 Ag2 x Hr).
   Qed.
 
   (** A candidate admits a call exactly when [leastb] finds an
