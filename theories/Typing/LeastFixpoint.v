@@ -563,19 +563,22 @@ End LeastValueBelow.
     Let [σ'] be any instantiation of the candidate for the call. If the
     substitution [σ] the fixpoint is computed under is below [σ'] on the
     variables of the function parameters' parameter types, other than
-    the result variables it computes ([other_below]), the fixpoint gives
-    each of those a type [≤w]-below [σ'] ([joint_least_below]). Those
-    are the only other variables a step reads: the definitions are named
-    at [Q] under the current types. By induction on the iteration, every
-    step stays below [σ'] ([results_below]):
-    - the start is the join of the value lower bounds, each below [σ']
-      ([value_lower_inst]);
-    - a step takes the join of the current type and of what the function
-      arguments' results have at the variable's position. A definition
-      named at [Q] under the current types is named at types [≤w]-below
-      [Q[σ']] ([apply_below]), so its least instantiation is below its
-      instantiation under [σ'] ([least_value_below]), and so is its
-      result ([inst_result_mono]), which is below [R[σ']].
+    the result variables and the size variables of function results it
+    computes ([other_below]), the fixpoint gives each of those a type
+    [≤w]-below, or a size at most, what [σ'] gives it
+    ([joint_fix_below], [joint_least_below]). Those are the only other
+    variables a step reads: the definitions are named at [Q] under the
+    current types and sizes. By induction on the iteration, every step
+    stays below [σ'] ([results_below]):
+    - the start is the join, or the largest, of the value lower bounds,
+      each below [σ'] ([value_lower_inst]);
+    - a step takes the join, or the largest, of the current value and of
+      what the function arguments' results have at the variable's
+      position. A definition named at [Q] under the current types and
+      sizes is named at types [≤w]-below [Q[σ']] ([apply_below]), so its
+      least instantiation is below its instantiation under [σ']
+      ([least_value_below]), and so is its result ([inst_result_mono]),
+      which is below [R[σ']] ([fun_lower_below]).
     That [σ] is below every instantiation on the other variables, when
     it is the least instantiation, is the next section's. *)
 
@@ -699,29 +702,40 @@ Section JointBelow.
   Qed.
 
   (** [σ] is below [σ'] on every variable of the parameter types of the
-      function parameters of [s], except the result variables no
-      argument or reference fixes. *)
+      function parameters of [s], except the result variables and the
+      size variables of function results that no argument or reference
+      fixes. *)
   Definition other_below (sb sb' : subst) (s : signature) : Prop :=
     forall qs r q v, In (PReference (RFunction qs r)) (sg_params s) -> In q qs ->
       In v (ty_vars q) ->
-      (match v with VType x => In x (result_vars s) -> type_fixed s x | _ => True end) ->
+      (match v with
+       | VType x => In x (result_vars s) -> type_fixed s x
+       | VSize n => In n (size_result_vars s) -> size_fixed s n
+       | VKind _ => True
+       end) ->
       var_below sb sb' v.
 
-  (** The types [g] of the result variables are below [σ'], or the fixed
-      type for a variable an argument or a reference fixes. *)
-  Definition results_below (sb sb' : subst) (s : signature) (g : string -> ty) : Prop :=
-    forall y, In y (result_vars s) ->
-      (type_fixed s y /\ sb_types sb y = Some (g y))
-      \/ (~ type_fixed s y /\ exists u', sb_types sb' y = Some u' /\ subwb (g y) u' = true).
+  (** The types [g] of the result variables and the sizes [z] of the
+      size variables of function results are below [σ'], or the fixed
+      value for a variable an argument or a reference fixes. *)
+  Definition results_below (sb sb' : subst) (s : signature) (g : string -> ty)
+      (z : string -> N) : Prop :=
+    (forall y, In y (result_vars s) ->
+       (type_fixed s y /\ sb_types sb y = Some (g y))
+       \/ (~ type_fixed s y /\ exists u', sb_types sb' y = Some u' /\ subwb (g y) u' = true))
+    /\ (forall n, In n (size_result_vars s) ->
+          (size_fixed s n /\ sb_sizes sb n = Some (z n))
+          \/ (~ size_fixed s n /\ exists k', sb_sizes sb' n = Some k' /\ (z n <= k')%N)).
 
-  (** Under such types, [σ] with the result variables at [g] is below
-      [σ'] on the parameter types of every function parameter. *)
-  Lemma with_below (sb sb' : subst) (s : signature) (g : string -> ty) :
-    other_below sb sb' s -> results_below sb sb' s g ->
+  (** Under such types and sizes, [σ] with the result variables at [g]
+      and the size variables of function results at [z] is below [σ']
+      on the parameter types of every function parameter. *)
+  Lemma with_below (sb sb' : subst) (s : signature) (g : string -> ty) (z : string -> N) :
+    other_below sb sb' s -> results_below sb sb' s g z ->
     forall qs r q, In (PReference (RFunction qs r)) (sg_params s) -> In q qs ->
-    subst_below (with_results sb s g) sb' q.
+    subst_below (with_results sb s g z) sb' q.
   Proof.
-    intros Ho Hr qs r q Hp Hq v Hv. pose proof (Ho qs r q v Hp Hq Hv) as Ho'.
+    intros Ho [Hr Hrz] qs r q Hp Hq v Hv. pose proof (Ho qs r q v Hp Hq Hv) as Ho'.
     destruct v as [y | n | k].
     - cbn [var_below with_results sb_types].
       destruct (existsb (String.eqb y) (result_vars s)) eqn:E.
@@ -734,11 +748,152 @@ Section JointBelow.
         assert (existsb (String.eqb y) (result_vars s) = true) by
           (apply existsb_exists; exists y; split; [exact Hin | apply String.eqb_refl]).
         congruence.
-    - exact (Ho' I).
+    - cbn [var_below with_results sb_sizes].
+      destruct (existsb (String.eqb n) (size_result_vars s)) eqn:E.
+      + apply existsb_exists in E as (n' & Hn' & Eq). apply String.eqb_eq in Eq as ->.
+        destruct (Hrz n' Hn') as [[Hf Hsb] | [_ (k' & K' & Hle)]].
+        * destruct (Ho' (fun _ => Hf)) as (k1 & k2 & K1 & K2 & Hle).
+          rewrite Hsb in K1. injection K1 as <-. exists (z n'), k2. auto.
+        * exists (z n'), k'. auto.
+      + apply Ho'. intros Hin. exfalso.
+        assert (existsb (String.eqb n) (size_result_vars s) = true) by
+          (apply existsb_exists; exists n; split; [exact Hin | apply String.eqb_refl]).
+        congruence.
     - exact (Ho' I).
   Qed.
 
-  Theorem joint_least_below (sb sb' : subst) (s : signature) (args : list arg)
+  (** The largest of sizes each at most [m] is at most [m]. *)
+  Lemma max_of_le (L : N -> Prop) (k m : N) :
+    max_of L k -> (forall j, L j -> (j <= m)%N) -> (k <= m)%N.
+  Proof. intros [_ [-> | Hk]] H; [lia | exact (H k Hk)]. Qed.
+
+  (** Under types and sizes below [σ'], what a function argument's result
+      has at a variable's position is below what [σ'] gives the
+      variable. *)
+  Lemma fun_lower_below (sb sb' : subst) (s : signature) (args : list arg)
+      (ra : option rest_args) (g : string -> ty) (z : string -> N) :
+    simple_params s = true ->
+    (forall qs r gd, In (PReference (RFunction qs r), AFunction gd) (combine (sg_params s) args) ->
+                     simple_params gd = true) ->
+    other_below sb sb' s -> results_below sb sb' s g z ->
+    is_instantiation defs conforms serialized_size inst_result sb' s args ra ->
+    forall v c, fun_lower defs conforms serialized_size inst_result (with_results sb s g z)
+                  s args v c ->
+    comp_below sb' v c.
+  Proof.
+    intros Hs Hfs Ho Hg ((_ & Hp' & _) & _) v c
+      (qs & r & gd & Hin & qs1 & fixed1 & ra1 & sb1 & rt1 & Hq1 & Hn1 & Hl1 & Hrt1 & Hpos).
+    pose proof (in_combine_l _ _ _ _ Hin) as Hparam.
+    destruct (Forall2_combine _ _ _ _ _ Hp' Hin) as [Ho' | Ho']; [inversion Ho' |].
+    destruct Ho' as (qs2 & r2 & fixed2 & ra2 & sb2 & rt2 & Hq2 & Hr2 & Hn2 & Hinst2 & Hrt2 & Hsub).
+    (* The types the definition is named at, below. *)
+    assert (Hqs : Forall2 (fun a b => subwb a b = true) qs1 qs2).
+    { refine (apply_tys_below (with_results sb s g z) sb' qs _ qs1 qs2 Hq1 Hq2).
+      apply Forall_forall. intros q Hq.
+      assert (HqP : In q (param_tys s))
+        by (apply (function_param_tys s qs r q Hparam); apply in_app_iff; now left).
+      split.
+      - unfold simple_params in Hs. rewrite forallb_forall in Hs. exact (Hs q HqP).
+      - exact (with_below sb sb' s g z Ho Hg qs r q Hparam Hq). }
+    destruct (named_below gd qs1 qs2 fixed1 fixed2 ra1 ra2 sb1 sb2 Hqs Hn1 Hn2
+                (proj1 Hl1) (proj1 Hinst2)) as [Hargs Hra].
+    (* Its least instantiation, then its result, below. *)
+    pose proof (least_value_below defs conforms serialized_size conforms_sub_trait
+                  gd _ _ ra1 ra2 sb1 sb2 (Hfs qs r gd Hin) Hargs Hra Hl1 (proj1 Hinst2))
+      as Hvb.
+    pose proof (inst_result_mono gd sb1 sb2 rt1 rt2 Hvb Hrt1 Hrt2) as Hrt.
+    pose proof (subwb_trans rt1 rt2 r2 Hrt (subtype_w _ _ Hsub)) as Hle.
+    exact (positions_below serialized_size sb' r r2 rt1 Hr2 Hle _ _ Hpos).
+  Qed.
+
+  Theorem joint_fix_below (sb sb' : subst) (s : signature) (args : list arg)
+      (ra : option rest_args) (h : string -> ty) (hz : string -> N) :
+    simple_params s = true ->
+    (forall qs r g, In (PReference (RFunction qs r), AFunction g) (combine (sg_params s) args) ->
+                    simple_params g = true) ->
+    other_below sb sb' s ->
+    is_instantiation defs conforms serialized_size inst_result sb' s args ra ->
+    joint_fix defs conforms serialized_size inst_result sb s args ra h hz ->
+    results_below sb sb' s h hz.
+  Proof.
+    intros Hs Hfs Ho Hinst (g0 & z0 & n & [Hstart Hstartz] & _ & Hchain).
+    pose proof Hinst as ((Has' & _) & _). rewrite Forall_forall in Has'.
+    pose proof (value_lower_inst sb' s args ra Hinst) as Hlow.
+    (* [σ'] gives every result variable a type, and every size variable
+       of a function result a size. *)
+    assert (Hdef : forall y, In y (result_vars s) -> exists u', sb_types sb' y = Some u').
+    { intros y Hy. specialize (Has' _ (result_var_var s y Hy)). cbn in Has'.
+      destruct (sb_types sb' y) as [u' |]; [eauto | contradiction]. }
+    assert (Hdefz : forall m, In m (size_result_vars s) -> exists k', sb_sizes sb' m = Some k').
+    { intros m Hm. unfold size_result_vars in Hm. apply in_flat_map in Hm as (p & Hp & Hm).
+      destruct p as [| [? | ? ? | | ? | ? | ps r] | |]; cbn in Hm; try contradiction.
+      apply in_flat_map in Hm as (w & Hw & Hm).
+      destruct w as [? | m' | ?]; cbn in Hm; try contradiction.
+      destruct Hm as [-> | []].
+      assert (Hv : In (VSize m) (fixed_vars s ++ used_vars s)).
+      { apply (param_ty_var s r); [| exact Hw].
+        apply (function_param_tys s ps r r Hp). apply in_app_iff. right. now left. }
+      specialize (Has' _ Hv). cbn in Has'.
+      destruct (sb_sizes sb' m) as [k' |]; [eauto | contradiction]. }
+    (* The start is below [σ']. *)
+    assert (H0 : results_below sb sb' s g0 z0).
+    { split.
+      - intros y Hy. destruct (Hstart y Hy) as [Hfixed | [Hnf' (l & Hl & Hj)]]; [now left |].
+        right. split; [exact Hnf' |]. destruct (Hdef y Hy) as (u' & U').
+        exists u'. split; [exact U' |].
+        destruct Hj as [[_ ->] | [_ Hj]]; [cbn [subwb]; apply orb_true_r |].
+        apply (join_least_w defs conforms l _ Hj). apply Forall_forall. intros u Hu.
+        apply Hl in Hu. destruct (Hlow _ _ Hu) as (u'' & U'' & Hle).
+        rewrite U' in U''. injection U'' as <-. exact Hle.
+      - intros m Hm. destruct (Hstartz m Hm) as [Hfixed | [Hnf' Hmax]]; [now left |].
+        right. split; [exact Hnf' |]. destruct (Hdefz m Hm) as (k' & K').
+        exists k'. split; [exact K' |]. apply (max_of_le _ _ _ Hmax). intros j Hj.
+        destruct (Hlow _ _ Hj) as (k'' & K'' & Hle). rewrite K' in K''. injection K'' as <-.
+        exact Hle. }
+    (* A step stays below [σ']. *)
+    assert (Hstep : forall g z g' z', results_below sb sb' s g z ->
+                      joint_step defs conforms serialized_size inst_result sb s args g z g' z' ->
+                      results_below sb sb' s g' z').
+    { intros g z g' z' Hg [Hst Hstz].
+      pose proof (fun_lower_below sb sb' s args ra g z Hs Hfs Ho Hg Hinst) as Hfun.
+      destruct Hg as [Hgt Hgz]. split.
+      - intros y Hy. destruct (Hst y Hy) as [[Hf Heq] | [Hnf' (l & Hl & Hj)]].
+        + left. split; [exact Hf |]. rewrite Heq.
+          destruct (Hgt y Hy) as [[_ Hsb] | [Hn _]]; [exact Hsb | contradiction].
+        + right. split; [exact Hnf' |]. destruct (Hdef y Hy) as (u' & U').
+          exists u'. split; [exact U' |].
+          assert (Hgy : subwb (g y) u' = true).
+          { destruct (Hgt y Hy) as [[Hf _] | [_ (u'' & U'' & Hle)]]; [contradiction |].
+            rewrite U' in U''. injection U'' as <-. exact Hle. }
+          destruct Hj as [[-> _] | [_ Hj]].
+          { exfalso. exact (proj2 (Hl (g y)) (or_introl eq_refl)). }
+          apply (join_least_w defs conforms l _ Hj). apply Forall_forall. intros u Hu.
+          apply Hl in Hu. destruct Hu as [-> | Hu]; [exact Hgy |].
+          destruct (Hfun _ _ Hu) as (u'' & U'' & Hle).
+          rewrite U' in U''. injection U'' as <-. exact Hle.
+      - intros m Hm. destruct (Hstz m Hm) as [[Hf Heq] | [Hnf' Hmax]].
+        + left. split; [exact Hf |]. rewrite Heq.
+          destruct (Hgz m Hm) as [[_ Hsb] | [Hn _]]; [exact Hsb | contradiction].
+        + right. split; [exact Hnf' |]. destruct (Hdefz m Hm) as (k' & K').
+          exists k'. split; [exact K' |].
+          apply (max_of_le _ _ _ Hmax). intros j [-> | Hj].
+          * destruct (Hgz m Hm) as [[Hf _] | [_ (k'' & K'' & Hle)]]; [contradiction |].
+            rewrite K' in K''. injection K'' as <-. exact Hle.
+          * destruct (Hfun _ _ Hj) as (k'' & K'' & Hle).
+            rewrite K' in K''. injection K'' as <-. exact Hle. }
+    (* Along the chain. *)
+    clear Hstart Hstartz. revert g0 z0 H0 Hchain.
+    induction n as [| n IH]; intros g0 z0 H0 Hchain; cbn in Hchain.
+    - destruct Hchain as (_ & Heq & Heqz). destruct H0 as [H0t H0z]. split.
+      + intros y Hy. rewrite (Heq y Hy). exact (H0t y Hy).
+      + intros m Hm. rewrite (Heqz m Hm). exact (H0z m Hm).
+    - destruct Hchain as (g' & z' & Hst & Hc).
+      exact (IH g' z' (Hstep g0 z0 g' z' H0 Hst) Hc).
+  Qed.
+
+  (** In particular, the type of each result variable no argument or
+      reference fixes. *)
+  Corollary joint_least_below (sb sb' : subst) (s : signature) (args : list arg)
       (ra : option rest_args) (x : string) (t : ty) :
     simple_params s = true ->
     (forall qs r g, In (PReference (RFunction qs r), AFunction g) (combine (sg_params s) args) ->
@@ -749,71 +904,9 @@ Section JointBelow.
     In x (result_vars s) -> ~ type_fixed s x ->
     exists u', sb_types sb' x = Some u' /\ subwb t u' = true.
   Proof.
-    intros Hs Hfs Ho Hinst (g0 & h & n & Hstart & _ & Hchain & <-) Hx Hnf.
-    pose proof Hinst as ((Has' & Hp' & _) & _). rewrite Forall_forall in Has'.
-    (* [σ'] gives every result variable a type. *)
-    assert (Hdef : forall y, In y (result_vars s) -> exists u', sb_types sb' y = Some u').
-    { intros y Hy. specialize (Has' _ (result_var_var s y Hy)). cbn in Has'.
-      destruct (sb_types sb' y) as [u' |]; [eauto | contradiction]. }
-    (* The start is below [σ']. *)
-    assert (H0 : results_below sb sb' s g0).
-    { intros y Hy. destruct (Hstart y Hy) as [Hfixed | [Hnf' (l & Hl & Hj)]]; [now left |].
-      right. split; [exact Hnf' |]. destruct (Hdef y Hy) as (u' & U').
-      exists u'. split; [exact U' |].
-      destruct Hj as [[_ ->] | [_ Hj]]; [cbn [subwb]; apply orb_true_r |].
-      apply (join_least_w defs conforms l _ Hj). apply Forall_forall. intros u Hu.
-      apply Hl in Hu. destruct (value_lower_inst sb' s args ra Hinst _ _ Hu) as (u'' & U'' & Hle).
-      rewrite U' in U''. injection U'' as <-. exact Hle. }
-    (* A step stays below [σ']. *)
-    assert (Hstep : forall g g', results_below sb sb' s g ->
-                      joint_step defs conforms serialized_size inst_result sb s args g g' ->
-                      results_below sb sb' s g').
-    { intros g g' Hg Hst y Hy. destruct (Hst y Hy) as [[Hf Heq] | [Hnf' (l & Hl & Hj)]].
-      - left. split; [exact Hf |]. rewrite Heq.
-        destruct (Hg y Hy) as [[_ Hsb] | [Hn _]]; [exact Hsb | contradiction].
-      - right. split; [exact Hnf' |]. destruct (Hdef y Hy) as (u' & U').
-        exists u'. split; [exact U' |].
-        assert (Hgy : subwb (g y) u' = true).
-        { destruct (Hg y Hy) as [[Hf _] | [_ (u'' & U'' & Hle)]]; [contradiction |].
-          rewrite U' in U''. injection U'' as <-. exact Hle. }
-        destruct Hj as [[-> _] | [_ Hj]].
-        { exfalso. exact (proj2 (Hl (g y)) (or_introl eq_refl)). }
-        apply (join_least_w defs conforms l _ Hj). apply Forall_forall. intros u Hu.
-        apply Hl in Hu. destruct Hu as [-> | Hfun]; [exact Hgy |].
-        (* A lower bound from a function argument's result. *)
-        destruct Hfun as (qs & r & gd & Hin & qs1 & fixed1 & ra1 & sb1 & rt1
-                          & Hq1 & Hn1 & Hl1 & Hrt1 & Hpos).
-        pose proof (in_combine_l _ _ _ _ Hin) as Hparam.
-        destruct (Forall2_combine _ _ _ _ _ Hp' Hin) as [Ho' | Ho']; [inversion Ho' |].
-        destruct Ho' as (qs2 & r2 & fixed2 & ra2 & sb2 & rt2
-                         & Hq2 & Hr2 & Hn2 & Hinst2 & Hrt2 & Hsub).
-        (* The types the definition is named at, below. *)
-        assert (Hqs : Forall2 (fun a b => subwb a b = true) qs1 qs2).
-        { refine (apply_tys_below (with_results sb s g) sb' qs _ qs1 qs2 Hq1 Hq2).
-          apply Forall_forall. intros q Hq.
-          assert (HqP : In q (param_tys s))
-            by (apply (function_param_tys s qs r q Hparam); apply in_app_iff; now left).
-          split.
-          - unfold simple_params in Hs. rewrite forallb_forall in Hs. exact (Hs q HqP).
-          - exact (with_below sb sb' s g Ho Hg qs r q Hparam Hq). }
-        destruct (named_below gd qs1 qs2 fixed1 fixed2 ra1 ra2 sb1 sb2 Hqs Hn1 Hn2
-                    (proj1 Hl1) (proj1 Hinst2)) as [Hargs Hra].
-        (* Its least instantiation, then its result, below. *)
-        pose proof (least_value_below defs conforms serialized_size conforms_sub_trait
-                      gd _ _ ra1 ra2 sb1 sb2 (Hfs qs r gd Hin) Hargs Hra Hl1 (proj1 Hinst2))
-          as Hvb.
-        pose proof (inst_result_mono gd sb1 sb2 rt1 rt2 Hvb Hrt1 Hrt2) as Hrt.
-        pose proof (subwb_trans rt1 rt2 r2 Hrt (subtype_w _ _ Hsub)) as Hle.
-        destruct (positions_below serialized_size sb' r r2 rt1 Hr2 Hle _ _ Hpos)
-          as (u'' & U'' & Hu).
-        rewrite U' in U''. injection U'' as <-. exact Hu. }
-    (* Along the chain. *)
-    assert (Hh : results_below sb sb' s h).
-    { clear Hstart. revert g0 H0 Hchain.
-      induction n as [| n IH]; intros g0 H0 Hchain; cbn in Hchain.
-      - destruct Hchain as (_ & Heq). intros y Hy. rewrite (Heq y Hy). exact (H0 y Hy).
-      - destruct Hchain as (g' & Hst & Hc). exact (IH g' (Hstep g0 g' H0 Hst) Hc). }
-    destruct (Hh x Hx) as [[Hf _] | [_ R]]; [contradiction | exact R].
+    intros Hs Hfs Ho Hinst (h & hz & Hfix & <-) Hx Hnf.
+    destruct (joint_fix_below sb sb' s args ra h hz Hs Hfs Ho Hinst Hfix) as [Ht _].
+    destruct (Ht x Hx) as [[Hf _] | [_ R]]; [contradiction | exact R].
   Qed.
 End JointBelow.
 
@@ -1029,7 +1122,7 @@ Section LeastBelow.
     is_instantiation defs conforms serialized_size inst_result sb' s args ra ->
     other_below sb sb' s.
   Proof.
-    intros Hs Hk (Hinst & Htypes & Hsizes & Hkinds) Hinst' qs r q v Hp Hq Hv Hres.
+    intros Hs Hk ((Hinst & Htypes & Hsizes & Hkinds) & _) Hinst' qs r q v Hp Hq Hv Hres.
     assert (HqP : In q (param_tys s))
       by (apply (function_param_tys s qs r q Hp); apply in_app_iff; now left).
     pose proof (param_ty_var s q v HqP Hv) as Hvars.
@@ -1144,7 +1237,7 @@ Section LeastBelow.
   Proof.
     intros Hs Hk Hfs Hl Hinst' Hx Hnf.
     pose proof (least_other_below sb sb' s args ra Hs Hk Hl Hinst') as Ho.
-    destruct Hl as (_ & Htypes & _).
+    destruct Hl as ((_ & Htypes & _) & _).
     destruct (Htypes x (result_var_var s x Hx) Hnf) as (t & Ht & [[_ Hj] | [Hn _]]);
       [| contradiction].
     destruct (joint_least_below defs conforms serialized_size inst_result conforms_sub_trait

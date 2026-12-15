@@ -813,19 +813,31 @@ Section Least.
       [never]. Two function parameters can feed each other the same
       way, each result variable in the other's [Q].
 
-      So the result variables are computed together, as the least
-      fixpoint of a step, capped (2.6.2):
-      - at the start, each is the join of its lower bounds from the
-        value and rest arguments, [never] when it has none
-        ([joint_start]): for [fold-left]'s [A], the initial value's
-        type;
-      - a step takes each from its current type [A] to the join of [A]
-        and of the lower bounds the function arguments' results give
-        with every result variable at its current type ([joint_step]);
-      - the fixpoint is reached when a step gives back every type it is
-        given. It must be reached within the fixpoint step limit of 2.8
-        ([fixpoint_step_limit]), or the candidate does not admit the
-        call ([joint_least]).
+      A size variable of a function result is bounded the same way, as
+      [N] in [(f (function ((buff N)) (buff N)))], and its bound depends
+      on the instantiation the same way when [Q] mentions it.
+
+      So the result variables and the size variables of function
+      results are computed together, as the least fixpoint of a step,
+      capped (2.6.2):
+      - at the start, each result variable is the join of its lower
+        bounds from the value and rest arguments, [never] when it has
+        none, and each size variable the largest of its lower bounds,
+        [0] when it has none ([joint_start]): for [fold-left]'s [A],
+        the initial value's type;
+      - a step takes each result variable from its current type [A] to
+        the join of [A] and of the lower bounds the function arguments'
+        results give under the current types and sizes, and each size
+        variable to the largest of its current size and of those the
+        results give ([joint_step]);
+      - the fixpoint is reached when a step gives back every type and
+        size it is given. It must be reached within the fixpoint step
+        limit of 2.8 ([fixpoint_step_limit]), or the candidate does not
+        admit the call ([joint_fix]).
+      Iterating the sizes with the types is what makes the step limit
+      count the steps the fixpoint needs: with the sizes held at their
+      final values, the types could settle in fewer steps than a
+      computation that has to find the sizes too.
       With one result variable that occurs in its function parameter's
       [Q], this is the iteration 2.6.2 states for a fold. A result
       variable that no [Q] mentions, as [U] in [map], takes the join of
@@ -848,52 +860,109 @@ Section Least.
                        | _ => []
                        end) (sg_params s).
 
-  (** [σ] with the result variables of [s] at the types [g] gives. *)
-  Definition with_results (sb : subst) (s : signature) (g : string -> ty) : subst :=
+  (** The size variables of the result types of the function
+      parameters of [s]: a function argument's result bounds them too,
+      as [N] in [(f (function ((buff N)) (buff N)))]. *)
+  Definition size_result_vars (s : signature) : list string :=
+    flat_map (fun q => match q with
+                       | PReference (RFunction _ r) =>
+                           flat_map (fun v => match v with VSize n => [n] | _ => [] end)
+                             (ty_vars r)
+                       | _ => []
+                       end) (sg_params s).
+
+  (** A size variable is fixed by a size argument or by a reference: it
+      occurs in a [(var T)], [(map K V)] or [(non-fungible-token T)]
+      reference, or only in event references. *)
+  Definition size_fixed (s : signature) (n : string) : Prop :=
+    In (PSize n) (sg_params s) \/ In (VSize n) (ref_vars s)
+    \/ event_only s (VSize n) = true.
+
+  (** [k] is the largest of the sizes [L] holds of, or [0] if none. *)
+  Definition max_of (L : N -> Prop) (k : N) : Prop :=
+    (forall j, L j -> (j <= k)%N) /\ (k = 0%N \/ L k).
+
+  (** [σ] with the result variables of [s] at the types [g] gives, and
+      the size variables of its function results at the sizes [z]
+      gives. *)
+  Definition with_results (sb : subst) (s : signature) (g : string -> ty) (z : string -> N)
+      : subst :=
     {| sb_types := fun y => if existsb (String.eqb y) (result_vars s) then Some (g y)
                             else sb_types sb y;
-       sb_sizes := sb_sizes sb; sb_kinds := sb_kinds sb |}.
+       sb_sizes := fun n => if existsb (String.eqb n) (size_result_vars s) then Some (z n)
+                            else sb_sizes sb n;
+       sb_kinds := sb_kinds sb |}.
 
   (** The start: each result variable at the join of its lower bounds
-      from the value and rest arguments, or at its fixed type. *)
+      from the value and rest arguments, each size variable of a
+      function result at the largest of them, or either at its fixed
+      value. *)
   Definition joint_start (sb : subst) (s : signature) (args : list arg)
-      (ra : option rest_args) (g : string -> ty) : Prop :=
-    forall x, In x (result_vars s) ->
-      (type_fixed s x /\ sb_types sb x = Some (g x))
-      \/ (~ type_fixed s x
-          /\ join_of defs conforms (fun u => value_lower s args ra (VType x) (CTy u)) (g x)).
+      (ra : option rest_args) (g : string -> ty) (z : string -> N) : Prop :=
+    (forall x, In x (result_vars s) ->
+       (type_fixed s x /\ sb_types sb x = Some (g x))
+       \/ (~ type_fixed s x
+           /\ join_of defs conforms (fun u => value_lower s args ra (VType x) (CTy u)) (g x)))
+    /\ (forall n, In n (size_result_vars s) ->
+          (size_fixed s n /\ sb_sizes sb n = Some (z n))
+          \/ (~ size_fixed s n
+              /\ max_of (fun j => value_lower s args ra (VSize n) (CSize j)) (z n))).
 
-  (** One step, from the types [g] to the types [g']: each result
-      variable at the join of its type in [g] and of the lower bounds
-      the function arguments' results give under [g], or at its fixed
-      type. *)
+  (** One step, from [g] and [z] to [g'] and [z']: each result variable
+      at the join of its type and of the lower bounds the function
+      arguments' results give under [g] and [z]; each size variable of a
+      function result at the largest of its size and of those the
+      results give; or either at its fixed value. *)
   Definition joint_step (sb : subst) (s : signature) (args : list arg)
-      (g g' : string -> ty) : Prop :=
-    forall x, In x (result_vars s) ->
-      (type_fixed s x /\ g' x = g x)
-      \/ (~ type_fixed s x
-          /\ join_of defs conforms
-               (fun u => u = g x \/ fun_lower (with_results sb s g) s args (VType x) (CTy u))
-               (g' x)).
+      (g : string -> ty) (z : string -> N) (g' : string -> ty) (z' : string -> N) : Prop :=
+    (forall x, In x (result_vars s) ->
+       (type_fixed s x /\ g' x = g x)
+       \/ (~ type_fixed s x
+           /\ join_of defs conforms
+                (fun u => u = g x \/ fun_lower (with_results sb s g z) s args (VType x) (CTy u))
+                (g' x)))
+    /\ (forall n, In n (size_result_vars s) ->
+          (size_fixed s n /\ z' n = z n)
+          \/ (~ size_fixed s n
+              /\ max_of (fun j => j = z n
+                                  \/ fun_lower (with_results sb s g z) s args (VSize n) (CSize j))
+                   (z' n))).
 
-  (** From [g], [n] steps, then one that gives back the types of [xs] it
-      is given, ending at [h]. *)
-  Fixpoint joint_chain (step : (string -> ty) -> (string -> ty) -> Prop) (xs : list string)
-      (n : nat) (g h : string -> ty) : Prop :=
+  (** From [g] and [z], [n] steps, then one that gives back the types of
+      [xs] and the sizes of [ns] it is given, ending at [h] and [hz]. *)
+  Fixpoint joint_chain
+      (step : (string -> ty) -> (string -> N) -> (string -> ty) -> (string -> N) -> Prop)
+      (xs ns : list string) (n : nat) (g : string -> ty) (z : string -> N)
+      (h : string -> ty) (hz : string -> N) : Prop :=
     match n with
-    | O => step g g /\ forall x, In x xs -> h x = g x
-    | S n' => exists g', step g g' /\ joint_chain step xs n' g' h
+    | O => step g z g z /\ (forall x, In x xs -> h x = g x) /\ (forall m, In m ns -> hz m = z m)
+    | S n' => exists g' z', step g z g' z' /\ joint_chain step xs ns n' g' z' h hz
     end.
 
-  (** [t] is the type of the result variable [x] at the fixpoint,
-      reached within the step limit. *)
+  (** [h] and [hz] are the types and sizes at the fixpoint, reached
+      within the step limit. *)
+  Definition joint_fix (sb : subst) (s : signature) (args : list arg) (ra : option rest_args)
+      (h : string -> ty) (hz : string -> N) : Prop :=
+    exists g0 z0 n, joint_start sb s args ra g0 z0
+                    /\ (N.of_nat (S n) <= fixpoint_step_limit)%N
+                    /\ joint_chain (joint_step sb s args) (result_vars s) (size_result_vars s)
+                         n g0 z0 h hz.
+
+  (** [t] is the type of the result variable [x] at the fixpoint. *)
   Definition joint_least (sb : subst) (s : signature) (args : list arg)
       (ra : option rest_args) (x : string) (t : ty) : Prop :=
-    exists g0 h n, joint_start sb s args ra g0
-                   /\ (N.of_nat (S n) <= fixpoint_step_limit)%N
-                   /\ joint_chain (joint_step sb s args) (result_vars s) n g0 h
-                   /\ h x = t.
+    exists h hz, joint_fix sb s args ra h hz /\ h x = t.
 
+  (** [k] is the size of the size variable [n] at the fixpoint. *)
+  Definition joint_size (sb : subst) (s : signature) (args : list arg)
+      (ra : option rest_args) (n : string) (k : N) : Prop :=
+    exists h hz, joint_fix sb s args ra h hz /\ hz n = k.
+
+  (** A least instantiation: types, kinds and sizes least as [least_with]
+      says, the result variables at the fixpoint, and the size variables
+      of function results that nothing fixes at the fixpoint too. Such a
+      size is then both the smallest of any instantiation and the
+      fixpoint's; the fixpoint is what the step limit counts. *)
   Definition least (sb : subst) (s : signature) (args : list arg)
       (ra : option rest_args) : Prop :=
     least_with defs conforms
@@ -904,7 +973,9 @@ Section Least.
              /\ join_of defs conforms (fun u => value_lower s args ra (VType x) (CTy u)) t))
       (fun v k => value_lower s args ra (VKind v) (CKind k)
                   \/ fun_lower sb s args (VKind v) (CKind k))
-      s sb.
+      s sb
+    /\ (forall n, In n (size_result_vars s) -> ~ size_fixed s n ->
+                  exists k, sb_sizes sb n = Some k /\ joint_size sb s args ra n k).
 
   Definition admits (s : signature) (args : list arg) (ra : option rest_args) : Prop :=
     exists sb, least sb s args ra.
@@ -931,6 +1002,8 @@ Example sha256_least defs :
        sb_kinds := fun _ => None |}
     sha256_sig [AValue (TBuff (SLit 2))] None.
 Proof.
+  (* No function parameter, so no size variable of a function result. *)
+  split; [| intros n Hn; cbn in Hn; contradiction].
   split; [| split; [| split]].
   - split; [split; [| split; [| split]] |].
     + repeat constructor; cbn; discriminate.
@@ -964,7 +1037,7 @@ Qed.
 Example len_panic_not_admitted defs conforms :
   ~ admits defs conforms no_size prim_result len_sig [AValue TNever] None.
 Proof.
-  intros [sb (_ & _ & _ & Hkinds)].
+  intros [sb ((_ & _ & _ & Hkinds) & _)].
   assert (HS : In (VKind "S") (fixed_vars len_sig ++ used_vars len_sig)) by (cbn; auto).
   destruct (Hkinds "S" HS ltac:(cbn; tauto)) as (k & _ & [| k' l] & Hl & Hne & _);
     [contradiction |].
@@ -985,6 +1058,7 @@ Example len_buffers_least defs :
        sb_kinds := fun s => if String.eqb s "S" then Some (KList (TBuff (SLit 2))) else None |}
     len_sig [AValue (TList (SLit 2) (TBuff (SLit 2)))] None.
 Proof.
+  split; [| intros n Hn; cbn in Hn; contradiction].
   split; [| split; [| split]].
   - split; [split; [| split; [| split]] |].
     + repeat constructor; cbn; discriminate.
@@ -1039,6 +1113,7 @@ Example var_get_least defs conforms :
        sb_sizes := fun _ => None; sb_kinds := fun _ => None |}
     var_get_sig [ARef (RVar TInt)] None.
 Proof.
+  split; [| intros n Hn; cbn in Hn; contradiction].
   split; [| split; [| split]].
   - split; [split; [| split; [| split]] |].
     + repeat constructor; cbn; discriminate.
@@ -1078,6 +1153,7 @@ Example pick_equivalent_least :
        sb_sizes := fun _ => None; sb_kinds := fun _ => None |}
     pick_sig [AValue (tr "a"); AValue (tr "b")] None.
 Proof.
+  split; [| intros n Hn; cbn in Hn; contradiction].
   split; [| split; [| split]].
   - split; [split; [| split; [| split]] |].
     + repeat constructor; cbn; discriminate.
@@ -1202,9 +1278,12 @@ Example fold_left_add_fixpoint defs :
   joint_least defs none_conform no_size prim_result fold_sigma fold_left_sig
     fold_args None "A" TInt.
 Proof.
-  exists (fun _ => TInt), (fun _ => TInt), O.
-  split; [| split; [vm_compute; discriminate | split; [| reflexivity]]].
+  (* No size variable in [+]'s result: only [A] is iterated. *)
+  exists (fun _ => TInt), (fun _ => 0%N). split; [| reflexivity].
+  exists (fun _ => TInt), (fun _ => 0%N), O.
+  split; [| split; [vm_compute; discriminate |]].
   - (* The start: the initial value's type is the only lower bound. *)
+    split; [| intros n Hn; cbn in Hn; contradiction].
     intros x Hx. cbn in Hx. destruct Hx as [<- | []].
     right. split; [exact fold_left_not_fixed |].
     exists [TInt]. split.
@@ -1220,7 +1299,8 @@ Proof.
       apply (join_spec defs none_conform (none_conform_sub defs)).
       vm_compute. reflexivity.
   - (* The step from [int]: [+]'s result is [int] again. *)
-    split; [| reflexivity].
+    split; [| split; intros; reflexivity].
+    split; [| intros n Hn; cbn in Hn; contradiction].
     intros x Hx. cbn in Hx. destruct Hx as [<- | []].
     right. split; [exact fold_left_not_fixed |].
     exists [TInt]. split.
@@ -1277,9 +1357,12 @@ Proof.
     - cbn in H. destruct H as [H | []]. discriminate.
     - cbn in H. contradiction.
     - vm_compute in H. discriminate. }
-  exists (fun _ => TNever), (fun _ => TNever), O.
-  split; [| split; [vm_compute; discriminate | split; [| reflexivity]]].
+  (* No size variable in [f]'s result: only [T] is iterated. *)
+  exists (fun _ => TNever), (fun _ => 0%N). split; [| reflexivity].
+  exists (fun _ => TNever), (fun _ => 0%N), O.
+  split; [| split; [vm_compute; discriminate |]].
   - (* The start: no value argument, so [never]. *)
+    split; [| intros n Hn; cbn in Hn; contradiction].
     intros x Hx. cbn in Hx. destruct Hx as [<- | []].
     right. split; [exact Hnf |].
     exists []. split; [| left; split; reflexivity].
@@ -1288,7 +1371,8 @@ Proof.
     destruct Hin as [Hin | []]. discriminate.
   - (* The step from [never]: [keep] at [(optional never)] returns
        [(optional never)]. *)
-    split; [| reflexivity].
+    split; [| split; intros; reflexivity].
+    split; [| intros n Hn; cbn in Hn; contradiction].
     intros x Hx. cbn in Hx. destruct Hx as [<- | []].
     right. split; [exact Hnf |].
     exists [TNever].
@@ -1448,6 +1532,7 @@ Proof.
   intros Ha Hb [-> | ->].
   (* The same proof for both members: no variable, and each argument
      below the member's type. *)
+  all: split; [| intros n Hn; cbn in Hn; contradiction].
   all: split; [| split; [| split]];
     [ split; [split; [| split; [| split]] |];
       [ cbn; constructor
@@ -1472,7 +1557,7 @@ Qed.
                  (sg_params s) args
             /\ rest_ok defs none_conform no_size sb (sg_rest s) ra.
 Proof.
-  intros Hs (fixed & Hsplit & Hch & ((_ & Hp & Hr & _) & _) & _).
+  intros Hs (fixed & Hsplit & Hch & (((_ & Hp & Hr & _) & _) & _) & _).
   destruct Hs as [<- | [<- | []]];
     [exists TInt; split; [now left |] | exists TUInt; split; [now right |]];
     exists fixed; auto.
