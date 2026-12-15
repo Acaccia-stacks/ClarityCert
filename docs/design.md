@@ -63,7 +63,8 @@ is therefore, on a contract the parser accepted:
    equivalent traits (2.3.2), the join is a defined operation, taken over
    a whole set at once, not the order-theoretic least upper bound.
 4. `Typing/Instantiation.v`: least instantiation, overload resolution for
-   calls and function references, the capped fold-accumulator fixpoint;
+   calls and function references, the capped fixpoint of the type
+   variables of function results, of which the fold accumulator is one;
    and, on definitions, the check that overloads do not overlap (2.6.2).
    Reference kinds are matched by kind (2.3.7): identical types for
    variables, maps and NFTs; for `(event T)`, a declared type that is a

@@ -4,9 +4,10 @@
     variables; reference arguments matched by kind, with identical types
     except for [(event T)], whose declared type may be a supertype
     (2.3.7); least instantiation, read through the join; the capped
-    fold-accumulator fixpoint, with the referenced definition fixed for
-    the whole fixpoint; and overload resolution for calls and for
-    function references (spec 2.6.2). Instances are what typing and
+    fixpoint of the type variables of function results, with the
+    referenced definitions fixed for the whole fixpoint; and overload
+    resolution for calls and for function references (spec 2.6.2).
+    Instances are what typing and
     compilation operate on; the definition graph is over names and is
     checked before any instance exists (2.4.3).
 
@@ -686,10 +687,10 @@ End RefExamples.
     A function argument's result is that of the least instantiation of
     the definition it names, for value arguments only
     ([least_value]); so the definitions come in two layers, as
-    instantiations do. A fold's accumulator gets a lower bound from the
-    function's result, which depends on the accumulator itself: its
-    least instantiation is a capped fixpoint instead ([fold_least],
-    below). *)
+    instantiations do. The lower bounds a function argument's result
+    gives depend on the instantiation itself, through the types the
+    definition is named at: the variables of function results are a
+    capped least fixpoint instead ([joint_least], below). *)
 
 Section Least.
   Variable defs : trait_defs.
@@ -764,65 +765,109 @@ Section Least.
          /\ least_value sb' g (map AValue fixed) ra' /\ inst_result g sb' rt
          /\ In (v, c) (positions r rt).
 
-  (** *** The fold fixpoint
+  (** *** The joint fixpoint
 
-      A type variable that occurs in a value or rest parameter and in
-      the result type of a function parameter, as the accumulator [A]
-      does in [fold-left], is a fold variable ([fold_var]). Its lower
-      bounds depend on it: the function's result at [A] is one. Its
-      least instantiation is the least type closed under both bounds, a
-      fixpoint, capped (2.6.2):
-      - [A0] is the join of its lower bounds from the value and rest
-        arguments, the initial value's type;
-      - a step takes [A(i)] to [A(i+1)], the join of [A(i)] and of the
-        lower bounds the function's result gives with [A := A(i)]
-        ([fold_step]);
-      - the fixpoint is reached when a step gives back its input; it
-        must be reached within the fixpoint step limit of 2.8
+      A type variable that occurs in the result type [R] of a function
+      parameter is a result variable ([result_vars]): the result of the
+      function argument's instance gives it lower bounds ([fun_lower]).
+      Those depend on the instantiation, since the definition is named
+      at [Q[σ]], [Q] the function parameter's parameter types, and [Q]
+      may mention result variables: the accumulator [A] of [fold-left]
+      is in its own [Q], and in [(f (function (T) T))] so is [T]. Every
+      type is then the join of the lower bounds it gives itself, as
+      [T := never] and [T := int] both are for [(f keep)] with [keep]
+      returning its argument, while the least instantiation (2.6.2) is
+      [never]. Two function parameters can feed each other the same
+      way, each result variable in the other's [Q].
+
+      So the result variables are computed together, as the least
+      fixpoint of a step, capped (2.6.2):
+      - at the start, each is the join of its lower bounds from the
+        value and rest arguments, [never] when it has none
+        ([joint_start]): for [fold-left]'s [A], the initial value's
+        type;
+      - a step takes each from its current type [A] to the join of [A]
+        and of the lower bounds the function arguments' results give
+        with every result variable at its current type ([joint_step]);
+      - the fixpoint is reached when a step gives back every type it is
+        given. It must be reached within the fixpoint step limit of 2.8
         ([fixpoint_step_limit]), or the candidate does not admit the
-        call ([fold_least]).
+        call ([joint_least]).
+      With one result variable that occurs in its function parameter's
+      [Q], this is the iteration 2.6.2 states for a fold. A result
+      variable that no [Q] mentions, as [U] in [map], takes the join of
+      its lower bounds at the first step, and the second gives it back.
+      A result variable that an argument or a reference fixes
+      ([type_fixed]) keeps its fixed type throughout.
+
       The definition a function argument names is fixed for the whole
       fixpoint: it is part of the arguments, [AFunction g], and
       overload resolution tries each definition with its own fixpoint
       (2.6.2). *)
 
-  Definition fold_var (s : signature) (x : string) : Prop :=
-    (exists t, (In (PValue t) (sg_params s) \/ sg_rest s = Some t)
-               /\ In (VType x) (ty_vars t))
-    /\ (exists qs r, In (PReference (RFunction qs r)) (sg_params s)
-                     /\ In (VType x) (ty_vars r)).
+  (** The type variables of the result types of the function parameters
+      of [s]. *)
+  Definition result_vars (s : signature) : list string :=
+    flat_map (fun q => match q with
+                       | PReference (RFunction _ r) =>
+                           flat_map (fun v => match v with VType x => [x] | _ => [] end)
+                             (ty_vars r)
+                       | _ => []
+                       end) (sg_params s).
 
-  (** [σ] with [x] at [t]. *)
-  Definition update_type (sb : subst) (x : string) (t : ty) : subst :=
-    {| sb_types := fun y => if String.eqb y x then Some t else sb_types sb y;
+  (** [σ] with the result variables of [s] at the types [g] gives. *)
+  Definition with_results (sb : subst) (s : signature) (g : string -> ty) : subst :=
+    {| sb_types := fun y => if existsb (String.eqb y) (result_vars s) then Some (g y)
+                            else sb_types sb y;
        sb_sizes := sb_sizes sb; sb_kinds := sb_kinds sb |}.
 
-  Definition fold_step (sb : subst) (s : signature) (args : list arg) (x : string)
-      (a a' : ty) : Prop :=
-    join_of (fun u => u = a \/ fun_lower (update_type sb x a) s args (VType x) (CTy u)) a'.
+  (** The start: each result variable at the join of its lower bounds
+      from the value and rest arguments, or at its fixed type. *)
+  Definition joint_start (sb : subst) (s : signature) (args : list arg)
+      (ra : option rest_args) (g : string -> ty) : Prop :=
+    forall x, In x (result_vars s) ->
+      (type_fixed s x /\ sb_types sb x = Some (g x))
+      \/ (~ type_fixed s x
+          /\ join_of (fun u => value_lower s args ra (VType x) (CTy u)) (g x)).
 
-  (** From [a], [n] steps that each change the type, then one that does
-      not, ending at [t]. *)
-  Fixpoint fold_chain (step : ty -> ty -> Prop) (n : nat) (a t : ty) : Prop :=
+  (** One step, from the types [g] to the types [g']: each result
+      variable at the join of its type in [g] and of the lower bounds
+      the function arguments' results give under [g], or at its fixed
+      type. *)
+  Definition joint_step (sb : subst) (s : signature) (args : list arg)
+      (g g' : string -> ty) : Prop :=
+    forall x, In x (result_vars s) ->
+      (type_fixed s x /\ g' x = g x)
+      \/ (~ type_fixed s x
+          /\ join_of (fun u => u = g x
+                               \/ fun_lower (with_results sb s g) s args (VType x) (CTy u))
+               (g' x)).
+
+  (** From [g], [n] steps, then one that gives back the types of [xs] it
+      is given, ending at [h]. *)
+  Fixpoint joint_chain (step : (string -> ty) -> (string -> ty) -> Prop) (xs : list string)
+      (n : nat) (g h : string -> ty) : Prop :=
     match n with
-    | O => step a a /\ t = a
-    | S n' => exists a', step a a' /\ fold_chain step n' a' t
+    | O => step g g /\ forall x, In x xs -> h x = g x
+    | S n' => exists g', step g g' /\ joint_chain step xs n' g' h
     end.
 
-  Definition fold_least (sb : subst) (s : signature) (args : list arg)
+  (** [t] is the type of the result variable [x] at the fixpoint,
+      reached within the step limit. *)
+  Definition joint_least (sb : subst) (s : signature) (args : list arg)
       (ra : option rest_args) (x : string) (t : ty) : Prop :=
-    exists a0 n, join_of (fun u => value_lower s args ra (VType x) (CTy u)) a0
-                 /\ (N.of_nat (S n) <= fixpoint_step_limit)%N
-                 /\ fold_chain (fold_step sb s args x) n a0 t.
+    exists g0 h n, joint_start sb s args ra g0
+                   /\ (N.of_nat (S n) <= fixpoint_step_limit)%N
+                   /\ joint_chain (joint_step sb s args) (result_vars s) n g0 h
+                   /\ h x = t.
 
   Definition least (sb : subst) (s : signature) (args : list arg)
       (ra : option rest_args) : Prop :=
     least_with (fun sb' => is_instantiation defs conforms serialized_size inst_result sb' s args ra)
       (fun x t =>
-         (fold_var s x /\ fold_least sb s args ra x t)
-         \/ (~ fold_var s x
-             /\ join_of (fun u => value_lower s args ra (VType x) (CTy u)
-                                  \/ fun_lower sb s args (VType x) (CTy u)) t))
+         (In x (result_vars s) /\ joint_least sb s args ra x t)
+         \/ (~ In x (result_vars s)
+             /\ join_of (fun u => value_lower s args ra (VType x) (CTy u)) t))
       (fun v k => value_lower s args ra (VKind v) (CKind k)
                   \/ fun_lower sb s args (VKind v) (CKind k))
       s sb.
@@ -1012,20 +1057,17 @@ Proof.
     assert (x = "T") as -> by (repeat (destruct Hx as [Hx | Hx]; [now injection Hx |]);
                                 contradiction).
     exists TPrincipal. split; [reflexivity |].
-    (* Not a fold variable: [pick] has no function parameter. *)
-    right. split.
-    { intros [_ (qs & r & Hin & _)]. cbn in Hin.
-      destruct Hin as [Hin | [Hin | []]]; discriminate. }
+    (* Not a result variable: [pick] has no function parameter. *)
+    right. split; [cbn; tauto |].
     exists [tr "a"; tr "b"]. split.
     + (* The lower bounds are the two argument types. *)
       intros u. split.
-      * intros [<- | [<- | []]]; left; left.
+      * intros [<- | [<- | []]]; left.
         -- exists (SgVar "T"), (tr "a"). split; [now left | now left].
         -- exists (SgVar "T"), (tr "b"). split; [right; now left | now left].
-      * intros [[(t & a & Hin & Hpos) | []] | (qs & r & g & Hin & _)].
-        -- destruct Hin as [Hin | [Hin | []]]; injection Hin as <- <-;
-             destruct Hpos as [Hpos | []]; injection Hpos as <-; [now left | right; now left].
-        -- destruct Hin as [Hin | [Hin | []]]; discriminate.
+      * intros [(t & a & Hin & Hpos) | []].
+        destruct Hin as [Hin | [Hin | []]]; injection Hin as <- <-;
+          destruct Hpos as [Hpos | []]; injection Hpos as <-; [now left | right; now left].
     + right. split; [discriminate |].
       apply (join_spec ab_defs none_conform (none_conform_sub ab_defs)).
       vm_compute. reflexivity.
@@ -1059,24 +1101,32 @@ Proof. split; [reflexivity | now left]. Qed.
      sb_sizes := only_size [("N", 3%N)];
      sb_kinds := fun s => if String.eqb s "S" then Some (KList TInt) else None |}.
 
-(** In [fold-left], [A] occurs in the initial value's parameter and in
-    the function's result: a fold variable. *)
-Example fold_left_accumulator : fold_var fold_left_sig "A".
+(** In [fold-left], [A] is the one result variable: it occurs in the
+    function's result. *)
+Example fold_left_accumulator : result_vars fold_left_sig = ["A"].
+Proof. reflexivity. Qed.
+
+(** Neither an argument nor a reference fixes [A]. *)
+#[local] Lemma fold_left_not_fixed : ~ type_fixed fold_left_sig "A".
 Proof.
-  split.
-  - exists (SgVar "A"). split; [left; right; now left | now left].
-  - exists [SgVar "A"; SgElem "S"], (SgVar "A"). split; [now left | now left].
+  intros [H | [H | H]].
+  - cbn in H. repeat (destruct H as [H | H]; [discriminate |]). contradiction.
+  - cbn in H. contradiction.
+  - vm_compute in H. discriminate.
 Qed.
 
-(** [(fold-left + 0 xs)] with [xs : (list 3 int)]: [A0] is [int], the
-    initial value's type; [+] at [int] returns [int], so the first step
-    gives back [int], and the fixpoint is reached in one step. *)
+(** [(fold-left + 0 xs)] with [xs : (list 3 int)]: [A] starts at [int],
+    the initial value's type; [+] at [int] returns [int], so the first
+    step gives back [int], and the fixpoint is reached in one step. *)
 Example fold_left_add_fixpoint defs :
-  fold_least defs none_conform no_size prim_result fold_sigma fold_left_sig
+  joint_least defs none_conform no_size prim_result fold_sigma fold_left_sig
     fold_args None "A" TInt.
 Proof.
-  exists TInt, O. split; [| split; [vm_compute; discriminate |]].
-  - (* [A0]: the initial value's type is the only lower bound. *)
+  exists (fun _ => TInt), (fun _ => TInt), O.
+  split; [| split; [vm_compute; discriminate | split; [| reflexivity]]].
+  - (* The start: the initial value's type is the only lower bound. *)
+    intros x Hx. cbn in Hx. destruct Hx as [<- | []].
+    right. split; [exact fold_left_not_fixed |].
     exists [TInt]. split.
     + intros u. split.
       * intros [<- | []]. left. exists (SgVar "A"), TInt.
@@ -1091,6 +1141,8 @@ Proof.
       vm_compute. reflexivity.
   - (* The step from [int]: [+]'s result is [int] again. *)
     split; [| reflexivity].
+    intros x Hx. cbn in Hx. destruct Hx as [<- | []].
+    right. split; [exact fold_left_not_fixed |].
     exists [TInt]. split.
     + intros u. split.
       * intros [<- | []]. now left.

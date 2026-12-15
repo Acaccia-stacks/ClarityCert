@@ -3,7 +3,8 @@
     Functions that compute what [Typing.Instantiation] states as
     relations, each proved equivalent to its relation (spec 2.6.2): the
     lower bounds of the variables of a candidate, the least
-    instantiation, the fold fixpoint, and overload resolution. These are
+    instantiation, the fixpoint of the variables of function results,
+    and overload resolution. These are
     what a checker runs. *)
 
 From ClarityCert Require Import
