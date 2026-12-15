@@ -3143,6 +3143,100 @@ Proof.
   apply String.eqb_eq in Hxy as <-. eauto.
 Qed.
 
+(** *** Below a type of a shape
+
+    Below a type of a shape other than the principal-like ones, a type
+    other than [never] has that shape, with smaller bounds and
+    components below. *)
+
+Lemma w_below_buff (m : N) (r : ty) :
+  is_never r = false -> subwb r (TBuff (SLit m)) = true ->
+  exists j, r = TBuff (SLit j) /\ (j <= m)%N.
+Proof.
+  intros Hn H. destruct r; try discriminate Hn;
+    repeat match goal with s : size |- _ => destruct s end;
+    cbn [subwb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as ->. exists m. split; [reflexivity | lia].
+  - eexists. split; [reflexivity | now apply N.leb_le].
+Qed.
+
+Lemma w_below_ascii (m : N) (r : ty) :
+  is_never r = false -> subwb r (TAscii (SLit m)) = true ->
+  exists j, r = TAscii (SLit j) /\ (j <= m)%N.
+Proof.
+  intros Hn H. destruct r; try discriminate Hn;
+    repeat match goal with s : size |- _ => destruct s end;
+    cbn [subwb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as ->. exists m. split; [reflexivity | lia].
+  - eexists. split; [reflexivity | now apply N.leb_le].
+Qed.
+
+Lemma w_below_utf8 (m : N) (r : ty) :
+  is_never r = false -> subwb r (TUtf8 (SLit m)) = true ->
+  exists j, r = TUtf8 (SLit j) /\ (j <= m)%N.
+Proof.
+  intros Hn H. destruct r; try discriminate Hn;
+    repeat match goal with s : size |- _ => destruct s end;
+    cbn [subwb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as ->. exists m. split; [reflexivity | lia].
+  - eexists. split; [reflexivity | now apply N.leb_le].
+Qed.
+
+Lemma w_below_list (m : N) (E r : ty) :
+  is_never r = false -> subwb r (TList (SLit m) E) = true ->
+  exists j e, r = TList (SLit j) e /\ (j <= m)%N /\ subwb e E = true.
+Proof.
+  intros Hn H. destruct r; try discriminate Hn;
+    repeat match goal with s : size |- _ => destruct s end;
+    cbn [subwb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as -> ->.
+    exists m, E. split; [reflexivity | split; [lia | apply subwb_refl]].
+  - apply andb_prop in H as [Hn' H]. eexists _, _.
+    split; [reflexivity | split; [now apply N.leb_le | exact H]].
+Qed.
+
+Lemma w_below_optional (E r : ty) :
+  is_never r = false -> subwb r (TOptional E) = true ->
+  exists e, r = TOptional e /\ subwb e E = true.
+Proof.
+  intros Hn H. destruct r; try discriminate Hn;
+    repeat match goal with s : size |- _ => destruct s end;
+    cbn [subwb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as ->. exists E. split; [reflexivity | apply subwb_refl].
+  - eauto.
+Qed.
+
+Lemma w_below_response (E1 E2 r : ty) :
+  is_never r = false -> subwb r (TResponse E1 E2) = true ->
+  exists e1 e2, r = TResponse e1 e2 /\ subwb e1 E1 = true /\ subwb e2 E2 = true.
+Proof.
+  intros Hn H. destruct r; try discriminate Hn;
+    repeat match goal with s : size |- _ => destruct s end;
+    cbn [subwb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as -> ->.
+    exists E1, E2. split; [reflexivity | split; apply subwb_refl].
+  - apply andb_prop in H as [H1 H2]. eauto.
+Qed.
+
+Lemma w_below_tuple (Us : list (string * ty)) (r : ty) :
+  is_never r = false -> subwb r (TTuple Us) = true ->
+  exists gs, r = TTuple gs /\ fields_forall2b subwb gs Us = true.
+Proof.
+  intros Hn H. destruct r; try discriminate Hn;
+    repeat match goal with s : size |- _ => destruct s end;
+    cbn [subwb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as ->.
+    exists Us. split; [reflexivity | apply fields_forall2b_refl, subwb_refl].
+  - eauto.
+Qed.
+
 (** *** The join is least *)
 
 Theorem join_least_w defs conforms (ts : list ty) (t : ty) :

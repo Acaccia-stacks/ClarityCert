@@ -17,6 +17,7 @@ theories/Typing/Elaborate.v
 theories/Typing/Subtyping.v
 theories/Typing/Instantiation.v
 theories/Typing/InstantiationDecide.v
+theories/Typing/LeastFixpoint.v
 theories/Typing/Macros.v
 theories/Typing/Typing.v
 theories/Typing/StaticChecks.v
