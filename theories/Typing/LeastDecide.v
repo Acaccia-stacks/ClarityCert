@@ -1135,34 +1135,51 @@ End JointCompute.
     whose result variables are not yet computed, and so has the
     fixpoint of its own. *)
 
-(** [σ1] and [σ2] agree on every variable except the result variables
-    and size variables of function results that nothing fixes. *)
+(** A size variable of a function result is a variable of the
+    signature. *)
+Lemma size_result_var_var (s : signature) (n : string) :
+  In n (size_result_vars s) -> In (VSize n) (fixed_vars s ++ used_vars s).
+Proof.
+  unfold size_result_vars. rewrite in_flat_map. intros (q & Hq & Hn).
+  destruct q as [| [? | ? ? | | ? | ? | ps r] | |]; cbn in Hn; try contradiction.
+  rewrite in_flat_map in Hn. destruct Hn as (v & Hv & Hn).
+  destruct v; cbn in Hn; try contradiction. destruct Hn as [<- | []].
+  apply (param_ty_var s r); [| exact Hv].
+  apply (function_param_tys s ps r r Hq). apply in_app_iff. right. now left.
+Qed.
+
+(** [σ1] and [σ2] agree on every variable of [s] except the result
+    variables and size variables of function results that nothing
+    fixes. *)
 Definition agree_off (s : signature) (sb1 sb2 : subst) : Prop :=
-  (forall x, ~ (In x (result_vars s) /\ ~ type_fixed s x) -> sb_types sb1 x = sb_types sb2 x)
-  /\ (forall n, ~ (In n (size_result_vars s) /\ ~ size_fixed s n) ->
+  (forall x, In (VType x) (fixed_vars s ++ used_vars s) ->
+             ~ (In x (result_vars s) /\ ~ type_fixed s x) -> sb_types sb1 x = sb_types sb2 x)
+  /\ (forall n, In (VSize n) (fixed_vars s ++ used_vars s) ->
+                ~ (In n (size_result_vars s) /\ ~ size_fixed s n) ->
                 sb_sizes sb1 n = sb_sizes sb2 n)
-  /\ (forall v, sb_kinds sb1 v = sb_kinds sb2 v).
+  /\ (forall v, In (VKind v) (fixed_vars s ++ used_vars s) -> sb_kinds sb1 v = sb_kinds sb2 v).
 
 Lemma agree_off_sym (s : signature) (sb1 sb2 : subst) : agree_off s sb1 sb2 -> agree_off s sb2 sb1.
 Proof.
   intros (Ht & Hz & Hk). split; [| split]; intros; symmetry; auto.
 Qed.
 
-(** With the same result values, they give every variable the same
-    value. *)
+(** With the same result values, they give every variable of [s] the
+    same value. *)
 Lemma with_results_off (s : signature) (sb1 sb2 : subst) g z :
-  agree_off s sb1 sb2 -> forall vs, same_on (with_results sb1 s g z) (with_results sb2 s g z) vs.
+  agree_off s sb1 sb2 ->
+  same_on (with_results sb1 s g z) (with_results sb2 s g z) (fixed_vars s ++ used_vars s).
 Proof.
-  intros (Ht & Hz & Hk) vs v _. destruct v as [y | n | k]; cbn [with_results sb_types sb_sizes sb_kinds].
-  - destruct (existsb (String.eqb y) (result_vars s)) eqn:E; [reflexivity |]. apply Ht.
+  intros (Ht & Hz & Hk) v Hv. destruct v as [y | n | k]; cbn [with_results sb_types sb_sizes sb_kinds].
+  - destruct (existsb (String.eqb y) (result_vars s)) eqn:E; [reflexivity |]. apply Ht; [exact Hv |].
     intros [Hy _]. assert (existsb (String.eqb y) (result_vars s) = true)
       by (apply existsb_exists; exists y; split; [exact Hy | apply String.eqb_refl]).
     congruence.
-  - destruct (existsb (String.eqb n) (size_result_vars s)) eqn:E; [reflexivity |]. apply Hz.
+  - destruct (existsb (String.eqb n) (size_result_vars s)) eqn:E; [reflexivity |]. apply Hz; [exact Hv |].
     intros [Hn _]. assert (existsb (String.eqb n) (size_result_vars s) = true)
       by (apply existsb_exists; exists n; split; [exact Hn | apply String.eqb_refl]).
     congruence.
-  - apply Hk.
+  - apply Hk, Hv.
 Qed.
 
 (** The join of types depends only on which bounds there are. *)
@@ -1197,14 +1214,16 @@ Section JointOff.
   Local Abbreviation flower := (fun_lower defs conforms serialized_size inst_result).
 
   (** A function argument's bounds read [σ] only through the types the
-      definition is named at. *)
+      definition is named at, whose variables are variables of [s]. *)
   Lemma fun_lower_same (sb1 sb2 : subst) (s : signature) (args : list arg) (v : sig_var) (c : comp) :
-    (forall vs, same_on sb1 sb2 vs) -> flower sb1 s args v c -> flower sb2 s args v c.
+    same_on sb1 sb2 (fixed_vars s ++ used_vars s) -> flower sb1 s args v c -> flower sb2 s args v c.
   Proof.
     intros Hs (qs & r & g & Hin & qs' & fixed & ra' & sb' & rt & Eq & Hrest).
     exists qs, r, g. split; [exact Hin |]. exists qs', fixed, ra', sb', rt. split; [| exact Hrest].
     rewrite <- (apply_tys_same serialized_size sb1 sb2 qs); [exact Eq |].
-    apply Forall_forall. intros q _. apply Hs.
+    apply Forall_forall. intros q Hq w Hw. apply Hs.
+    apply (param_ty_var s q w); [| exact Hw].
+    apply (function_param_tys s qs r q (in_combine_l _ _ _ _ Hin)). apply in_app_iff. now left.
   Qed.
 
   Lemma joint_step_off (sb1 sb2 : subst) (s : signature) (args : list arg) g z g' z' :
@@ -1236,9 +1255,11 @@ Section JointOff.
     exists g0, z0, n. split; [split | split; [exact Hcap |]].
     - (* A fixed result variable starts at its value, the same in both. *)
       intros x Hx. destruct (Hst x Hx) as [[Hf E] | H]; [left | now right].
-      split; [exact Hf |]. rewrite <- E. symmetry. apply Ht. intros [_ Hn]. contradiction.
+      split; [exact Hf |]. rewrite <- E. symmetry.
+      apply Ht; [exact (result_var_var s x Hx) |]. intros [_ Hn]. contradiction.
     - intros n' Hn. destruct (Hsz n' Hn) as [[Hf E] | H]; [left | now right].
-      split; [exact Hf |]. rewrite <- E. symmetry. apply Hz. intros [_ Hnf]. contradiction.
+      split; [exact Hf |]. rewrite <- E. symmetry.
+      apply Hz; [exact (size_result_var_var s n' Hn) |]. intros [_ Hnf]. contradiction.
     - exact (joint_chain_impl _ _ _ _ n _ _ _ _
                (fun g z g' z' => joint_step_off sb1 sb2 s args g z g' z' Hoff) Hc).
   Qed.
@@ -1817,7 +1838,7 @@ Definition with_joint (c0 : subst) (s : signature) (h : string -> ty) (hz : stri
 (** It differs from [σ] only on those. *)
 Lemma with_joint_off (c0 : subst) (s : signature) h hz : agree_off s c0 (with_joint c0 s h hz).
 Proof.
-  split; [| split]; [intros x Hx | intros n Hn | reflexivity]; cbn [with_joint sb_types sb_sizes].
+  split; [| split]; [intros x _ Hx | intros n _ Hn | reflexivity]; cbn [with_joint sb_types sb_sizes].
   - destruct (type_fixedb s x) eqn:Ef; [reflexivity |].
     destruct (existsb (String.eqb x) (result_vars s)) eqn:Er; [| reflexivity].
     exfalso. apply Hx. split; [now apply existsb_eqb_In |].
@@ -2009,6 +2030,378 @@ Section LeastCompute.
   Qed.
 End LeastCompute.
 
+(** ** The computed instantiation is complete
+
+    When a least instantiation [σ] exists, [leastb] finds one that
+    agrees with it on the variables of the signature ([leastb_complete]):
+    - a fixed variable has its fixed value in both ([fixed_type_spec],
+      [fixed_size_spec]);
+    - a type variable the fixpoint does not compute is the join of its
+      value lower bounds in both, and a kind variable the kind join of
+      them;
+    - a size variable the fixpoint does not compute and nothing fixes is
+      the largest of its value lower bounds in [σ] too: lowered to it,
+      [σ] is still an instantiation ([lower_sizes_inst]), and [σ] gives
+      it the smallest size of any instantiation;
+    - so the substitution the fixpoint is computed under agrees with [σ]
+      off what it computes, and has the same fixpoints
+      ([joint_fix_off]). [σ] gives a result variable that nothing fixes
+      the type of a fixpoint, and [jointb] finds one that agrees with
+      every fixpoint ([jointb_complete]). When every result variable
+      and every size variable of a function result is fixed, the
+      relation reads no fixpoint, but one exists, in one step
+      ([joint_fix_all_fixed]);
+    - the candidate agrees with [σ] on the variables of the signature,
+      which are all an instantiation reads ([inst_same]), so it passes
+      [check_inst].
+    With soundness, a candidate admits a call exactly when [leastb]
+    finds an instantiation ([admits_leastb]). *)
+
+(** A size parameter's variable, and a size condition's, are variables of
+    the signature. *)
+Lemma size_param_var (s : signature) (n : string) :
+  In (PSize n) (sg_params s) -> In (VSize n) (fixed_vars s ++ used_vars s).
+Proof.
+  intros H. apply in_app_iff. left. unfold fixed_vars. apply in_app_iff. right.
+  apply in_flat_map. exists (PSize n). split; [exact H | now left].
+Qed.
+
+Lemma size_cond_var (s : signature) (n : string) (b : N) :
+  In (CSizeAtMost n b) (sg_conds s) -> In (VSize n) (fixed_vars s ++ used_vars s).
+Proof.
+  intros H. apply in_app_iff. right. unfold used_vars. apply in_app_iff. right.
+  apply in_flat_map. exists (CSizeAtMost n b). split; [exact H | now left].
+Qed.
+
+Lemma same_on_sym (sb1 sb2 : subst) (vs : list sig_var) : same_on sb1 sb2 vs -> same_on sb2 sb1 vs.
+Proof. intros H v Hv. specialize (H v Hv). destruct v; symmetry; exact H. Qed.
+
+Section InstSame.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable inst_result : signature -> subst -> ty -> Prop.
+
+  Local Abbreviation app sb t := (apply_ty serialized_size sb None t).
+
+  (** An instantiation reads only the variables of the signature. *)
+  Theorem inst_same (sb1 sb2 : subst) (s : signature) (args : list arg) (ra : option rest_args) :
+    same_on sb1 sb2 (fixed_vars s ++ used_vars s) ->
+    is_instantiation defs conforms serialized_size inst_result sb1 s args ra ->
+    is_instantiation defs conforms serialized_size inst_result sb2 s args ra.
+  Proof.
+    intros Hsame ((Has & Hpk & Hr & Hc) & Hev). rewrite Forall_forall in Has, Hc.
+    assert (Happ : forall t, In t (param_tys s) -> app sb2 t = app sb1 t).
+    { intros t Ht. apply apply_same. intros v Hv.
+      pose proof (Hsame v (param_ty_var s t v Ht Hv)) as E. destruct v; symmetry; exact E. }
+    split; [split; [| split; [| split]] |].
+    - (* Every variable is assigned. *)
+      apply Forall_forall. intros v Hv. specialize (Has v Hv). pose proof (Hsame v Hv) as E.
+      destruct v; cbn [assigned] in Has |- *; rewrite <- E; exact Has.
+    - (* Each parameter and its argument. *)
+      apply (Forall2_combine_impl _ _ _ _ Hpk). intros p a Hin [Hpa | Hpa].
+      + left. inversion Hpa as [t a' u Hu Hsub | n k Hk | x u Hu]; subst.
+        * econstructor; [| exact Hsub].
+          rewrite (Happ t (value_param_ty s t (in_combine_l _ _ _ _ Hin))). exact Hu.
+        * apply PO_size. pose proof (Hsame _ (size_param_var s n (in_combine_l _ _ _ _ Hin))) as E.
+          cbn in E. rewrite <- E. exact Hk.
+        * apply PO_type. pose proof (Hsame _ (type_param_var s x (in_combine_l _ _ _ _ Hin))) as E.
+          cbn in E. rewrite <- E. exact Hu.
+      + right. pose proof (in_combine_l _ _ _ _ Hin) as Hp.
+        destruct p as [t | rk | n | x]; cbn [ref_ok] in Hpa; try contradiction.
+        assert (Hrk : forall t, In t (ref_kind_tys rk) -> app sb2 t = app sb1 t)
+          by (intros t Ht; exact (Happ t (ref_param_ty s rk t Hp Ht))).
+        destruct rk as [t | tk tv | | t | t | qs r];
+          destruct a as [| | | rb | g]; cbn [ref_ok] in Hpa |- *; try contradiction;
+          try (destruct rb; cbn [ref_ok] in Hpa |- *; try contradiction);
+          try exact I.
+        * rewrite (Hrk t (or_introl eq_refl)). exact Hpa.
+        * destruct Hpa as [Hk Hv].
+          rewrite (Hrk tk (or_introl eq_refl)), (Hrk tv (or_intror (or_introl eq_refl))).
+          split; assumption.
+        * rewrite (Hrk t (or_introl eq_refl)). exact Hpa.
+        * destruct Hpa as (u & Hu & Hud). exists u. rewrite (Hrk t (or_introl eq_refl)).
+          split; assumption.
+        * destruct Hpa as (qs' & r' & fixed & ra' & sb' & rt & Eq & Er & Hrest).
+          assert (Eqs : apply_tys serialized_size sb2 qs = apply_tys serialized_size sb1 qs).
+          { apply apply_tys_same. apply Forall_forall. intros q Hq v Hv.
+            assert (HqP : In q (param_tys s))
+              by (apply (ref_param_ty s (RFunction qs r) q Hp); apply in_app_iff; now left).
+            pose proof (Hsame v (param_ty_var s q v HqP Hv)) as E. destruct v; symmetry; exact E. }
+          exists qs', r', fixed, ra', sb', rt.
+          assert (Hr' : In r (ref_kind_tys (RFunction qs r)))
+            by (apply in_app_iff; right; now left).
+          rewrite Eqs, (Hrk r Hr').
+          split; [exact Eq | split; [exact Er | exact Hrest]].
+    - (* The rest arguments, or the spread. *)
+      destruct (sg_rest s) as [t |] eqn:Er; [| exact Hr].
+      pose proof (rest_param_ty s t Er) as HtP.
+      destruct ra as [[ts | l] |]; cbn [rest_ok] in Hr |- *; try contradiction;
+        rewrite (Happ t HtP); exact Hr.
+    - (* The conditions. *)
+      apply Forall_forall. intros c Hcin. specialize (Hc c Hcin).
+      destruct c as [x | n b]; cbn [cond_ok] in Hc |- *;
+        [pose proof (Hsame _ (storable_cond_var s x Hcin)) as E
+        | pose proof (Hsame _ (size_cond_var s n b Hcin)) as E];
+        cbn in E; rewrite <- E; exact Hc.
+    - (* The variables of event references only. *)
+      unfold events_ok in Hev |- *. apply (Forall2_combine_impl _ _ _ _ Hev). intros p a Hin H.
+      destruct p as [| [] | |]; try exact I; destruct a as [| | | [] |]; try exact I.
+      rewrite Forall_forall in H |- *. intros [v c] Hvc Hev'. specialize (H _ Hvc Hev').
+      cbn [fst snd] in H, Hev' |- *.
+      assert (Hv : In v (fixed_vars s ++ used_vars s)).
+      { apply (param_ty_var s t v); [| exact (positions_vars t _ v c Hvc)].
+        exact (ref_param_ty s (REvent t) t (in_combine_l _ _ _ _ Hin) (or_introl eq_refl)). }
+      pose proof (Hsame v Hv) as E.
+      destruct v, c; cbn [sigma_has] in H |- *; try contradiction; cbn in E; rewrite <- E; exact H.
+  Qed.
+
+  (** When every result variable and every size variable of a function
+      result is fixed, and [σ] gives them their values, the fixpoint is
+      reached at once: the start, which one step gives back. *)
+  Lemma joint_fix_all_fixed (sb : subst) (s : signature) (args : list arg) (ra : option rest_args) :
+    (forall x, In x (result_vars s) -> type_fixed s x /\ exists u, sb_types sb x = Some u) ->
+    (forall n, In n (size_result_vars s) -> size_fixed s n /\ exists k, sb_sizes sb n = Some k) ->
+    exists h hz, joint_fix defs conforms serialized_size inst_result sb s args ra h hz.
+  Proof.
+    intros Ht Hz.
+    set (g0 := fun y => match sb_types sb y with Some u => u | None => TNever end).
+    set (z0 := fun n => match sb_sizes sb n with Some k => k | None => 0%N end).
+    exists g0, z0, g0, z0, O. split; [split | split; [unfold fixpoint_step_limit; lia |]].
+    - intros x Hx. left. destruct (Ht x Hx) as (Hf & u & U). split; [exact Hf |].
+      subst g0. cbv beta. now rewrite U.
+    - intros n Hn. left. destruct (Hz n Hn) as (Hf & k & K). split; [exact Hf |].
+      subst z0. cbv beta. now rewrite K.
+    - cbn [joint_chain]. split; [split | split; reflexivity].
+      + intros x Hx. left. split; [exact (proj1 (Ht x Hx)) | reflexivity].
+      + intros n Hn. left. split; [exact (proj1 (Hz n Hn)) | reflexivity].
+  Qed.
+End InstSame.
+
+Section LeastComplete.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable inst_result : signature -> subst -> ty -> Prop.
+  Variable inst_resultb : signature -> subst -> option ty.
+
+  (** The hypotheses of [fun_comps_spec], [joint_fix_below] and
+      [lower_sizes_inst]: [conforms] is a parameter, which the host
+      provides ([Host.Abi]); [inst_resultb] computes [inst_result], and
+      an instance's result depends only on the definition's variables,
+      grows with its substitution, and exists, [≤s]-below, under a
+      substitution [≤s]-below: properties of result type inference
+      (2.6.4), which typing provides. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+  Hypothesis inst_result_spec : forall g sb rt,
+    inst_result g sb rt <-> inst_resultb g sb = Some rt.
+  Hypothesis inst_result_local : forall g sb1 sb2,
+    same_on sb1 sb2 (fixed_vars g ++ used_vars g) -> inst_resultb g sb1 = inst_resultb g sb2.
+  Hypothesis inst_result_mono : forall g sb1 sb2 r1 r2,
+    vars_below sb1 sb2 (fixed_vars g ++ used_vars g) ->
+    inst_result g sb1 r1 -> inst_result g sb2 r2 -> subwb r1 r2 = true.
+  Hypothesis inst_result_s : forall g sb1 sb2 r2,
+    (forall v, In v (fixed_vars g ++ used_vars g) -> var_below_s sb1 sb2 v) ->
+    inst_result g sb2 r2 -> exists r1, inst_result g sb1 r1 /\ subsb r1 r2 = true.
+
+  Theorem leastb_complete (s : signature) (args : list arg) (ra : option rest_args) (sb : subst) :
+    simple_params s = true -> no_kind_in_refs s = true ->
+    (forall g, In (AFunction g) args -> simple_params g = true /\ no_elem_values g = true) ->
+    least defs conforms serialized_size inst_result sb s args ra ->
+    exists c, leastb defs conforms serialized_size inst_resultb s args ra = Some c
+              /\ same_on c sb (fixed_vars s ++ used_vars s).
+  Proof.
+    intros Hs Hk Hfs Hl. pose proof Hl as ((Hinst & Htypes & Hsizes & Hkinds) & Hzres).
+    pose proof Hinst as ((Has & _) & _). rewrite Forall_forall in Has.
+    assert (Hfs1 : forall g, In (AFunction g) args -> simple_params g = true)
+      by (intros g Hg; exact (proj1 (Hfs g Hg))).
+    (* A size the fixpoint does not compute and nothing fixes: [σ] gives
+       it the largest of its value lower bounds, since lowered to those
+       [σ] is still an instantiation. *)
+    assert (Hsz : forall n, In (VSize n) (fixed_vars s ++ used_vars s) -> ~ size_fixed s n ->
+                            ~ In n (size_result_vars s) ->
+                            sb_sizes sb n = Some (max_bound (sizes_at n (value_comps s args ra)))).
+    { intros n Hn Hnf Hnr.
+      set (z := fun m => max_bound (sizes_at m (value_comps s args ra))).
+      set (L := fun m => existsb (sig_var_eqb (VSize m)) (fixed_vars s ++ used_vars s)
+                         && negb (size_fixedb s m)
+                         && negb (existsb (String.eqb m) (size_result_vars s))).
+      assert (HL : forall m, L m = true ->
+                     ~ size_fixed s m /\ ~ In m (size_result_vars s)
+                     /\ (exists k, sb_sizes sb m = Some k /\ (z m <= k)%N)
+                     /\ forall j, value_lower s args ra (VSize m) (CSize j) -> (j <= z m)%N).
+      { intros m Lm. subst L. cbv beta in Lm.
+        apply andb_true_iff in Lm as [Lm Lr]. apply andb_true_iff in Lm as [Lv Lf].
+        apply negb_true_iff in Lf, Lr.
+        apply existsb_exists in Lv as (w & Hw & Ew). apply sig_var_eqb_iff in Ew as <-.
+        split; [intros H; apply size_fixedb_spec in H; congruence |].
+        split; [intros H; apply existsb_eqb_In in H; congruence |].
+        pose proof (Has _ Hw) as Am. cbn [assigned] in Am.
+        destruct (sb_sizes sb m) as [km |] eqn:Km; [| now destruct Am].
+        split.
+        - exists km. split; [reflexivity |]. subst z. cbv beta.
+          destruct (max_bound_cases (sizes_at m (value_comps s args ra))) as [-> | Hin]; [lia |].
+          apply sizes_at_spec, value_comps_spec in Hin.
+          destruct (value_lower_inst defs conforms serialized_size inst_result conforms_sub_trait
+                      sb s args ra Hinst _ _ Hin) as (k' & K' & Hle).
+          rewrite Km in K'. injection K' as <-. exact Hle.
+        - intros j Hj. subst z. cbv beta. apply max_bound_ge, sizes_at_spec, value_comps_spec, Hj. }
+      assert (Ln : L n = true).
+      { subst L. cbv beta. apply andb_true_iff. split; [apply andb_true_iff; split |].
+        - apply existsb_exists. exists (VSize n). split; [exact Hn | now apply sig_var_eqb_iff].
+        - apply negb_true_iff. destruct (size_fixedb s n) eqn:Ef; [| reflexivity].
+          apply size_fixedb_spec in Ef. contradiction.
+        - apply negb_true_iff. destruct (existsb (String.eqb n) (size_result_vars s)) eqn:Er;
+            [| reflexivity].
+          apply existsb_eqb_In in Er. contradiction. }
+      pose proof (lower_sizes_inst defs conforms serialized_size inst_result conforms_sub_trait
+                    inst_result_s sb L z s args ra Hs Hfs HL Hinst) as Hinst'.
+      destruct (HL n Ln) as (_ & _ & (k & K & Hzk) & _). rewrite K.
+      assert (Ez : sb_sizes (lower_sizes sb L z) n = Some (z n))
+        by (cbn [lower_sizes sb_sizes]; now rewrite Ln).
+      pose proof (Hsizes n k K Hn (lower_sizes sb L z) (z n) Hinst' Ez) as Hkz.
+      f_equal. subst z. cbv beta in *. lia. }
+    (* The substitution the fixpoint is computed under agrees with [σ]
+       off what it computes. *)
+    assert (Hoff : agree_off s sb (base_cand defs conforms s args ra)).
+    { split; [| split].
+      - intros x Hx Hnr. cbn [base_cand sb_types]. destruct (type_fixedb s x) eqn:Ef.
+        + apply type_fixedb_spec in Ef. symmetry.
+          exact (fixed_type_spec defs conforms serialized_size inst_result conforms_sub_trait
+                   sb s args ra x Hs Hinst Ef).
+        + assert (Hnf : ~ type_fixed s x) by (intros H; apply type_fixedb_spec in H; congruence).
+          destruct (Htypes x Hx Hnf) as (t & Ht & [[Hr _] | [_ Hj]]);
+            [exfalso; exact (Hnr (conj Hr Hnf)) |].
+          rewrite Ht. symmetry.
+          refine (proj2 (join_list_spec defs conforms conforms_sub_trait _ _ t _) Hj).
+          intros u. rewrite types_at_spec. apply value_comps_spec.
+      - intros n Hn Hnr. cbn [base_cand sb_sizes]. destruct (size_fixedb s n) eqn:Ef.
+        + apply size_fixedb_spec in Ef. symmetry.
+          exact (fixed_size_spec defs conforms serialized_size inst_result conforms_sub_trait
+                   sb s args ra n Hs Hinst Ef).
+        + assert (Hnf : ~ size_fixed s n) by (intros H; apply size_fixedb_spec in H; congruence).
+          exact (Hsz n Hn Hnf (fun H => Hnr (conj H Hnf))).
+      - intros v Hv. cbn [base_cand sb_kinds].
+        assert (Hnr : ~ In (VKind v) (ref_vars s)).
+        { unfold no_kind_in_refs in Hk. rewrite forallb_forall in Hk. intros H.
+          specialize (Hk _ (proj2 (in_app_iff _ _ _) (or_introl H))). discriminate. }
+        destruct (Hkinds v Hv Hnr) as (k & K & Hj). rewrite K. symmetry.
+        refine (proj2 (kind_join_spec defs conforms conforms_sub_trait
+                         (fun k => value_lower s args ra (VKind v) (CKind k))
+                         (fun u => value_lower s args ra (VKind v) (CElem u)) _ _ k _ _) _).
+        + intros w. rewrite kinds_at_spec. apply value_comps_spec.
+        + intros w. rewrite elems_at_spec. apply value_comps_spec.
+        + refine (kind_join_of_iff defs conforms _ _ _ _ k _ _ Hj); intros w;
+            (split; [intros [H | H]; [exact H
+                                     | destruct (fun_lower_no_kind defs conforms serialized_size
+                                                   inst_result sb s args v _ Hk H)]
+                    | now left]). }
+    (* A fixpoint under it exists: one of [σ]'s, or, when every result
+       variable and every size variable of a function result is fixed,
+       the one reached at once. *)
+    assert (Hj0 : exists h hz, joint_fix defs conforms serialized_size inst_result
+                                 (base_cand defs conforms s args ra) s args ra h hz).
+    { destruct (existsb (fun x => negb (type_fixedb s x)) (result_vars s)) eqn:Et;
+        [| destruct (existsb (fun n => negb (size_fixedb s n)) (size_result_vars s)) eqn:Ez].
+      - apply existsb_exists in Et as (x & Hx & Ef). apply negb_true_iff in Ef.
+        assert (Hnf : ~ type_fixed s x) by (intros H; apply type_fixedb_spec in H; congruence).
+        destruct (Htypes x (result_var_var s x Hx) Hnf)
+          as (t & _ & [[_ (h & hz & Hfix & _)] | [Hnr _]]); [| contradiction].
+        exists h, hz. exact (joint_fix_off defs conforms serialized_size inst_result _ _ s args ra h hz
+                              Hoff Hfix).
+      - apply existsb_exists in Ez as (n & Hn & Ef). apply negb_true_iff in Ef.
+        assert (Hnf : ~ size_fixed s n) by (intros H; apply size_fixedb_spec in H; congruence).
+        destruct (Hzres n Hn Hnf) as (k & _ & h & hz & Hfix & _).
+        exists h, hz. exact (joint_fix_off defs conforms serialized_size inst_result _ _ s args ra h hz
+                              Hoff Hfix).
+      - (* Every one is fixed. *)
+        apply joint_fix_all_fixed.
+        + intros x Hx.
+          assert (Hf : type_fixed s x).
+          { apply type_fixedb_spec. destruct (type_fixedb s x) eqn:Ef; [reflexivity |].
+            assert (existsb (fun x => negb (type_fixedb s x)) (result_vars s) = true)
+              by (apply existsb_exists; exists x; split; [exact Hx | now rewrite Ef]).
+            congruence. }
+          split; [exact Hf |].
+          pose proof (result_var_var s x Hx) as Hv. pose proof (Has _ Hv) as Ax. cbn [assigned] in Ax.
+          rewrite <- (proj1 Hoff x Hv (fun '(conj _ H) => H Hf)).
+          destruct (sb_types sb x) as [u |]; [now exists u | now destruct Ax].
+        + intros n Hn.
+          assert (Hf : size_fixed s n).
+          { apply size_fixedb_spec. destruct (size_fixedb s n) eqn:Ef; [reflexivity |].
+            assert (existsb (fun n => negb (size_fixedb s n)) (size_result_vars s) = true)
+              by (apply existsb_exists; exists n; split; [exact Hn | now rewrite Ef]).
+            congruence. }
+          split; [exact Hf |].
+          pose proof (size_result_var_var s n Hn) as Hv. pose proof (Has _ Hv) as An.
+          cbn [assigned] in An.
+          rewrite <- (proj1 (proj2 Hoff) n Hv (fun '(conj _ H) => H Hf)).
+          destruct (sb_sizes sb n) as [k |]; [now exists k | now destruct An]. }
+    destruct Hj0 as (h0 & hz0 & Hfix0).
+    destruct (jointb_complete defs conforms serialized_size inst_result inst_resultb conforms_sub_trait
+                inst_result_spec inst_result_local _ s args ra Hfs1 h0 hz0 Hfix0)
+      as (h & hz & Ej & _).
+    (* The computed fixpoint agrees with each of [σ]'s. *)
+    assert (Hagree : forall h1 hz1, joint_fix defs conforms serialized_size inst_result sb s args ra h1 hz1 ->
+                                    agree_res s h hz h1 hz1).
+    { intros h1 hz1 Hf1.
+      destruct (jointb_complete defs conforms serialized_size inst_result inst_resultb conforms_sub_trait
+                  inst_result_spec inst_result_local _ s args ra Hfs1 h1 hz1
+                  (joint_fix_off defs conforms serialized_size inst_result _ _ s args ra h1 hz1 Hoff Hf1))
+        as (h' & hz' & Ej' & Hag).
+      rewrite Ej in Ej'. injection Ej' as <- <-. exact Hag. }
+    (* The candidate agrees with [σ] on the variables of [s]. *)
+    assert (Hsame : same_on (with_joint (base_cand defs conforms s args ra) s h hz) sb
+                      (fixed_vars s ++ used_vars s)).
+    { intros v Hv. destruct v as [x | n | w]; cbn [with_joint sb_types sb_sizes sb_kinds].
+      - destruct (type_fixedb s x) eqn:Ef.
+        { symmetry. apply (proj1 Hoff x Hv). intros [_ H]. apply H, type_fixedb_spec, Ef. }
+        assert (Hnf : ~ type_fixed s x) by (intros H; apply type_fixedb_spec in H; congruence).
+        destruct (existsb (String.eqb x) (result_vars s)) eqn:Er.
+        + apply existsb_eqb_In in Er.
+          destruct (Htypes x Hv Hnf) as (t & Ht & [[_ (h1 & hz1 & Hf1 & E1)] | [Hnr _]]);
+            [| contradiction].
+          rewrite Ht, <- E1. f_equal. exact (proj1 (Hagree h1 hz1 Hf1) x Er).
+        + symmetry. apply (proj1 Hoff x Hv). intros [Hr _]. apply existsb_eqb_In in Hr. congruence.
+      - destruct (size_fixedb s n) eqn:Ef.
+        { symmetry. apply (proj1 (proj2 Hoff) n Hv). intros [_ H]. apply H, size_fixedb_spec, Ef. }
+        assert (Hnf : ~ size_fixed s n) by (intros H; apply size_fixedb_spec in H; congruence).
+        destruct (existsb (String.eqb n) (size_result_vars s)) eqn:Er.
+        + apply existsb_eqb_In in Er.
+          destruct (Hzres n Er Hnf) as (k & K & h1 & hz1 & Hf1 & E1).
+          rewrite K, <- E1. f_equal. exact (proj2 (Hagree h1 hz1 Hf1) n Er).
+        + symmetry. apply (proj1 (proj2 Hoff) n Hv). intros [Hr _].
+          apply existsb_eqb_In in Hr. congruence.
+      - symmetry. exact (proj2 (proj2 Hoff) w Hv). }
+    exists (with_joint (base_cand defs conforms s args ra) s h hz). split; [| exact Hsame].
+    unfold leastb. cbv zeta. rewrite Ej.
+    rewrite (proj2 (check_inst_spec defs conforms serialized_size inst_result inst_resultb
+                      conforms_sub_trait inst_result_spec inst_result_local _ s args ra Hfs1)
+               (inst_same defs conforms serialized_size inst_result sb _ s args ra
+                  (same_on_sym _ _ _ Hsame) Hinst)).
+    reflexivity.
+  Qed.
+
+  (** A candidate admits a call exactly when [leastb] finds an
+      instantiation. *)
+  Corollary admits_leastb (s : signature) (args : list arg) (ra : option rest_args) :
+    simple_params s = true -> no_kind_in_refs s = true ->
+    (forall g, In (AFunction g) args -> simple_params g = true /\ no_elem_values g = true) ->
+    admits defs conforms serialized_size inst_result s args ra
+    <-> leastb defs conforms serialized_size inst_resultb s args ra <> None.
+  Proof.
+    intros Hs Hk Hfs. split.
+    - intros (sb & Hl). destruct (leastb_complete s args ra sb Hs Hk Hfs Hl) as (c & E & _).
+      rewrite E. discriminate.
+    - destruct (leastb defs conforms serialized_size inst_resultb s args ra) as [c |] eqn:E;
+        [intros _ | intros H; now destruct H].
+      exists c. exact (leastb_sound defs conforms serialized_size inst_result inst_resultb
+                         conforms_sub_trait inst_result_spec inst_result_local inst_result_mono
+                         s args ra c Hs Hk (fun g Hg => proj1 (Hfs g Hg)) E).
+  Qed.
+End LeastComplete.
+
 Section LeastComputeExamples.
 Local Open Scope string_scope.
 
@@ -2035,6 +2428,19 @@ Example leastb_apply_buf :
     (leastb no_defs none_conform no_size prim_resultb s
        [AFunction (fixed_sig [SgBuff (SzLit 8)] SgBool); AValue (TBuff (SLit 2))] None)
   = Some (Some 2%N).
+Proof. vm_compute. reflexivity. Qed.
+
+(** [(twice int inc)] with
+    [(define-private (twice (T type) (f (function (T) T))) ...)] and
+    [inc] from [int] to [int]: the only result variable is fixed by the
+    type argument, so the fixpoint is reached at once, and [T := int]. *)
+Example leastb_all_fixed :
+  let s := {| sg_params := [PType "T"; PReference (RFunction [SgVar "T"] (SgVar "T"))];
+              sg_rest := None; sg_result := SgVar "T"; sg_conds := [] |} in
+  option_map (fun sb => sb_types sb "T")
+    (leastb no_defs none_conform no_size prim_resultb s
+       [AType TInt; AFunction (fixed_sig [SgInt] SgInt)] None)
+  = Some (Some TInt).
 Proof. vm_compute. reflexivity. Qed.
 
 End LeastComputeExamples.
