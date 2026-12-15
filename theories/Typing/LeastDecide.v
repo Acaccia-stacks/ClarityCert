@@ -9,6 +9,7 @@
 
 From ClarityCert Require Import
   Common.Base
+  Common.Limits
   Syntax.Principals
   Syntax.Types
   Typing.Subtyping
@@ -591,6 +592,534 @@ Section FunComps.
   Qed.
 End FunComps.
 
+(** ** Substitution reads only the type's variables
+
+    Two substitutions that agree on the variables of a type give it the
+    same result ([apply_same]). The iteration's states agree with the
+    relation's on the variables it computes and may differ elsewhere, so
+    its steps are compared through this. *)
+
+Section ApplySame.
+  Variable serialized_size : ty -> N.
+  Variable rest_sum : option N.
+
+  Local Abbreviation app sb t := (apply_ty serialized_size sb rest_sum t).
+  Local Abbreviation ev sb n := (eval_size serialized_size sb rest_sum n).
+
+  Lemma ev_add sb a b :
+    ev sb (SzAdd a b) = match ev sb a, ev sb b with
+                        | Some p, Some q => Some (p + q)%N
+                        | _, _ => None
+                        end.
+  Proof. reflexivity. Qed.
+  Lemma ev_mul sb a b :
+    ev sb (SzMul a b) = match ev sb a, ev sb b with
+                        | Some p, Some q => Some (p * q)%N
+                        | _, _ => None
+                        end.
+  Proof. reflexivity. Qed.
+  Lemma ev_serialized sb t : ev sb (SzSerialized t) = option_map serialized_size (app sb t).
+  Proof. reflexivity. Qed.
+
+  Lemma size_vars_add a b : size_vars (SzAdd a b) = size_vars a ++ size_vars b.
+  Proof. reflexivity. Qed.
+  Lemma size_vars_mul a b : size_vars (SzMul a b) = size_vars a ++ size_vars b.
+  Proof. reflexivity. Qed.
+  Lemma size_vars_serialized t : size_vars (SzSerialized t) = ty_vars t.
+  Proof. reflexivity. Qed.
+
+  Theorem apply_same (sb1 sb2 : subst) (t : sig_ty) :
+    same_on sb1 sb2 (ty_vars t) -> app sb1 t = app sb2 t.
+  Proof.
+    revert t.
+    apply (sig_ty_size_ind
+             (fun t => same_on sb1 sb2 (ty_vars t) -> app sb1 t = app sb2 t)
+             (fun n => same_on sb1 sb2 (size_vars n) -> ev sb1 n = ev sb2 n)).
+    (* Sizes. *)
+    1: reflexivity.
+    1: intros x H; exact (H (VSize x) (or_introl eq_refl)).
+    1: intros a b IHa IHb H; rewrite size_vars_add in H; rewrite !ev_add, IHa, IHb;
+       [reflexivity | |]; intros v Hv; apply H, in_app_iff; auto.
+    1: intros a b IHa IHb H; rewrite size_vars_mul in H; rewrite !ev_mul, IHa, IHb;
+       [reflexivity | |]; intros v Hv; apply H, in_app_iff; auto.
+    1: intros t IH H; rewrite size_vars_serialized in H; rewrite !ev_serialized, IH;
+       [reflexivity | exact H].
+    1: reflexivity.
+    (* Types with no component. *)
+    1-5: reflexivity.
+    (* Buffers and strings: the bound. *)
+    1-3: intros n IH H; first [rewrite !app_buff | rewrite !app_ascii | rewrite !app_utf8];
+         rewrite IH; [reflexivity | exact H].
+    - intros n t IHn IHt H. rewrite ty_vars_list in H. rewrite !app_list, IHn, IHt;
+        [reflexivity | |]; intros v Hv; apply H, in_app_iff; auto.
+    - intros t IH H. rewrite !app_optional, IH; [reflexivity | exact H].
+    - intros t1 t2 IH1 IH2 H. rewrite ty_vars_response in H. rewrite !app_response, IH1, IH2;
+        [reflexivity | |]; intros v Hv; apply H, in_app_iff; auto.
+    (* Tuples: field by field. *)
+    - intros fs IH H. rewrite ty_vars_tuple in H. rewrite !app_tuple. f_equal.
+      induction IH as [| [x t] fs' Ht _ IHrec]; [reflexivity |].
+      cbn [fields_vars] in H. cbn [apply_fields]. cbn [snd] in Ht.
+      rewrite Ht, IHrec; [reflexivity | |]; intros v Hv; apply H, in_app_iff; auto.
+    (* Variables: the values the two agree on. *)
+    - intros x H. exact (H (VType x) (or_introl eq_refl)).
+    - intros s n IH H. rewrite !app_seq, (H (VKind s) (or_introl eq_refl)), IH;
+        [reflexivity |]. intros v Hv. apply H. now right.
+    - intros s H. cbn. now rewrite (H (VKind s) (or_introl eq_refl)).
+    - reflexivity.
+  Qed.
+
+End ApplySame.
+
+Lemma apply_tys_same (serialized_size : ty -> N) (sb1 sb2 : subst) (qs : list sig_ty) :
+  Forall (fun q => same_on sb1 sb2 (ty_vars q)) qs ->
+  apply_tys serialized_size sb1 qs = apply_tys serialized_size sb2 qs.
+Proof.
+  unfold apply_tys. induction 1 as [| q qs Hq _ IH]; [reflexivity |].
+  cbn [fold_right]. now rewrite IH, (apply_same serialized_size None sb1 sb2 q Hq).
+Qed.
+
+(** ** The joint fixpoint, computed
+
+    The iteration of [joint_fix], with [σ] the substitution the
+    fixpoint is computed under:
+    - [startb]: each result variable at its fixed type or the join of
+      its value lower bounds, each size variable of a function result at
+      its fixed size or the largest of its value lower bounds;
+    - [stepb]: each at its fixed value, or the join, or the largest, of
+      its current value and of what the function arguments' results
+      have at its positions under the current values ([fun_comps]);
+    - [iterb]: steps until one gives back the values it is given, at most
+      as many as the step limit ([jointb]).
+    A state is a type for each variable and a size for each variable;
+    only those of the result variables and of the size variables of
+    function results are read, and two states that agree on them are
+    the same state ([agree_res]).
+
+    [jointb] is sound ([jointb_sound]): its values are a fixpoint of the
+    relation. It is complete ([jointb_complete]): every fixpoint of the
+    relation has its values. The relation's step is determined on the
+    variables it computes, and [stepb] reads only those, so the two
+    iterations go in step; the computed one stops at the first state a
+    step gives back, and every later state of the relation's agrees
+    with it. *)
+
+(** Two states agree on the result variables and the size variables of
+    function results. *)
+Definition agree_res (s : signature) (g1 : string -> ty) (z1 : string -> N)
+    (g2 : string -> ty) (z2 : string -> N) : Prop :=
+  (forall x, In x (result_vars s) -> g1 x = g2 x)
+  /\ (forall n, In n (size_result_vars s) -> z1 n = z2 n).
+
+Lemma agree_res_refl s g z : agree_res s g z g z.
+Proof. split; reflexivity. Qed.
+
+Lemma agree_res_sym s g1 z1 g2 z2 : agree_res s g1 z1 g2 z2 -> agree_res s g2 z2 g1 z1.
+Proof. intros [Ht Hz]. split; intros; symmetry; auto. Qed.
+
+Lemma agree_res_trans s g1 z1 g2 z2 g3 z3 :
+  agree_res s g1 z1 g2 z2 -> agree_res s g2 z2 g3 z3 -> agree_res s g1 z1 g3 z3.
+Proof. intros [Ht1 Hz1] [Ht2 Hz2]. split; intros; [rewrite Ht1 | rewrite Hz1]; auto. Qed.
+
+(** States that agree give [σ] with them the same values everywhere. *)
+Lemma with_results_same (sb : subst) (s : signature) g1 z1 g2 z2 :
+  agree_res s g1 z1 g2 z2 ->
+  forall vs, same_on (with_results sb s g1 z1) (with_results sb s g2 z2) vs.
+Proof.
+  intros [Ht Hz] vs v _. destruct v as [y | n | k]; cbn [with_results sb_types sb_sizes sb_kinds].
+  - destruct (existsb (String.eqb y) (result_vars s)) eqn:E; [| reflexivity].
+    apply existsb_exists in E as (y' & Hy & Ey). apply String.eqb_eq in Ey as <-.
+    now rewrite (Ht y Hy).
+  - destruct (existsb (String.eqb n) (size_result_vars s)) eqn:E; [| reflexivity].
+    apply existsb_exists in E as (n' & Hn & En). apply String.eqb_eq in En as <-.
+    now rewrite (Hz n Hn).
+  - reflexivity.
+Qed.
+
+(** The largest of a list is the largest of its members, [max_of]. *)
+Lemma max_bound_cases (l : list N) : max_bound l = 0%N \/ In (max_bound l) l.
+Proof.
+  induction l as [| a l IH]; [now left |].
+  change (max_bound (a :: l)) with (N.max a (max_bound l)).
+  destruct (N.max_spec a (max_bound l)) as [[_ ->] | [_ ->]].
+  - destruct IH as [-> | IH]; [now left | right; now right].
+  - right. now left.
+Qed.
+
+Lemma max_of_max_bound (L : N -> Prop) (l : list N) :
+  (forall j, In j l <-> L j) -> max_of L (max_bound l).
+Proof.
+  intros Hl. split.
+  - intros j Hj. apply max_bound_ge, Hl, Hj.
+  - destruct (max_bound_cases l) as [-> | Hin]; [now left | right; now apply Hl].
+Qed.
+
+Lemma max_of_unique (L : N -> Prop) (k1 k2 : N) : max_of L k1 -> max_of L k2 -> k1 = k2.
+Proof.
+  intros [H1 [-> | L1]] [H2 [-> | L2]]; try reflexivity.
+  - specialize (H1 k2 L2). lia.
+  - specialize (H2 k1 L1). lia.
+  - specialize (H1 k2 L2). specialize (H2 k1 L1). lia.
+Qed.
+
+Section JointCompute.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable inst_result : signature -> subst -> ty -> Prop.
+  Variable inst_resultb : signature -> subst -> option ty.
+
+  (** The hypotheses of [fun_comps_spec]: see there. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+  Hypothesis inst_result_spec : forall g sb rt,
+    inst_result g sb rt <-> inst_resultb g sb = Some rt.
+  Hypothesis inst_result_local : forall g sb1 sb2,
+    same_on sb1 sb2 (fixed_vars g ++ used_vars g) -> inst_resultb g sb1 = inst_resultb g sb2.
+
+  Local Abbreviation comps := (fun_comps defs conforms serialized_size inst_resultb).
+  Local Abbreviation flower := (fun_lower defs conforms serialized_size inst_result).
+
+  Variable sb : subst.
+  Variable s : signature.
+  Variable args : list arg.
+  Variable ra : option rest_args.
+
+  (** The definitions named as function arguments have simple sizes, for
+      [least_valueb] to be complete. *)
+  Hypothesis simple_functions : forall g, In (AFunction g) args -> simple_params g = true.
+
+  (** The first state: fixed values, or the join, or the largest, of the
+      value lower bounds. *)
+  Definition start_type (x : string) : option ty :=
+    if type_fixedb s x then sb_types sb x
+    else join_list defs conforms (types_at x (value_comps s args ra)).
+
+  Definition start_size (n : string) : option N :=
+    if size_fixedb s n then sb_sizes sb n
+    else Some (max_bound (sizes_at n (value_comps s args ra))).
+
+  Definition startb : option ((string -> ty) * (string -> N)) :=
+    if forallb (fun x => match start_type x with Some _ => true | None => false end)
+         (result_vars s)
+       && forallb (fun n => match start_size n with Some _ => true | None => false end)
+            (size_result_vars s)
+    then Some (fun y => match start_type y with Some u => u | None => TNever end,
+               fun n => match start_size n with Some k => k | None => 0%N end)
+    else None.
+
+  (** One step from [g] and [z]: fixed values kept, or the join, or the
+      largest, of the current value and of the bounds the function
+      arguments' results give. *)
+  Definition step_type (g : string -> ty) (z : string -> N) (x : string) : option ty :=
+    if type_fixedb s x then Some (g x)
+    else join_list defs conforms (g x :: types_at x (comps (with_results sb s g z) s args)).
+
+  Definition step_size (g : string -> ty) (z : string -> N) (n : string) : N :=
+    if size_fixedb s n then z n
+    else max_bound (z n :: sizes_at n (comps (with_results sb s g z) s args)).
+
+  Definition stepb (g : string -> ty) (z : string -> N) : option ((string -> ty) * (string -> N)) :=
+    if forallb (fun x => match step_type g z x with Some _ => true | None => false end)
+         (result_vars s)
+    then Some (fun y => match step_type g z y with Some u => u | None => TNever end,
+               step_size g z)
+    else None.
+
+  (** Two states with the same result variables and sizes. *)
+  Definition same_res (g1 : string -> ty) (z1 : string -> N) (g2 : string -> ty) (z2 : string -> N)
+      : bool :=
+    forallb (fun x => ty_eqb (g1 x) (g2 x)) (result_vars s)
+    && forallb (fun n => N.eqb (z1 n) (z2 n)) (size_result_vars s).
+
+  (** At most [fuel] steps, until one gives back its state. *)
+  Fixpoint iterb (fuel : nat) (g : string -> ty) (z : string -> N)
+      : option ((string -> ty) * (string -> N)) :=
+    match fuel with
+    | O => None
+    | S f =>
+        match stepb g z with
+        | Some (g', z') => if same_res g' z' g z then Some (g, z) else iterb f g' z'
+        | None => None
+        end
+    end.
+
+  Definition jointb : option ((string -> ty) * (string -> N)) :=
+    match startb with
+    | Some (g0, z0) => iterb (N.to_nat fixpoint_step_limit) g0 z0
+    | None => None
+    end.
+
+  Lemma same_res_spec g1 z1 g2 z2 : same_res g1 z1 g2 z2 = true <-> agree_res s g1 z1 g2 z2.
+  Proof.
+    unfold same_res, agree_res. rewrite andb_true_iff, !forallb_forall. split.
+    - intros [Ht Hz]. split.
+      + intros x Hx. apply ty_eqb_true, Ht, Hx.
+      + intros n Hn. apply N.eqb_eq, Hz, Hn.
+    - intros [Ht Hz]. split.
+      + intros x Hx. rewrite (Ht x Hx). apply ty_eqb_refl.
+      + intros n Hn. rewrite (Hz n Hn). apply N.eqb_refl.
+  Qed.
+
+  (** The bounds from function arguments are the relation's. *)
+  Lemma comps_spec g z v c :
+    In (v, c) (comps (with_results sb s g z) s args) <-> flower (with_results sb s g z) s args v c.
+  Proof.
+    exact (fun_comps_spec defs conforms serialized_size inst_result inst_resultb
+             conforms_sub_trait inst_result_spec inst_result_local _ s args v c simple_functions).
+  Qed.
+
+  (** States that agree have the same bounds from function arguments. *)
+  Lemma comps_same g1 z1 g2 z2 :
+    agree_res s g1 z1 g2 z2 ->
+    comps (with_results sb s g1 z1) s args = comps (with_results sb s g2 z2) s args.
+  Proof.
+    intros Hag. unfold fun_comps. apply flat_map_ext. intros [p a].
+    destruct p as [| [| | | | | qs r] | |], a; try reflexivity.
+    rewrite (apply_tys_same serialized_size (with_results sb s g1 z1) (with_results sb s g2 z2) qs).
+    - reflexivity.
+    - apply Forall_forall. intros q _. apply with_results_same, Hag.
+  Qed.
+
+  (** The values a step gives are those of the relation's step. *)
+  Lemma step_type_spec g z x t :
+    In x (result_vars s) ->
+    step_type g z x = Some t <->
+    ((type_fixed s x /\ t = g x)
+     \/ (~ type_fixed s x
+         /\ join_of defs conforms
+              (fun u => u = g x \/ flower (with_results sb s g z) s args (VType x) (CTy u)) t)).
+  Proof.
+    intros Hx. unfold step_type. destruct (type_fixedb s x) eqn:Ef.
+    - apply type_fixedb_spec in Ef. split.
+      + intros [= <-]. now left.
+      + intros [[_ ->] | [Hn _]]; [reflexivity | contradiction].
+    - assert (Hnf : ~ type_fixed s x) by (intros H; apply type_fixedb_spec in H; congruence).
+      rewrite (join_list_spec defs conforms conforms_sub_trait
+                 (fun u => u = g x \/ flower (with_results sb s g z) s args (VType x) (CTy u))).
+      + split; [intros H; now right | intros [[Hf _] | [_ H]]; [contradiction | exact H]].
+      + intros u. cbn. rewrite types_at_spec, comps_spec. split; intros [H | H]; auto.
+  Qed.
+
+  Lemma step_size_spec g z n :
+    In n (size_result_vars s) ->
+    ((size_fixed s n /\ step_size g z n = z n)
+     \/ (~ size_fixed s n
+         /\ max_of (fun j => j = z n \/ flower (with_results sb s g z) s args (VSize n) (CSize j))
+              (step_size g z n))).
+  Proof.
+    intros Hn. unfold step_size. destruct (size_fixedb s n) eqn:Ef.
+    - left. split; [now apply size_fixedb_spec | reflexivity].
+    - right. split; [intros H; apply size_fixedb_spec in H; congruence |].
+      apply max_of_max_bound. intros j. cbn. rewrite sizes_at_spec, comps_spec.
+      split; intros [H | H]; auto.
+  Qed.
+
+  (** A computed step is a step of the relation. *)
+  Lemma stepb_sound g z g' z' :
+    stepb g z = Some (g', z') -> joint_step defs conforms serialized_size inst_result sb s args g z g' z'.
+  Proof.
+    unfold stepb. destruct (forallb _ (result_vars s)) eqn:Ef; [| discriminate].
+    intros [= <- <-]. rewrite forallb_forall in Ef. split.
+    - intros x Hx. specialize (Ef x Hx). cbv beta.
+      destruct (step_type g z x) as [t |] eqn:Et; [| discriminate].
+      apply (step_type_spec g z x t Hx) in Et.
+      destruct Et as [[Hf ->] | [Hn Hj]];
+        [left; split; [exact Hf | reflexivity] | right; split; [exact Hn | exact Hj]].
+    - intros n Hn. exact (step_size_spec g z n Hn).
+  Qed.
+
+  (** A step of the relation from a state that agrees with [g] and [z]
+      is the computed step from [g] and [z], on the variables it
+      computes. *)
+  Lemma stepb_complete g z c zc g' z' :
+    agree_res s c zc g z ->
+    joint_step defs conforms serialized_size inst_result sb s args g z g' z' ->
+    exists c' zc', stepb c zc = Some (c', zc') /\ agree_res s c' zc' g' z'.
+  Proof.
+    intros Hag [Hst Hsz].
+    pose proof (comps_same c zc g z Hag) as Ecomps.
+    (* The computed step from [c] and [zc] is the one from [g] and [z]. *)
+    assert (Etype : forall x, In x (result_vars s) -> step_type c zc x = Some (g' x)).
+    { intros x Hx. assert (Ecx : c x = g x) by exact (proj1 Hag x Hx).
+      unfold step_type. rewrite Ecx, Ecomps. fold (step_type g z x).
+      apply (step_type_spec g z x _ Hx).
+      destruct (Hst x Hx) as [[Hf ->] | [Hn Hj]]; [now left | now right]. }
+    assert (Esize : forall n, In n (size_result_vars s) -> step_size c zc n = z' n).
+    { intros n Hn. assert (Ezn : zc n = z n) by exact (proj2 Hag n Hn).
+      unfold step_size. rewrite Ezn, Ecomps. fold (step_size g z n).
+      destruct (step_size_spec g z n Hn) as [[Hf ->] | [Hnf Hmax]];
+        destruct (Hsz n Hn) as [[Hf' E] | [Hnf' Hmax']]; try contradiction.
+      - now rewrite E.
+      - exact (max_of_unique _ _ _ Hmax Hmax'). }
+    exists (fun y => match step_type c zc y with Some u => u | None => TNever end), (step_size c zc).
+    split.
+    - unfold stepb. replace (forallb _ (result_vars s)) with true; [reflexivity |].
+      symmetry. apply forallb_forall. intros x Hx. now rewrite (Etype x Hx).
+    - split.
+      + intros x Hx. cbv beta. now rewrite (Etype x Hx).
+      + exact Esize.
+  Qed.
+
+  (** A relation step's result matters only on the variables it
+      computes. *)
+  Lemma joint_step_agree g z g1 z1 g2 z2 :
+    joint_step defs conforms serialized_size inst_result sb s args g z g1 z1 ->
+    agree_res s g1 z1 g2 z2 ->
+    joint_step defs conforms serialized_size inst_result sb s args g z g2 z2.
+  Proof.
+    intros [Ht Hz] [At Az]. split.
+    - intros x Hx. rewrite <- (At x Hx). exact (Ht x Hx).
+    - intros n Hn. rewrite <- (Az n Hn). exact (Hz n Hn).
+  Qed.
+
+  (** The computed start is the relation's. *)
+  Lemma startb_sound g0 z0 :
+    startb = Some (g0, z0) -> joint_start defs conforms sb s args ra g0 z0.
+  Proof.
+    unfold startb. destruct (forallb _ (result_vars s) && forallb _ (size_result_vars s)) eqn:Ef;
+      [| discriminate].
+    apply andb_true_iff in Ef as [Eft Efz]. rewrite forallb_forall in Eft, Efz.
+    intros [= <- <-]. split.
+    - intros x Hx. specialize (Eft x Hx). cbv beta. unfold start_type in *.
+      destruct (type_fixedb s x) eqn:Ef.
+      + left. split; [now apply type_fixedb_spec |].
+        destruct (sb_types sb x); [reflexivity | discriminate].
+      + right. split; [intros H; apply type_fixedb_spec in H; congruence |].
+        destruct (join_list defs conforms (types_at x (value_comps s args ra))) as [t |] eqn:Ej;
+          [| discriminate].
+        refine (proj1 (join_list_spec defs conforms conforms_sub_trait
+                         (fun u => value_lower s args ra (VType x) (CTy u)) _ t _) Ej).
+        intros u. rewrite types_at_spec. apply value_comps_spec.
+    - intros n Hn. specialize (Efz n Hn). cbv beta. unfold start_size in *.
+      destruct (size_fixedb s n) eqn:Ef.
+      + left. split; [now apply size_fixedb_spec |].
+        destruct (sb_sizes sb n); [reflexivity | discriminate].
+      + right. split; [intros H; apply size_fixedb_spec in H; congruence |].
+        apply max_of_max_bound. intros j. rewrite sizes_at_spec. apply value_comps_spec.
+  Qed.
+
+  Lemma startb_complete g0 z0 :
+    joint_start defs conforms sb s args ra g0 z0 ->
+    exists c0 zc0, startb = Some (c0, zc0) /\ agree_res s c0 zc0 g0 z0.
+  Proof.
+    intros [Ht Hz].
+    assert (Etype : forall x, In x (result_vars s) -> start_type x = Some (g0 x)).
+    { intros x Hx. unfold start_type. destruct (type_fixedb s x) eqn:Ef.
+      - apply type_fixedb_spec in Ef.
+        destruct (Ht x Hx) as [[_ E] | [Hn _]]; [exact E | contradiction].
+      - destruct (Ht x Hx) as [[Hf _] | [_ Hj]].
+        { apply type_fixedb_spec in Hf. congruence. }
+        refine (proj2 (join_list_spec defs conforms conforms_sub_trait
+                         (fun u => value_lower s args ra (VType x) (CTy u)) _ _ _) Hj).
+        intros u. rewrite types_at_spec. apply value_comps_spec. }
+    assert (Esize : forall n, In n (size_result_vars s) -> start_size n = Some (z0 n)).
+    { intros n Hn. unfold start_size. destruct (size_fixedb s n) eqn:Ef.
+      - apply size_fixedb_spec in Ef.
+        destruct (Hz n Hn) as [[_ E] | [Hnf _]]; [exact E | contradiction].
+      - destruct (Hz n Hn) as [[Hf _] | [_ Hmax]].
+        { apply size_fixedb_spec in Hf. congruence. }
+        f_equal. refine (max_of_unique _ _ _ (max_of_max_bound _ _ _) Hmax).
+        intros j. rewrite sizes_at_spec. apply value_comps_spec. }
+    exists (fun y => match start_type y with Some u => u | None => TNever end),
+      (fun n => match start_size n with Some k => k | None => 0%N end).
+    split.
+    - unfold startb. replace (forallb _ (result_vars s) && forallb _ (size_result_vars s))
+        with true; [reflexivity |].
+      symmetry. apply andb_true_iff. split; apply forallb_forall.
+      + intros x Hx. now rewrite (Etype x Hx).
+      + intros n Hn. now rewrite (Esize n Hn).
+    - split.
+      + intros x Hx. cbv beta. now rewrite (Etype x Hx).
+      + intros n Hn. cbv beta. now rewrite (Esize n Hn).
+  Qed.
+
+  (** The computed iteration ends at a fixpoint of the relation, within
+      as many steps as it was given. *)
+  Lemma iterb_sound fuel g z h hz :
+    iterb fuel g z = Some (h, hz) ->
+    exists n, (S n <= fuel)%nat
+              /\ joint_chain (joint_step defs conforms serialized_size inst_result sb s args)
+                   (result_vars s) (size_result_vars s) n g z h hz.
+  Proof.
+    revert g z. induction fuel as [| f IH]; intros g z H; cbn in H; [discriminate |].
+    destruct (stepb g z) as [[g' z'] |] eqn:Es; [| discriminate].
+    pose proof (stepb_sound g z g' z' Es) as Hst.
+    destruct (same_res g' z' g z) eqn:Eq.
+    - injection H as <- <-. apply same_res_spec in Eq.
+      exists O. split; [lia |]. cbn. split; [exact (joint_step_agree g z g' z' g z Hst Eq) |].
+      split; reflexivity.
+    - destruct (IH g' z' H) as (n & Hn & Hc). exists (S n). split; [lia |].
+      cbn. exists g', z'. split; [exact Hst | exact Hc].
+  Qed.
+
+  Theorem jointb_sound h hz :
+    jointb = Some (h, hz) -> joint_fix defs conforms serialized_size inst_result sb s args ra h hz.
+  Proof.
+    unfold jointb. destruct startb as [[g0 z0] |] eqn:Es; [| discriminate].
+    intros H. destruct (iterb_sound _ g0 z0 h hz H) as (n & Hn & Hc).
+    exists g0, z0, n. split; [exact (startb_sound g0 z0 Es) |]. split; [| exact Hc].
+    lia.
+  Qed.
+
+  (** From a state that a step gives back, every state of the relation's
+      chain agrees with it, and so does its end. *)
+  Lemma chain_from_fixed n g z h hz c zc c' zc' :
+    agree_res s c zc g z -> stepb c zc = Some (c', zc') -> agree_res s c' zc' c zc ->
+    joint_chain (joint_step defs conforms serialized_size inst_result sb s args)
+      (result_vars s) (size_result_vars s) n g z h hz ->
+    agree_res s c zc h hz.
+  Proof.
+    intros Hag Hfix Hc'. revert g z Hag. induction n as [| n IH]; intros g z Hag Hc; cbn in Hc.
+    - destruct Hc as (_ & Ht & Hz). split.
+      + intros x Hx. rewrite (Ht x Hx). exact (proj1 Hag x Hx).
+      + intros m Hm. rewrite (Hz m Hm). exact (proj2 Hag m Hm).
+    - destruct Hc as (g' & z' & Hst & Hc).
+      destruct (stepb_complete g z c zc g' z' Hag Hst) as (c'' & zc'' & Es & Hag').
+      rewrite Hfix in Es. injection Es as <- <-.
+      exact (IH g' z' (agree_res_trans _ _ _ _ _ _ _ (agree_res_sym _ _ _ _ _ Hc') Hag') Hc).
+  Qed.
+
+  Lemma iterb_complete n g z h hz c zc fuel :
+    agree_res s c zc g z -> (S n <= fuel)%nat ->
+    joint_chain (joint_step defs conforms serialized_size inst_result sb s args)
+      (result_vars s) (size_result_vars s) n g z h hz ->
+    exists h' hz', iterb fuel c zc = Some (h', hz') /\ agree_res s h' hz' h hz.
+  Proof.
+    revert g z c zc fuel. induction n as [| n IH]; intros g z c zc fuel Hag Hfuel Hc.
+    - (* The relation's chain ends with a step that gives back its state:
+         so does the computed one. *)
+      destruct fuel as [| f]; [lia |]. cbn in Hc |- *. destruct Hc as (Hst & Ht & Hz).
+      destruct (stepb_complete g z c zc g z Hag Hst) as (c' & zc' & Es & Hag').
+      rewrite Es.
+      replace (same_res c' zc' c zc) with true.
+      + exists c, zc. split; [reflexivity |]. split.
+        * intros x Hx. rewrite (Ht x Hx). exact (proj1 Hag x Hx).
+        * intros m Hm. rewrite (Hz m Hm). exact (proj2 Hag m Hm).
+      + symmetry. apply same_res_spec. exact (agree_res_trans _ _ _ _ _ _ _ Hag' (agree_res_sym _ _ _ _ _ Hag)).
+    - destruct fuel as [| f]; [lia |]. cbn in Hc |- *. destruct Hc as (g' & z' & Hst & Hc).
+      destruct (stepb_complete g z c zc g' z' Hag Hst) as (c' & zc' & Es & Hag').
+      rewrite Es. destruct (same_res c' zc' c zc) eqn:Eq.
+      + (* The computed iteration stops here: the relation's goes on in
+           agreement with it. *)
+        apply same_res_spec in Eq.
+        exists c, zc. split; [reflexivity |].
+        exact (chain_from_fixed n g' z' h hz c zc c' zc'
+                 (agree_res_trans _ _ _ _ _ _ _ (agree_res_sym _ _ _ _ _ Eq) Hag') Es Eq Hc).
+      + exact (IH g' z' c' zc' f Hag' ltac:(lia) Hc).
+  Qed.
+
+  Theorem jointb_complete h hz :
+    joint_fix defs conforms serialized_size inst_result sb s args ra h hz ->
+    exists h' hz', jointb = Some (h', hz') /\ agree_res s h' hz' h hz.
+  Proof.
+    intros (g0 & z0 & n & Hstart & Hcap & Hc).
+    destruct (startb_complete g0 z0 Hstart) as (c0 & zc0 & Es & Hag).
+    unfold jointb. rewrite Es.
+    refine (iterb_complete n g0 z0 h hz c0 zc0 _ Hag _ Hc).
+    lia.
+  Qed.
+End JointCompute.
+
 Section FixedExamples.
 Local Open Scope string_scope.
 
@@ -641,6 +1170,44 @@ Example fun_comps_map_to_int :
   fun_comps no_defs none_conform no_size prim_resultb sb map_sig
     [AFunction (fixed_sig [SgUInt] SgInt); AValue (TList (SLit 3) TUInt)]
   = [(VType "U", CTy TInt)].
+Proof. vm_compute. reflexivity. Qed.
+
+#[local] Definition fold_left_sig : signature :=
+  {| sg_params := [PReference (RFunction [SgVar "A"; SgElem "S"] (SgVar "A"));
+                   PValue (SgVar "A"); PValue (SgSeq "S" (SzVar "N"))];
+     sg_rest := None; sg_result := SgVar "A"; sg_conds := [] |}.
+
+(** The signature is that of chapter 3. *)
+Example joint_sigs : seq_sigs SqFoldLeft = [fold_left_sig].
+Proof. reflexivity. Qed.
+
+(** [σ] for a fold over [(list n e)]: [S := (list _ e)], [N := n]. *)
+#[local] Definition fold_over (n : N) (e : ty) : subst :=
+  {| sb_types := fun _ => None; sb_sizes := fun m => if String.eqb m "N" then Some n else None;
+     sb_kinds := fun s => if String.eqb s "S" then Some (KList e) else None |}.
+
+#[local] Definition result_A (r : option ((string -> ty) * (string -> N))) : option ty :=
+  option_map (fun hz => fst hz "A") r.
+
+(** [(fold-left + 0 xs)] with [xs : (list 3 int)]: [A] starts at [int]
+    and the first step gives it back. *)
+Example joint_fold_add :
+  result_A (jointb no_defs none_conform no_size prim_resultb (fold_over 3 TInt) fold_left_sig
+              [AFunction (rest_sig [SgInt] SgInt SgInt); AValue TInt;
+               AValue (TList (SLit 3) TInt)] None)
+  = Some TInt.
+Proof. vm_compute. reflexivity. Qed.
+
+(** A step function that grows its accumulator, [((buff N) (buff 1)) ->
+    (buff (N + 1))], folded from [0x] over [(list 20 (buff 1))]: [A] goes
+    [(buff 0)], [(buff 1)], [(buff 2)], ..., and no step gives it back
+    within the step limit, so there is no fixpoint (2.6.2, 2.8). *)
+Example joint_fold_grows :
+  jointb no_defs none_conform no_size prim_resultb (fold_over 20 (TBuff (SLit 1))) fold_left_sig
+    [AFunction (fixed_sig [SgBuff (SzVar "N"); SgBuff (SzLit 1)]
+                  (SgBuff (SzAdd (SzVar "N") (SzLit 1))));
+     AValue (TBuff (SLit 0)); AValue (TList (SLit 20) (TBuff (SLit 1)))] None
+  = None.
 Proof. vm_compute. reflexivity. Qed.
 
 End FixedExamples.
