@@ -445,6 +445,152 @@ Section FixedSpec.
   Qed.
 End FixedSpec.
 
+(** ** Bounds from function arguments, computed
+
+    What a function argument's result has at a variable's position is a
+    lower bound for it ([fun_lower]). [fun_comps] lists those positions:
+    for each function argument, its definition is named at the function
+    parameter's types under [σ] ([named_args]), taken at the least
+    instantiation [least_valueb] computes, and its result
+    ([inst_resultb]) is matched against the function parameter's result
+    type. They are the relation's lower bounds ([fun_comps_spec]): the
+    definition has one least instantiation on its variables
+    ([least_value_unique]), and its result depends only on those.
+
+    Whether a variable is fixed is decided too ([type_fixedb],
+    [size_fixedb]), for the step of the iteration to keep a fixed
+    variable at its value. *)
+
+Lemma sig_var_eqb_iff (v w : sig_var) : sig_var_eqb v w = true <-> v = w.
+Proof.
+  destruct v, w; cbn; try (split; [discriminate | intros H; discriminate H]);
+    rewrite String.eqb_eq; (split; [now intros -> | now intros [= ->]]).
+Qed.
+
+(** A type variable is fixed by a type argument or a reference
+    ([type_fixed]). *)
+Definition type_fixedb (s : signature) (x : string) : bool :=
+  existsb (fun p => match p with PType y => String.eqb y x | _ => false end) (sg_params s)
+  || existsb (sig_var_eqb (VType x)) (ref_vars s)
+  || event_only s (VType x).
+
+(** A size variable is fixed by a size argument or a reference
+    ([size_fixed]). *)
+Definition size_fixedb (s : signature) (n : string) : bool :=
+  existsb (fun p => match p with PSize m => String.eqb m n | _ => false end) (sg_params s)
+  || existsb (sig_var_eqb (VSize n)) (ref_vars s)
+  || event_only s (VSize n).
+
+Lemma type_fixedb_spec (s : signature) (x : string) : type_fixedb s x = true <-> type_fixed s x.
+Proof.
+  unfold type_fixedb, type_fixed. rewrite !orb_true_iff, !existsb_exists. split.
+  - intros [[(p & Hp & E) | (w & Hw & E)] | HE].
+    + destruct p as [| | | y]; try discriminate E. apply String.eqb_eq in E as ->. now left.
+    + apply sig_var_eqb_iff in E as ->. right. now left.
+    + right. now right.
+  - intros [HP | [HR | HE]].
+    + left. left. exists (PType x). split; [exact HP | apply String.eqb_refl].
+    + left. right. exists (VType x). split; [exact HR | now apply sig_var_eqb_iff].
+    + now right.
+Qed.
+
+Lemma size_fixedb_spec (s : signature) (n : string) : size_fixedb s n = true <-> size_fixed s n.
+Proof.
+  unfold size_fixedb, size_fixed. rewrite !orb_true_iff, !existsb_exists. split.
+  - intros [[(p & Hp & E) | (w & Hw & E)] | HE].
+    + destruct p as [| | m |]; try discriminate E. apply String.eqb_eq in E as ->. now left.
+    + apply sig_var_eqb_iff in E as ->. right. now left.
+    + right. now right.
+  - intros [HP | [HR | HE]].
+    + left. left. exists (PSize n). split; [exact HP | apply String.eqb_refl].
+    + left. right. exists (VSize n). split; [exact HR | now apply sig_var_eqb_iff].
+    + now right.
+Qed.
+
+Section FunComps.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable inst_result : signature -> subst -> ty -> Prop.
+  Variable inst_resultb : signature -> subst -> option ty.
+
+  (** The hypothesis of [subtypeb_spec] and [join_spec]. It is a
+      hypothesis because [conforms] is a parameter, provided by the host
+      ([Host.Abi]), where it will become a lemma. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+
+  (** As in [Typing.InstantiationDecide]: [inst_resultb] computes
+      [inst_result], and an instance's result depends only on the
+      definition's variables. Both are properties of result type
+      inference (2.6.4), which typing provides. *)
+  Hypothesis inst_result_spec : forall g sb rt,
+    inst_result g sb rt <-> inst_resultb g sb = Some rt.
+  Hypothesis inst_result_local : forall g sb1 sb2,
+    same_on sb1 sb2 (fixed_vars g ++ used_vars g) -> inst_resultb g sb1 = inst_resultb g sb2.
+
+  (** The positions of the variables of each function parameter's result
+      type in the result of its argument's instance, under [σ]. A function
+      argument whose definition does not admit the types it is named at
+      gives none. *)
+  Definition fun_comps (sb : subst) (s : signature) (args : list arg) : list (sig_var * comp) :=
+    flat_map (fun pa =>
+                match pa with
+                | (PReference (RFunction qs r), AFunction g) =>
+                    match apply_tys serialized_size sb qs with
+                    | Some qs' =>
+                        match named_args g qs' with
+                        | Some (fixed, ra) =>
+                            match least_valueb defs conforms serialized_size g
+                                    (map AValue fixed) ra with
+                            | Some sb' =>
+                                match inst_resultb g sb' with
+                                | Some rt => positions r rt
+                                | None => []
+                                end
+                            | None => []
+                            end
+                        | None => []
+                        end
+                    | None => []
+                    end
+                | _ => []
+                end) (combine (sg_params s) args).
+
+  Theorem fun_comps_spec (sb : subst) (s : signature) (args : list arg) (v : sig_var) (c : comp) :
+    (forall g, In (AFunction g) args -> simple_params g = true) ->
+    In (v, c) (fun_comps sb s args)
+    <-> fun_lower defs conforms serialized_size inst_result sb s args v c.
+  Proof.
+    intros Hsimple. unfold fun_comps. rewrite in_flat_map. split.
+    - intros ([p a] & Hin & Hc).
+      destruct p as [| [| | | | | qs r] | |], a as [| | | | g]; try (cbn in Hc; contradiction).
+      destruct (apply_tys serialized_size sb qs) as [qs' |] eqn:Eq; [| contradiction].
+      destruct (named_args g qs') as [[fixed ra] |] eqn:En; [| contradiction].
+      destruct (least_valueb defs conforms serialized_size g (map AValue fixed) ra)
+        as [sb' |] eqn:El; [| contradiction].
+      destruct (inst_resultb g sb') as [rt |] eqn:Et; [| contradiction].
+      exists qs, r, g. split; [exact Hin |].
+      exists qs', fixed, ra, sb', rt.
+      split; [exact Eq | split; [exact (named_args_named_at g qs' fixed ra En) |]].
+      split; [exact (least_valueb_sound defs conforms serialized_size conforms_sub_trait _ _ _ _ El) |].
+      split; [now apply inst_result_spec | exact Hc].
+    - intros (qs & r & g & Hin & qs' & fixed & ra & sb' & rt & Eq & Hn & Hl & Hrt & Hpos).
+      exists (PReference (RFunction qs r), AFunction g). split; [exact Hin |].
+      rewrite Eq, (named_at_args defs conforms serialized_size g qs' fixed ra sb' Hn Hl).
+      destruct (least_valueb_complete defs conforms serialized_size conforms_sub_trait
+                  g (map AValue fixed) ra sb' (Hsimple g (in_combine_r _ _ _ _ Hin)) Hl)
+        as (sb'' & El).
+      rewrite El.
+      pose proof (least_valueb_sound defs conforms serialized_size conforms_sub_trait
+                    _ _ _ _ El) as Hl''.
+      rewrite (inst_result_local g sb'' sb'
+                 (least_value_unique defs conforms serialized_size conforms_sub_trait
+                    sb'' sb' g _ ra Hl'' Hl)).
+      apply inst_result_spec in Hrt. now rewrite Hrt.
+  Qed.
+End FunComps.
+
 Section FixedExamples.
 Local Open Scope string_scope.
 
@@ -473,5 +619,28 @@ Example fixed_map :
   let args := [ARef (RMap TUInt (TTuple [("price", TUInt)])); AValue TUInt] in
   fixed_type s args "K" = Some TUInt /\ fixed_type s args "V" = Some (TTuple [("price", TUInt)]).
 Proof. vm_compute. split; reflexivity. Qed.
+
+#[local] Definition no_defs : trait_defs := fun _ => None.
+#[local] Definition none_conform : contract_id -> trait_id -> bool := fun _ _ => false.
+#[local] Definition no_size : ty -> N := fun _ => 0%N.
+
+(** A primitive's result: its result type under the substitution. *)
+#[local] Definition prim_resultb (g : signature) (sb : subst) : option ty :=
+  apply_ty no_size sb None (sg_result g).
+
+#[local] Definition map_sig : signature :=
+  {| sg_params := [PReference (RFunction [SgElem "S"] (SgVar "U"));
+                   PValue (SgSeq "S" (SzVar "N"))];
+     sg_rest := None; sg_result := SgList (SzVar "N") (SgVar "U"); sg_conds := [] |}.
+
+(** [(map to-int xs)] with [xs : (list 3 uint)], [S := (list _ uint)]:
+    [to-int] named at [(uint)] returns [int], a lower bound for [U]. *)
+Example fun_comps_map_to_int :
+  let sb := {| sb_types := fun _ => None; sb_sizes := fun _ => None;
+               sb_kinds := fun s => if String.eqb s "S" then Some (KList TUInt) else None |} in
+  fun_comps no_defs none_conform no_size prim_resultb sb map_sig
+    [AFunction (fixed_sig [SgUInt] SgInt); AValue (TList (SLit 3) TUInt)]
+  = [(VType "U", CTy TInt)].
+Proof. vm_compute. reflexivity. Qed.
 
 End FixedExamples.
