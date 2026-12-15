@@ -1765,3 +1765,276 @@ Example lower_sizes_inst_example :
 Proof. vm_compute. split; [| split]; reflexivity. Qed.
 
 End LowerSizesExamples.
+
+(** ** The least instantiation, computed
+
+    The candidate for a call ([leastb]) is built in two stages:
+    - [base_cand]: a variable that an argument or a reference fixes at
+      its fixed value ([fixed_type], [fixed_size]); a type variable at
+      the join of its value lower bounds; a size variable at the largest
+      of them, [0] for none; a kind variable at the kind join of its
+      value lower bounds and element bounds;
+    - [with_joint]: the joint fixpoint computed under that substitution
+      ([jointb]) gives the result variables and the size variables of
+      function results that nothing fixes their values.
+    It is the least instantiation when it is an instantiation
+    ([check_inst]); otherwise there is none.
+
+    The candidate is sound ([leastb_sound]): what it gives is a least
+    instantiation, when the parameter types are simple and no kind
+    variable occurs in a reference ([no_kind_in_refs]):
+    - it is an instantiation ([check_inst_spec]);
+    - a type variable is the join of its value lower bounds, or the type
+      of the fixpoint, which is the fixpoint under the candidate itself,
+      since the two substitutions differ only on what it computes
+      ([joint_fix_off]);
+    - a size is at most every instantiation's: a fixed size is the
+      instantiation's ([fixed_size_spec]); the largest value lower bound
+      is at most it ([value_lower_inst]); a size of the fixpoint is at
+      most it, since the candidate is below the instantiation on the
+      other variables ([other_below_of], [joint_fix_below]);
+    - a kind variable is the kind join of its value lower bounds; a
+      function argument gives it none ([fun_lower_no_kind]). *)
+
+(** [x] is in [l]. *)
+Lemma existsb_eqb_In (x : string) (l : list string) : existsb (String.eqb x) l = true <-> In x l.
+Proof.
+  rewrite existsb_exists. split; [intros (y & Hy & E); apply String.eqb_eq in E as ->; exact Hy |].
+  intros H. exists x. split; [exact H | apply String.eqb_refl].
+Qed.
+
+(** [σ] with the result variables and the size variables of function
+    results that nothing fixes at the values [h] and [hz] give. *)
+Definition with_joint (c0 : subst) (s : signature) (h : string -> ty) (hz : string -> N) : subst :=
+  {| sb_types := fun x => if type_fixedb s x then sb_types c0 x
+                          else if existsb (String.eqb x) (result_vars s) then Some (h x)
+                          else sb_types c0 x;
+     sb_sizes := fun n => if size_fixedb s n then sb_sizes c0 n
+                          else if existsb (String.eqb n) (size_result_vars s) then Some (hz n)
+                          else sb_sizes c0 n;
+     sb_kinds := sb_kinds c0 |}.
+
+(** It differs from [σ] only on those. *)
+Lemma with_joint_off (c0 : subst) (s : signature) h hz : agree_off s c0 (with_joint c0 s h hz).
+Proof.
+  split; [| split]; [intros x Hx | intros n Hn | reflexivity]; cbn [with_joint sb_types sb_sizes].
+  - destruct (type_fixedb s x) eqn:Ef; [reflexivity |].
+    destruct (existsb (String.eqb x) (result_vars s)) eqn:Er; [| reflexivity].
+    exfalso. apply Hx. split; [now apply existsb_eqb_In |].
+    intros H. apply type_fixedb_spec in H. congruence.
+  - destruct (size_fixedb s n) eqn:Ef; [reflexivity |].
+    destruct (existsb (String.eqb n) (size_result_vars s)) eqn:Er; [| reflexivity].
+    exfalso. apply Hn. split; [now apply existsb_eqb_In |].
+    intros H. apply size_fixedb_spec in H. congruence.
+Qed.
+
+Section LeastCompute.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable inst_result : signature -> subst -> ty -> Prop.
+  Variable inst_resultb : signature -> subst -> option ty.
+
+  (** The hypotheses of [fun_comps_spec] and of [joint_fix_below]:
+      [conforms] is a parameter, which the host provides ([Host.Abi]);
+      [inst_resultb] computes [inst_result], an instance's result
+      depends only on the definition's variables, and grows with its
+      substitution, properties of result type inference (2.6.4), which
+      typing provides. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+  Hypothesis inst_result_spec : forall g sb rt,
+    inst_result g sb rt <-> inst_resultb g sb = Some rt.
+  Hypothesis inst_result_local : forall g sb1 sb2,
+    same_on sb1 sb2 (fixed_vars g ++ used_vars g) -> inst_resultb g sb1 = inst_resultb g sb2.
+  Hypothesis inst_result_mono : forall g sb1 sb2 r1 r2,
+    vars_below sb1 sb2 (fixed_vars g ++ used_vars g) ->
+    inst_result g sb1 r1 -> inst_result g sb2 r2 -> subwb r1 r2 = true.
+
+  Local Abbreviation inst sb s args ra :=
+    (is_instantiation defs conforms serialized_size inst_result sb s args ra).
+
+  (** Fixed values, joins of the value lower bounds, the largest value
+      size bounds, and kind joins. *)
+  Definition base_cand (s : signature) (args : list arg) (ra : option rest_args) : subst :=
+    let cs := value_comps s args ra in
+    {| sb_types := fun x => if type_fixedb s x then fixed_type s args x
+                            else join_list defs conforms (types_at x cs);
+       sb_sizes := fun n => if size_fixedb s n then fixed_size s args n
+                            else Some (max_bound (sizes_at n cs));
+       sb_kinds := fun v => kind_join defs conforms (kinds_at v cs) (elems_at v cs) |}.
+
+  (** The candidate, when it is an instantiation. *)
+  Definition leastb (s : signature) (args : list arg) (ra : option rest_args) : option subst :=
+    let c0 := base_cand s args ra in
+    match jointb defs conforms serialized_size inst_resultb c0 s args ra with
+    | Some (h, hz) =>
+        let c := with_joint c0 s h hz in
+        if check_inst defs conforms serialized_size inst_resultb c s args ra then Some c else None
+    | None => None
+    end.
+
+  Theorem leastb_sound (s : signature) (args : list arg) (ra : option rest_args) (c : subst) :
+    simple_params s = true -> no_kind_in_refs s = true ->
+    (forall g, In (AFunction g) args -> simple_params g = true) ->
+    leastb s args ra = Some c -> least defs conforms serialized_size inst_result c s args ra.
+  Proof.
+    intros Hs Hk Hfs. unfold leastb.
+    destruct (jointb defs conforms serialized_size inst_resultb (base_cand s args ra) s args ra)
+      as [[h hz] |] eqn:Ej; [| discriminate].
+    destruct (check_inst defs conforms serialized_size inst_resultb
+                (with_joint (base_cand s args ra) s h hz) s args ra) eqn:Ec; [| discriminate].
+    intros [= <-].
+    set (c0 := base_cand s args ra) in *. set (c := with_joint c0 s h hz) in *.
+    assert (Hinst : inst c s args ra)
+      by exact (proj1 (check_inst_spec defs conforms serialized_size inst_result inst_resultb
+                         conforms_sub_trait inst_result_spec inst_result_local c s args ra Hfs) Ec).
+    pose proof Hinst as ((Has & _) & _). rewrite Forall_forall in Has.
+    (* The fixpoint, under the candidate itself. *)
+    assert (Hfix : joint_fix defs conforms serialized_size inst_result c s args ra h hz).
+    { apply (joint_fix_off defs conforms serialized_size inst_result c0 c s args ra h hz
+               (with_joint_off c0 s h hz)).
+      exact (jointb_sound defs conforms serialized_size inst_result inst_resultb conforms_sub_trait
+               inst_result_spec inst_result_local c0 s args ra Hfs h hz Ej). }
+    (* What the candidate gives each variable. *)
+    assert (Etype_res : forall x, In x (result_vars s) -> ~ type_fixed s x -> sb_types c x = Some (h x)).
+    { intros x Hx Hnf. subst c. cbn [with_joint sb_types].
+      destruct (type_fixedb s x) eqn:Ef; [apply type_fixedb_spec in Ef; contradiction |].
+      now rewrite (proj2 (existsb_eqb_In x _) Hx). }
+    assert (Etype : forall x, ~ In x (result_vars s) -> ~ type_fixed s x ->
+                              sb_types c x = join_list defs conforms (types_at x (value_comps s args ra))).
+    { intros x Hx Hnf. subst c c0. cbn [with_joint base_cand sb_types].
+      destruct (type_fixedb s x) eqn:Ef; [apply type_fixedb_spec in Ef; contradiction |].
+      destruct (existsb (String.eqb x) (result_vars s)) eqn:Er; [apply existsb_eqb_In in Er; contradiction |].
+      reflexivity. }
+    assert (Esize_fixed : forall n, size_fixed s n -> sb_sizes c n = fixed_size s args n).
+    { intros n Hf. subst c c0. cbn [with_joint base_cand sb_sizes].
+      apply size_fixedb_spec in Hf. now rewrite Hf. }
+    assert (Esize_res : forall n, In n (size_result_vars s) -> ~ size_fixed s n ->
+                                  sb_sizes c n = Some (hz n)).
+    { intros n Hn Hnf. subst c. cbn [with_joint sb_sizes].
+      destruct (size_fixedb s n) eqn:Ef; [apply size_fixedb_spec in Ef; contradiction |].
+      now rewrite (proj2 (existsb_eqb_In n _) Hn). }
+    assert (Esize : forall n, ~ In n (size_result_vars s) -> ~ size_fixed s n ->
+                              sb_sizes c n = Some (max_bound (sizes_at n (value_comps s args ra)))).
+    { intros n Hn Hnf. subst c c0. cbn [with_joint base_cand sb_sizes].
+      destruct (size_fixedb s n) eqn:Ef; [apply size_fixedb_spec in Ef; contradiction |].
+      destruct (existsb (String.eqb n) (size_result_vars s)) eqn:Er;
+        [apply existsb_eqb_In in Er; contradiction |].
+      reflexivity. }
+    assert (Ekind : forall v, sb_kinds c v
+                              = kind_join defs conforms (kinds_at v (value_comps s args ra))
+                                  (elems_at v (value_comps s args ra))) by reflexivity.
+    (* A type variable no reference fixes and the fixpoint does not
+       compute: the join of its value lower bounds. *)
+    assert (Htypes : forall x, In (VType x) (fixed_vars s ++ used_vars s) -> ~ type_fixed s x ->
+                               ~ In x (result_vars s) ->
+                               exists t, sb_types c x = Some t
+                                         /\ join_of defs conforms
+                                              (fun u => value_lower s args ra (VType x) (CTy u)) t).
+    { intros x Hx Hnf Hnr. specialize (Has _ Hx). cbn [assigned] in Has.
+      destruct (sb_types c x) as [t |] eqn:Et; [| now destruct Has].
+      exists t. split; [reflexivity |]. rewrite (Etype x Hnr Hnf) in Et.
+      refine (proj1 (join_list_spec defs conforms conforms_sub_trait _ _ t _) Et).
+      intros u. rewrite types_at_spec. apply value_comps_spec. }
+    (* A kind variable: the kind join of its value lower bounds. *)
+    assert (Hkinds : forall v, In (VKind v) (fixed_vars s ++ used_vars s) ->
+                               exists k, sb_kinds c v = Some k
+                                         /\ kind_join_of defs conforms
+                                              (fun k => value_lower s args ra (VKind v) (CKind k))
+                                              (fun u => value_lower s args ra (VKind v) (CElem u)) k).
+    { intros v Hv. specialize (Has _ Hv). cbn [assigned] in Has.
+      destruct (sb_kinds c v) as [k |] eqn:K; [| now destruct Has].
+      exists k. split; [reflexivity |]. rewrite Ekind in K.
+      refine (proj1 (kind_join_spec defs conforms conforms_sub_trait _ _ _ _ k _ _) K);
+        intros w; [rewrite kinds_at_spec | rewrite elems_at_spec]; apply value_comps_spec. }
+    (* A size the fixpoint does not compute is at most every
+       instantiation's. *)
+    assert (Hsizes : forall sb' n k k', inst sb' s args ra ->
+                       (In n (size_result_vars s) -> size_fixed s n) ->
+                       sb_sizes c n = Some k -> sb_sizes sb' n = Some k' -> (k <= k')%N).
+    { intros sb' n k k' Hinst' Hres E E'.
+      destruct (size_fixedb s n) eqn:Ef.
+      - apply size_fixedb_spec in Ef.
+        rewrite Esize_fixed, (fixed_size_spec defs conforms serialized_size inst_result
+                                conforms_sub_trait sb' s args ra n Hs Hinst' Ef), E' in E by exact Ef.
+        injection E as <-. lia.
+      - assert (Hnf : ~ size_fixed s n) by (intros H; apply size_fixedb_spec in H; congruence).
+        rewrite (Esize n (fun H => Hnf (Hres H)) Hnf) in E. injection E as <-.
+        destruct (max_bound_cases (sizes_at n (value_comps s args ra))) as [-> | Hin]; [lia |].
+        apply sizes_at_spec, value_comps_spec in Hin.
+        destruct (value_lower_inst defs conforms serialized_size inst_result conforms_sub_trait
+                    sb' s args ra Hinst' _ _ Hin) as (m & M & Hle).
+        rewrite E' in M. injection M as <-. exact Hle. }
+    assert (Hfs' : forall qs r g, In (PReference (RFunction qs r), AFunction g)
+                                    (combine (sg_params s) args) -> simple_params g = true)
+      by (intros qs r g Hin; exact (Hfs g (in_combine_r _ _ _ _ Hin))).
+    split; [split; [exact Hinst | split; [| split]] |].
+    - (* Types: the fixpoint's, or the join of the value lower bounds. *)
+      intros x Hx Hnf. destruct (in_dec String.string_dec x (result_vars s)) as [Hr | Hr].
+      + exists (h x). split; [exact (Etype_res x Hr Hnf) |]. left.
+        split; [exact Hr | exists h, hz; split; [exact Hfix | reflexivity]].
+      + destruct (Htypes x Hx Hnf Hr) as (t & Et & Hj). exists t. split; [exact Et |].
+        right. split; [exact Hr | exact Hj].
+    - (* Sizes: at most every instantiation's. *)
+      intros n k E Hn sb' k' Hinst' E'.
+      destruct (in_dec String.string_dec n (size_result_vars s)) as [Hr | Hr];
+        [destruct (size_fixedb s n) eqn:Ef |].
+      + exact (Hsizes sb' n k k' Hinst' (fun _ => proj1 (size_fixedb_spec s n) Ef) E E').
+      + (* A size of the fixpoint: the candidate is below the instantiation
+           on the other variables, so the fixpoint is too. *)
+        assert (Hnf : ~ size_fixed s n) by (intros H; apply size_fixedb_spec in H; congruence).
+        assert (Ho : other_below c sb' s).
+        { apply (other_below_of defs conforms serialized_size inst_result conforms_sub_trait
+                   c sb' s args ra Hs Hk Hinst Htypes); [| | exact Hinst'].
+          - intros m j j' _ Hres Mj Mj'. exact (Hsizes sb' m j j' Hinst' Hres Mj Mj').
+          - intros v Hv _. exact (Hkinds v Hv). }
+        destruct (joint_fix_below defs conforms serialized_size inst_result conforms_sub_trait
+                    inst_result_mono c sb' s args ra h hz Hs Hfs' Ho Hinst' Hfix) as [_ Hzb].
+        destruct (Hzb n Hr) as [[Hf _] | [_ (k'' & K'' & Hle)]]; [contradiction |].
+        rewrite (Esize_res n Hr Hnf) in E. injection E as <-.
+        rewrite E' in K''. injection K'' as <-. exact Hle.
+      + exact (Hsizes sb' n k k' Hinst' (fun H => ltac:(contradiction)) E E').
+    - (* Kinds: the kind join of the value lower bounds, which are all of
+         them. *)
+      intros v Hv _. destruct (Hkinds v Hv) as (k & K & Hj). exists k. split; [exact K |].
+      refine (kind_join_of_iff defs conforms _ _ _ _ k _ _ Hj); intros w;
+        (split; [now left | intros [H | H]; [exact H
+                                            | destruct (fun_lower_no_kind defs conforms serialized_size
+                                                          inst_result c s args v _ Hk H)]]).
+    - (* The sizes of function results that nothing fixes: the
+         fixpoint's. *)
+      intros n Hn Hnf. exists (hz n). split; [exact (Esize_res n Hn Hnf) |].
+      exists h, hz. split; [exact Hfix | reflexivity].
+  Qed.
+End LeastCompute.
+
+Section LeastComputeExamples.
+Local Open Scope string_scope.
+
+(** What a candidate gives the variables [U], [N] and [S]. *)
+#[local] Definition at_vars (c : option subst) :=
+  option_map (fun sb => (sb_types sb "U", sb_sizes sb "N", sb_kinds sb "S")) c.
+
+(** [(map to-int (list u1 u2 u3))]: [S := (list _ uint)], [N := 3], and
+    [U := int], the result of [to-int] named at [uint]. *)
+Example leastb_map_to_int :
+  at_vars (leastb no_defs none_conform no_size prim_resultb map_sig
+             [AFunction (fixed_sig [SgUInt] SgInt); AValue (TList (SLit 3) TUInt)] None)
+  = Some (Some TInt, Some 3%N, Some (KList TUInt)).
+Proof. vm_compute. reflexivity. Qed.
+
+(** [(apply-buf f 0x0102)] with
+    [(define-private (apply-buf (f (function ((buff N)) bool)) (x (buff N))) (f x))]
+    and [f] taking a [(buff 8)]: [N := 2], the argument's size. *)
+Example leastb_apply_buf :
+  let s := {| sg_params := [PReference (RFunction [SgBuff (SzVar "N")] SgBool);
+                            PValue (SgBuff (SzVar "N"))];
+              sg_rest := None; sg_result := SgBool; sg_conds := [] |} in
+  option_map (fun sb => sb_sizes sb "N")
+    (leastb no_defs none_conform no_size prim_resultb s
+       [AFunction (fixed_sig [SgBuff (SzLit 8)] SgBool); AValue (TBuff (SLit 2))] None)
+  = Some (Some 2%N).
+Proof. vm_compute. reflexivity. Qed.
+
+End LeastComputeExamples.
