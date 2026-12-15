@@ -3603,3 +3603,240 @@ Example subsb_examples (x : trait_id) :
   /\ subsb TNever TInt = false
   /\ subsb (TTrait x) TPrincipal = false.
 Proof. repeat split. Qed.
+
+(** *** Joins in the size order
+
+    Below a set of types with a join, a set below it member by member in
+    [≤s] has a join, and that join is [≤s]-below ([join_below_s]). Each
+    rule of the join applies to the smaller set too: the members have
+    the same shapes, with smaller bounds, so the largest bound is no
+    larger and the components join below; [never] members are [never]
+    in both; and principal-like members are the same, so they join the
+    same way. *)
+
+(** Building [≤s] at the head, from bounds and components. *)
+Lemma subsb_buff (j a : N) : (j <= a)%N -> subsb (TBuff (SLit j)) (TBuff (SLit a)) = true.
+Proof. intros H. apply N.leb_le in H. cbn [subsb]. now rewrite H, orb_true_r. Qed.
+
+Lemma subsb_ascii (j a : N) : (j <= a)%N -> subsb (TAscii (SLit j)) (TAscii (SLit a)) = true.
+Proof. intros H. apply N.leb_le in H. cbn [subsb]. now rewrite H, orb_true_r. Qed.
+
+Lemma subsb_utf8 (j a : N) : (j <= a)%N -> subsb (TUtf8 (SLit j)) (TUtf8 (SLit a)) = true.
+Proof. intros H. apply N.leb_le in H. cbn [subsb]. now rewrite H, orb_true_r. Qed.
+
+Lemma subsb_list (j a : N) (e u : ty) :
+  (j <= a)%N -> subsb e u = true -> subsb (TList (SLit j) e) (TList (SLit a) u) = true.
+Proof. intros H He. apply N.leb_le in H. cbn [subsb]. now rewrite H, He, orb_true_r. Qed.
+
+Lemma subsb_optional (e u : ty) : subsb e u = true -> subsb (TOptional e) (TOptional u) = true.
+Proof. intros He. cbn [subsb]. now rewrite He, orb_true_r. Qed.
+
+Lemma subsb_response (e1 e2 u1 u2 : ty) :
+  subsb e1 u1 = true -> subsb e2 u2 = true -> subsb (TResponse e1 e2) (TResponse u1 u2) = true.
+Proof. intros H1 H2. cbn [subsb]. now rewrite H1, H2, orb_true_r. Qed.
+
+Lemma subsb_tuple (gs us : list (string * ty)) :
+  fields_forall2b subsb gs us = true -> subsb (TTuple gs) (TTuple us) = true.
+Proof. intros H. cbn [subsb]. now rewrite H, orb_true_r. Qed.
+
+(** A list related member by member to an image is an image, of a list
+    related member by member, when each member below an image is one. *)
+Lemma Forall2_image {E C} (Rel : E -> E -> Prop) (f : C -> E) (Q : C -> C -> Prop)
+    (l1 : list E) (ps2 : list C) :
+  (forall a p2, Rel a (f p2) -> exists p1, a = f p1 /\ Q p1 p2) ->
+  Forall2 Rel l1 (map f ps2) -> exists ps1, l1 = map f ps1 /\ Forall2 Q ps1 ps2.
+Proof.
+  intros Hinv. revert l1. induction ps2 as [| p2 ps2 IH]; intros l1 H.
+  - inversion H; subst. now exists [].
+  - inversion H as [| a b l1' l2' Hab Hrest]; subst.
+    destruct (Hinv _ _ Hab) as (p1 & -> & Hq). destruct (IH _ Hrest) as (ps1 & -> & Hqs).
+    exists (p1 :: ps1). split; [reflexivity | now constructor].
+Qed.
+
+Lemma Forall2_map_both {A B C D} (R : A -> B -> Prop) (S : C -> D -> Prop) (f : A -> C)
+    (g : B -> D) (l1 : list A) (l2 : list B) :
+  (forall a b, R a b -> S (f a) (g b)) -> Forall2 R l1 l2 -> Forall2 S (map f l1) (map g l2).
+Proof. intros H. induction 1; constructor; auto. Qed.
+
+Lemma Forall2_nonempty {A B} (R : A -> B -> Prop) (l1 : list A) (l2 : list B) :
+  Forall2 R l1 l2 -> l2 <> [] -> l1 <> [].
+Proof. intros H Hne ->. inversion H; subst. contradiction. Qed.
+
+(** Below a list of sizeless types, member by member, is the list. *)
+Lemma Forall2_sizeless (l1 l2 : list ty) :
+  Forall (fun t => sizeless t = true) l2 ->
+  Forall2 (fun a b => subsb a b = true) l1 l2 -> l1 = l2.
+Proof.
+  intros Hs H. induction H as [| a b l1 l2 Hab _ IH]; [reflexivity |].
+  inversion Hs as [| ? ? Hb Hs']; subst.
+  now rewrite (s_below_sizeless b a Hb Hab), (IH Hs').
+Qed.
+
+Lemma principal_like_sizeless (t : ty) : principal_like t = true -> sizeless t = true.
+Proof. destruct t; try discriminate; reflexivity. Qed.
+
+(** [never] is below [never] only, and above [never] only. *)
+Lemma subsb_never_iff (a b : ty) : subsb a b = true -> is_never a = is_never b.
+Proof.
+  intros H. destruct (is_never b) eqn:Eb.
+  - destruct b; try discriminate Eb. now rewrite (s_below_sizeless TNever a eq_refl H).
+  - destruct (is_never a) eqn:Ea; [| reflexivity].
+    destruct a; try discriminate Ea. rewrite (s_above_sizeless TNever b eq_refl H) in Eb.
+    discriminate Eb.
+Qed.
+
+Lemma Forall2_drop_never (l1 l2 : list ty) :
+  Forall2 (fun a b => subsb a b = true) l1 l2 ->
+  Forall2 (fun a b => subsb a b = true) (drop_never l1) (drop_never l2).
+Proof.
+  induction 1 as [| a b l1 l2 Hab _ IH]; [constructor |].
+  unfold drop_never in *. cbn. rewrite (subsb_never_iff a b Hab).
+  destruct (is_never b); cbn; [exact IH | now constructor].
+Qed.
+
+Lemma max_bound_Forall2 (ns1 ns2 : list N) :
+  Forall2 (fun a b => (a <= b)%N) ns1 ns2 -> (max_bound ns1 <= max_bound ns2)%N.
+Proof.
+  induction 1 as [| a b l l' Hab _ IH]; [apply N.le_refl |].
+  change (N.max a (max_bound l) <= N.max b (max_bound l'))%N. lia.
+Qed.
+
+(** A field list below a field list starts the same way. *)
+Lemma s_below_fields (x : string) (a2 : ty) (fs1 rest2 : list (string * ty)) :
+  fields_forall2b subsb fs1 ((x, a2) :: rest2) = true ->
+  exists a1 rest1, fs1 = (x, a1) :: rest1 /\ subsb a1 a2 = true
+                   /\ fields_forall2b subsb rest1 rest2 = true.
+Proof.
+  destruct fs1 as [| [y a1] rest1]; cbn; [discriminate |].
+  intros H. apply andb_prop in H as [H Hr]. apply andb_prop in H as [Hyx Ha].
+  apply String.eqb_eq in Hyx as ->. eauto.
+Qed.
+
+Theorem join_below_s defs conforms (l2 : list ty) (t2 : ty) :
+  is_join defs conforms l2 t2 ->
+  forall l1, Forall2 (fun a b => subsb a b = true) l1 l2 ->
+  exists t1, is_join defs conforms l1 t1 /\ subsb t1 t2 = true.
+Proof.
+  revert l2 t2.
+  apply (is_join_mut defs conforms
+           (fun l2 t2 _ => forall l1, Forall2 (fun a b => subsb a b = true) l1 l2 ->
+                           exists t1, is_join defs conforms l1 t1 /\ subsb t1 t2 = true)
+           (fun l2 t2 _ => forall l1, Forall2 (fun a b => subsb a b = true) l1 l2 ->
+                           exists t1, join_shape defs conforms l1 t1 /\ subsb t1 t2 = true)
+           (fun fss2 gs2 _ => forall fss1,
+                Forall2 (fun fs gs => fields_forall2b subsb fs gs = true) fss1 fss2 ->
+                exists gs1, fields_join defs conforms fss1 gs1
+                            /\ fields_forall2b subsb gs1 gs2 = true)).
+  (* All [never]: so is the smaller set. *)
+  1: intros l2 Hne Hall l1 H; exists TNever; split; [| apply subsb_refl];
+     apply J_never; [exact (Forall2_nonempty _ _ _ H Hne) |];
+     clear Hne; revert Hall; induction H as [| a b l1 l2 Hab _ IH]; intros Hall; [constructor |];
+     inversion Hall as [| ? ? Hb Hall']; subst;
+     constructor; [exact (s_below_sizeless TNever a eq_refl Hab) | exact (IH Hall')].
+  (* The members other than [never]. *)
+  1: intros l2 t2 _ IH l1 H; destruct (IH _ (Forall2_drop_never _ _ H)) as (t1 & Hj & Ht);
+     exists t1; split; [now apply J_shape | exact Ht].
+  (* [int], [uint], [bool]: the smaller set is the same. *)
+  1-3: intros l2 Hne Hall l1 H;
+       rewrite (Forall2_sizeless l1 l2 (Forall_impl _ (fun t Ht => eq_ind_r _ eq_refl Ht) Hall) H);
+       eexists; (split; [| apply subsb_refl]); constructor; assumption.
+  (* Buffers and strings: bounds no larger. *)
+  1-3: intros ns2 Hne l1 H;
+       first [ destruct (Forall2_image _ (fun n => TBuff (SLit n)) (fun a b => (a <= b)%N) l1 ns2
+                           (fun a n2 Ha => s_below_buff n2 a Ha) H) as (ns1 & -> & Hns)
+             | destruct (Forall2_image _ (fun n => TAscii (SLit n)) (fun a b => (a <= b)%N) l1 ns2
+                           (fun a n2 Ha => s_below_ascii n2 a Ha) H) as (ns1 & -> & Hns)
+             | destruct (Forall2_image _ (fun n => TUtf8 (SLit n)) (fun a b => (a <= b)%N) l1 ns2
+                           (fun a n2 Ha => s_below_utf8 n2 a Ha) H) as (ns1 & -> & Hns) ];
+       eexists; split;
+       [ constructor; exact (Forall2_nonempty _ _ _ Hns Hne)
+       | first [apply subsb_buff | apply subsb_ascii | apply subsb_utf8];
+         exact (max_bound_Forall2 _ _ Hns) ].
+  (* Lists: bounds no larger, element types joining below. *)
+  - intros ps2 e2 Hne _ IH l1 H.
+    destruct (Forall2_image _ (fun p => TList (SLit (fst p)) (snd p))
+                (fun p1 p2 => (fst p1 <= fst p2)%N /\ subsb (snd p1) (snd p2) = true) l1 ps2
+                (fun a p2 Ha => match s_below_list (fst p2) (snd p2) a Ha with
+                                | ex_intro _ n (ex_intro _ e (conj E (conj Hn He))) =>
+                                    ex_intro _ (n, e) (conj E (conj Hn He))
+                                end) H)
+      as (ps1 & -> & Hps).
+    destruct (IH (map snd ps1)) as (e1 & Hj & He).
+    { apply (Forall2_map_both _ _ snd snd _ _ (fun p1 p2 H => proj2 H) Hps). }
+    exists (TList (SLit (max_bound (map fst ps1))) e1). split.
+    + constructor; [exact (Forall2_nonempty _ _ _ Hps Hne) | exact Hj].
+    + apply subsb_list; [| exact He].
+      apply max_bound_Forall2, (Forall2_map_both _ _ fst fst _ _ (fun p1 p2 H => proj1 H) Hps).
+  (* Optionals and responses: the components joining below. *)
+  - intros ts2 e2 Hne _ IH l1 H.
+    destruct (Forall2_image _ TOptional (fun a b => subsb a b = true) l1 ts2
+                (fun a u Ha => s_below_optional u a Ha) H) as (ts1 & -> & Hts).
+    destruct (IH ts1 Hts) as (e1 & Hj & He). exists (TOptional e1). split.
+    + constructor; [exact (Forall2_nonempty _ _ _ Hts Hne) | exact Hj].
+    + now apply subsb_optional.
+  - intros ps2 a2 b2 Hne _ IH1 _ IH2 l1 H.
+    destruct (Forall2_image _ (fun p => TResponse (fst p) (snd p))
+                (fun p1 p2 => subsb (fst p1) (fst p2) = true /\ subsb (snd p1) (snd p2) = true)
+                l1 ps2
+                (fun a p2 Ha => match s_below_response (fst p2) (snd p2) a Ha with
+                                | ex_intro _ e1 (ex_intro _ e2 (conj E (conj H1 H2))) =>
+                                    ex_intro _ (e1, e2) (conj E (conj H1 H2))
+                                end) H)
+      as (ps1 & -> & Hps).
+    destruct (IH1 (map fst ps1)) as (a1 & Ha1 & Ha).
+    { apply (Forall2_map_both _ _ fst fst _ _ (fun p1 p2 H => proj1 H) Hps). }
+    destruct (IH2 (map snd ps1)) as (b1 & Hb1 & Hb).
+    { apply (Forall2_map_both _ _ snd snd _ _ (fun p1 p2 H => proj2 H) Hps). }
+    exists (TResponse a1 b1). split.
+    + constructor; [exact (Forall2_nonempty _ _ _ Hps Hne) | exact Ha1 | exact Hb1].
+    + now apply subsb_response.
+  (* Tuples: field by field. *)
+  - intros fss2 gs2 Hne _ IH l1 H.
+    destruct (Forall2_image _ TTuple (fun fs gs => fields_forall2b subsb fs gs = true) l1 fss2
+                (fun a gs Ha => s_below_tuple gs a Ha) H) as (fss1 & -> & Hfss).
+    destruct (IH fss1 Hfss) as (gs1 & Hj & Hg). exists (TTuple gs1). split.
+    + constructor; [exact (Forall2_nonempty _ _ _ Hfss Hne) | exact Hj].
+    + now apply subsb_tuple.
+  (* Principal-like members: the smaller set is the same. *)
+  - intros l2 m Hpl Hup Huniq l1 H.
+    rewrite (Forall2_sizeless l1 l2 (Forall_impl _ (fun t Ht => principal_like_sizeless t Ht) Hpl) H).
+    exists m. split; [now apply JS_member | apply subsb_refl].
+  - intros l2 Hne Hpl Hnot l1 H.
+    rewrite (Forall2_sizeless l1 l2 (Forall_impl _ (fun t Ht => principal_like_sizeless t Ht) Hpl) H).
+    exists TPrincipal. split; [now apply JS_principal | apply subsb_refl].
+  (* Field lists: empty, or the same first name, joining below. *)
+  - intros fss2 Hall fss1 H. exists []. split; [| reflexivity].
+    apply FJ_nil. revert Hall. induction H as [| fs1 fs2 fss1 fss2 Hf _ IH]; intros Hall;
+      [constructor |].
+    inversion Hall as [| ? ? Hfs2 Hall']; subst.
+    constructor; [| exact (IH Hall')].
+    destruct fs1 as [| [y a] fs1]; [reflexivity | cbn in Hf; discriminate Hf].
+  - intros x ps2 u2 gs2 _ IH1 _ IH2 fss1 H.
+    destruct (Forall2_image _ (fun p => (x, fst p) :: snd p)
+                (fun p1 p2 => subsb (fst p1) (fst p2) = true
+                              /\ fields_forall2b subsb (snd p1) (snd p2) = true)
+                fss1 ps2
+                (fun fs p2 Hfs => match s_below_fields x (fst p2) fs (snd p2) Hfs with
+                                  | ex_intro _ a1 (ex_intro _ r1 (conj E (conj H1 H2))) =>
+                                      ex_intro _ (a1, r1) (conj E (conj H1 H2))
+                                  end) H)
+      as (ps1 & -> & Hps).
+    destruct (IH1 (map fst ps1)) as (u1 & Hu1 & Hu).
+    { apply (Forall2_map_both _ _ fst fst _ _ (fun p1 p2 H => proj1 H) Hps). }
+    destruct (IH2 (map snd ps1)) as (gs1 & Hg1 & Hg).
+    { apply (Forall2_map_both _ _ snd snd _ _ (fun p1 p2 H => proj2 H) Hps). }
+    exists ((x, u1) :: gs1). split; [now apply FJ_cons |].
+    cbn [fields_forall2b]. now rewrite String.eqb_refl, Hu, Hg.
+Qed.
+
+(** [[(list 1 (buff 2)); (list 2 (buff 1))]] is below
+    [[(list 1 (buff 4)); (list 3 (buff 1))]] member by member: their joins
+    are [(list 2 (buff 2))] and [(list 3 (buff 4))], the first [≤s]-below
+    the second. *)
+Example join_below_s_example :
+  let l1 := [TList (SLit 1) (TBuff (SLit 2)); TList (SLit 2) (TBuff (SLit 1))] in
+  let l2 := [TList (SLit 1) (TBuff (SLit 4)); TList (SLit 3) (TBuff (SLit 1))] in
+  join (fun _ => None) (fun _ _ => false) l1 = Some (TList (SLit 2) (TBuff (SLit 2)))
+  /\ join (fun _ => None) (fun _ _ => false) l2 = Some (TList (SLit 3) (TBuff (SLit 4)))
+  /\ subsb (TList (SLit 2) (TBuff (SLit 2))) (TList (SLit 3) (TBuff (SLit 4))) = true.
+Proof. vm_compute. repeat split. Qed.
