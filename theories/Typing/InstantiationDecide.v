@@ -991,4 +991,193 @@ Section LeastValue.
     - intros s u d _ _ n j Hin. cbn in Hin. contradiction.
     - intros x u d _ _ n j Hin. cbn in Hin. contradiction.
   Qed.
+
+  (** *** Lowering sizes to their lower bounds
+
+      The converse direction, for completeness: when a least
+      instantiation exists, the candidate is an instantiation too. The
+      candidate agrees with it on types and kinds, and its sizes are no
+      larger but still at least the lower bounds. An instantiation
+      whose sizes are lowered that way is still one ([lower_sizes]):
+      every argument below the parameter type under the first is below
+      it under the second. This needs sizes in the parameter type to be
+      numerals or variables ([simple_ty]): a lowered variable inside a
+      sum could take the sum below an argument's size. *)
+
+  (** [σ'] gives the type and kind variables of [t] what [σ] gives
+      them. *)
+  Definition agree (sb sb' : subst) (t : sig_ty) : Prop :=
+    forall v, In v (ty_vars t) ->
+      match v with
+      | VType x => sb_types sb' x = sb_types sb x
+      | VKind x => sb_kinds sb' x = sb_kinds sb x
+      | VSize _ => True
+      end.
+
+  (** If [σ] instantiates [t], and [σ'] gives the same types and kinds
+      and a size to each size variable, [σ'] instantiates it too, to a
+      type that every argument below [t[σ]] is below, provided [σ']'s
+      sizes are at least the argument's at their positions. *)
+  Theorem lower_sizes (sb sb' : subst) (t : sig_ty) :
+    simple_ty t = true -> forall u, app sb t = Some u -> agree sb sb' t ->
+    (forall n, In (VSize n) (ty_vars t) -> sb_sizes sb' n <> None) ->
+    exists u', app sb' t = Some u'
+               /\ forall d, sub d u = true -> bounds_below sb' t d -> sub d u' = true.
+  Proof.
+    revert t.
+    apply (sig_ty_size_ind
+             (fun t => simple_ty t = true -> forall u, app sb t = Some u -> agree sb sb' t ->
+                       (forall n, In (VSize n) (ty_vars t) -> sb_sizes sb' n <> None) ->
+                       exists u', app sb' t = Some u'
+                         /\ forall d, sub d u = true -> bounds_below sb' t d -> sub d u' = true)
+             (fun _ => True)); try (intros; exact I).
+    (* No variable: the same type. *)
+    1-5: intros _ u Hu _ _; exists u; split; [exact Hu | intros d Hd _; exact Hd].
+    (* Buffers and strings: a numeral bound is unchanged, and a variable
+       bound covers the argument's. *)
+    1-3: intros sz _ Hs u Hu _ Hdef; cbn in Hs;
+         destruct sz as [l | x | | | |]; try discriminate Hs;
+         [ exists u; split; [exact Hu | intros d Hd _; exact Hd] |];
+         cbn in Hu; destruct (sb_sizes sb x) as [a |] eqn:Ea; cbn in Hu; [| discriminate];
+         injection Hu as <-;
+         destruct (sb_sizes sb' x) as [a' |] eqn:Ea';
+         [| exfalso; apply (Hdef x); [now left | exact Ea']];
+         eexists; split; [cbn; rewrite Ea'; reflexivity |];
+         intros d Hd Hb; destruct (is_never d) eqn:En;
+         [destruct d; try discriminate En; apply sub_never |];
+         first [ destruct (below_buff_at a d En Hd) as (j & -> & _); apply sub_buff
+               | destruct (below_ascii_at a d En Hd) as (j & -> & _); apply sub_ascii
+               | destruct (below_utf8_at a d En Hd) as (j & -> & _); apply sub_utf8 ];
+         destruct (Hb x j) as (m & Hm & Hle); [now left |];
+         rewrite Ea' in Hm; injection Hm as <-; exact Hle.
+    (* Lists. *)
+    - intros sz t _ IH Hs u Hu Hag Hdef. cbn [simple_ty] in Hs.
+      apply andb_true_iff in Hs as [Hsz Ht].
+      rewrite app_list in Hu.
+      destruct (eval_size serialized_size sb None sz) as [a |] eqn:Ea;
+        destruct (app sb t) as [v |] eqn:Ev; cbn in Hu; try discriminate.
+      injection Hu as <-.
+      destruct (IH Ht v eq_refl) as (v' & Ev' & Hlow).
+      { intros w Hw. apply Hag. rewrite ty_vars_list. apply in_app_iff. now right. }
+      { intros n Hn. apply Hdef. rewrite ty_vars_list. apply in_app_iff. now right. }
+      (* The bound under [σ']: the same numeral, or the variable's size. *)
+      assert (Ha' : exists a', eval_size serialized_size sb' None sz = Some a').
+      { destruct sz as [l | x | | | |]; try discriminate Hsz.
+        - now exists l.
+        - destruct (sb_sizes sb' x) as [a' |] eqn:E; [now exists a' |].
+          exfalso. apply (Hdef x); [| exact E].
+          rewrite ty_vars_list. apply in_app_iff. left. now left. }
+      destruct Ha' as (a' & Ea').
+      exists (TList (SLit a') v'). split; [rewrite app_list, Ea', Ev'; reflexivity |].
+      intros d Hd Hb. destruct (is_never d) eqn:En; [destruct d; try discriminate En; apply sub_never |].
+      destruct (below_list_at a v d En Hd) as (j & e & -> & Hle & He).
+      apply sub_list.
+      + destruct sz as [l | x | | | |]; try discriminate Hsz.
+        * cbn in Ea, Ea'. injection Ea as <-. injection Ea' as <-. exact Hle.
+        * destruct (Hb x j) as (m & Hm & Hle'); [cbn [positions]; apply in_app_iff; left; now left |].
+          cbn in Ea'. rewrite Ea' in Hm. injection Hm as <-. exact Hle'.
+      + apply Hlow; [exact He |]. intros n j' Hin. apply Hb. cbn [positions].
+        apply in_app_iff. now right.
+    - intros t IH Hs u Hu Hag Hdef. cbn [simple_ty] in Hs. rewrite app_optional in Hu.
+      destruct (app sb t) as [v |] eqn:Ev; cbn in Hu; [| discriminate]. injection Hu as <-.
+      destruct (IH Hs v eq_refl Hag Hdef) as (v' & Ev' & Hlow).
+      exists (TOptional v'). split; [rewrite app_optional, Ev'; reflexivity |].
+      intros d Hd Hb. destruct (is_never d) eqn:En; [destruct d; try discriminate En; apply sub_never |].
+      destruct (below_optional_at v d En Hd) as (e & -> & He).
+      apply sub_optional, Hlow; [exact He | exact Hb].
+    - intros t1 t2 IH1 IH2 Hs u Hu Hag Hdef. cbn [simple_ty] in Hs.
+      apply andb_true_iff in Hs as [Hs1 Hs2].
+      rewrite app_response in Hu.
+      destruct (app sb t1) as [v1 |] eqn:Ev1, (app sb t2) as [v2 |] eqn:Ev2;
+        cbn in Hu; try discriminate.
+      injection Hu as <-.
+      destruct (IH1 Hs1 v1 eq_refl) as (v1' & Ev1' & Hlow1).
+      { intros w Hw. apply Hag. rewrite ty_vars_response. apply in_app_iff. now left. }
+      { intros n Hn. apply Hdef. rewrite ty_vars_response. apply in_app_iff. now left. }
+      destruct (IH2 Hs2 v2 eq_refl) as (v2' & Ev2' & Hlow2).
+      { intros w Hw. apply Hag. rewrite ty_vars_response. apply in_app_iff. now right. }
+      { intros n Hn. apply Hdef. rewrite ty_vars_response. apply in_app_iff. now right. }
+      exists (TResponse v1' v2'). split; [rewrite app_response, Ev1', Ev2'; reflexivity |].
+      intros d Hd Hb. destruct (is_never d) eqn:En; [destruct d; try discriminate En; apply sub_never |].
+      destruct (below_response_at v1 v2 d En Hd) as (e1 & e2 & -> & He1 & He2).
+      apply sub_response.
+      + apply Hlow1; [exact He1 |]. intros n j Hin. apply Hb. cbn [positions].
+        apply in_app_iff. now left.
+      + apply Hlow2; [exact He2 |]. intros n j Hin. apply Hb. cbn [positions].
+        apply in_app_iff. now right.
+    (* Tuples: field by field. *)
+    - intros fs IH Hs u Hu Hag Hdef. rewrite simple_ty_tuple in Hs. rewrite app_tuple in Hu.
+      unfold agree in Hag. rewrite ty_vars_tuple in Hag, Hdef.
+      destruct (apply_fields serialized_size sb None fs) as [us |] eqn:Eus;
+        cbn in Hu; [| discriminate].
+      injection Hu as <-.
+      cut (exists us', apply_fields serialized_size sb' None fs = Some us'
+                       /\ forall gs, fields_forall2b sub gs us = true ->
+                          (forall n j, In (VSize n, CSize j) (positions_fields fs gs) ->
+                                       exists m, sb_sizes sb' n = Some m /\ (j <= m)%N) ->
+                          fields_forall2b sub gs us' = true).
+      { intros (us' & Eus' & Hlow). exists (TTuple us').
+        split; [rewrite app_tuple, Eus'; reflexivity |].
+        intros d Hd Hb. destruct (is_never d) eqn:En; [destruct d; try discriminate En; apply sub_never |].
+        destruct (below_tuple_at us d En Hd) as (gs & -> & Hf).
+        apply sub_tuple, Hlow; [exact Hf |]. intros n j Hin. apply Hb.
+        rewrite positions_tuple. exact Hin. }
+      revert us Eus Hs Hag Hdef. induction IH as [| [x t] fs' Ht _ IHrec]; intros us Eus Hs Hag Hdef.
+      + cbn in Eus. injection Eus as <-. exists []. split; [reflexivity |].
+        intros [| [y g] gs] Hf _; [reflexivity | cbn in Hf; discriminate].
+      + cbn [apply_fields simple_fields fields_vars] in Eus, Hs, Hag, Hdef.
+        apply andb_true_iff in Hs as [Hst Hsr].
+        destruct (app sb t) as [v |] eqn:Ev; [| cbn in Eus; discriminate].
+        destruct (apply_fields serialized_size sb None fs') as [vs |] eqn:Evs;
+          cbn in Eus; [| discriminate].
+        injection Eus as <-.
+        destruct (Ht Hst v Ev) as (v' & Ev' & Hlow).
+        { intros w Hw. apply Hag. apply in_app_iff. now left. }
+        { intros n Hn. apply Hdef. apply in_app_iff. now left. }
+        destruct (IHrec vs eq_refl Hsr) as (vs' & Evs' & Hlows).
+        { intros w Hw. apply Hag. apply in_app_iff. now right. }
+        { intros n Hn. apply Hdef. apply in_app_iff. now right. }
+        cbn [snd] in Ev', Hlow.
+        exists ((x, v') :: vs'). split; [cbn [apply_fields]; now rewrite Ev', Evs' |].
+        intros [| [y g] gs'] Hf Hb; [cbn in Hf; discriminate |].
+        rewrite fields_forall2b_cons in Hf |- *.
+        apply andb_true_iff in Hf as [Hf Hrest]. apply andb_true_iff in Hf as [Hyx Hg].
+        assert (Hg' : sub g v' = true).
+        { apply Hlow; [exact Hg |]. intros n j Hin. apply Hb. cbn [positions_fields].
+          apply in_app_iff. now left. }
+        assert (Hr' : fields_forall2b sub gs' vs' = true).
+        { apply Hlows; [exact Hrest |]. intros n j Hin. apply Hb. cbn [positions_fields].
+          apply in_app_iff. now right. }
+        now rewrite Hyx, Hg', Hr'.
+    (* A type variable: the same type. *)
+    - intros x _ u Hu Hag _. exists u. split; [| intros d Hd _; exact Hd].
+      cbn in Hu |- *. rewrite (Hag (VType x)); [exact Hu | now left].
+    (* A sequence of a kind variable: the same kind, and the bound as for
+       a buffer. *)
+    - intros s sz _ Hs u Hu Hag Hdef. cbn [simple_ty] in Hs. rewrite app_seq in Hu.
+      destruct (sb_kinds sb s) as [k |] eqn:Ek,
+        (eval_size serialized_size sb None sz) as [a |] eqn:Ea; cbn in Hu; try discriminate.
+      injection Hu as <-.
+      assert (Ek' : sb_kinds sb' s = Some k) by (rewrite (Hag (VKind s)); [exact Ek | now left]).
+      destruct sz as [l | x | | | |]; try discriminate Hs.
+      + exists (seq_ty k (SLit l)). cbn in Ea. injection Ea as <-.
+        split; [cbn; now rewrite Ek' | intros d Hd _; exact Hd].
+      + destruct (sb_sizes sb' x) as [a' |] eqn:Ea';
+          [| exfalso; apply (Hdef x); [right; now left | exact Ea']].
+        exists (seq_ty k (SLit a')). split; [cbn; now rewrite Ek', Ea' |].
+        intros d Hd Hb. destruct (is_never d) eqn:En; [destruct d; try discriminate En; apply sub_never |].
+        destruct k as [| | | el]; cbn [seq_ty] in Hd |- *;
+          first [ destruct (below_buff_at a d En Hd) as (j & -> & _); apply sub_buff
+                | destruct (below_ascii_at a d En Hd) as (j & -> & _); apply sub_ascii
+                | destruct (below_utf8_at a d En Hd) as (j & -> & _); apply sub_utf8
+                | destruct (below_list_at a el d En Hd) as (j & e & -> & _ & He);
+                  apply sub_list; [| exact He] ];
+          (destruct (Hb x j) as (m & Hm & Hle); [cbn; right; now left |]);
+          rewrite Ea' in Hm; injection Hm as <-; exact Hle.
+    (* An element type: the same kind. *)
+    - intros s _ u Hu Hag _. exists u. split; [| intros d Hd _; exact Hd].
+      cbn in Hu |- *. rewrite (Hag (VKind s)); [exact Hu | now left].
+    (* A trait: the same type. *)
+    - intros x _ u Hu _ _. exists u. split; [exact Hu | intros d Hd _; exact Hd].
+  Qed.
 End LeastValue.
