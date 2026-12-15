@@ -1477,3 +1477,112 @@ Example concat_mixed_least_valueb :
 Proof. vm_compute. reflexivity. Qed.
 
 End LeastValueExamples.
+
+(** ** The least value instantiation is unique
+
+    Two least value instantiations of a definition for the same
+    arguments give each of its variables the same value
+    ([least_value_unique]):
+    - a type or kind variable is the join of the same lower bounds, and
+      a set has one join ([join_of_unique], [kind_join_of_unique]);
+    - a size variable is at most the other's, since each is minimal and
+      each is an instantiation;
+    - a variable a type argument fixes is that argument in both, and no
+      variable is fixed by a reference, since a value instantiation has
+      none.
+    So the definition a function argument names has one instance, and
+    the result of [least_valueb] stands for every least value
+    instantiation. *)
+
+(** [σ1] and [σ2] give each of the variables [vs] the same value. *)
+Definition same_on (sb1 sb2 : subst) (vs : list sig_var) : Prop :=
+  forall v, In v vs ->
+    match v with
+    | VType x => sb_types sb1 x = sb_types sb2 x
+    | VSize n => sb_sizes sb1 n = sb_sizes sb2 n
+    | VKind s => sb_kinds sb1 s = sb_kinds sb2 s
+    end.
+
+Section Unique.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+
+  (** The hypothesis of [join_spec], through [join_list_spec] and
+      [kind_join_spec]. It is a hypothesis because [conforms] is a
+      parameter, provided by the host ([Host.Abi]), where it will become
+      a lemma. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+
+  (** A set of types has at most one join. *)
+  Lemma join_of_unique (L : ty -> Prop) (t1 t2 : ty) :
+    join_of defs conforms L t1 -> join_of defs conforms L t2 -> t1 = t2.
+  Proof.
+    intros H1 H2. destruct H1 as (l & Hl & Hj).
+    assert (E1 : join_list defs conforms l = Some t1)
+      by (apply (join_list_spec defs conforms conforms_sub_trait L); [exact Hl | now exists l]).
+    assert (E2 : join_list defs conforms l = Some t2)
+      by (apply (join_list_spec defs conforms conforms_sub_trait L); [exact Hl | exact H2]).
+    congruence.
+  Qed.
+
+  (** A set of kinds has at most one join. *)
+  Lemma kind_join_of_unique (L : seq_kind -> Prop) (k1 k2 : seq_kind) :
+    kind_join_of defs conforms L k1 -> kind_join_of defs conforms L k2 -> k1 = k2.
+  Proof.
+    intros H1 H2. destruct H1 as (l & Hl & Hk).
+    assert (E1 : kind_join defs conforms l = Some k1)
+      by (apply (kind_join_spec defs conforms conforms_sub_trait L); [exact Hl | now exists l]).
+    assert (E2 : kind_join defs conforms l = Some k2)
+      by (apply (kind_join_spec defs conforms conforms_sub_trait L); [exact Hl | exact H2]).
+    congruence.
+  Qed.
+
+  Theorem least_value_unique (sb1 sb2 : subst) (g : signature) (args : list arg)
+      (ra : option rest_args) :
+    least_value defs conforms serialized_size sb1 g args ra ->
+    least_value defs conforms serialized_size sb2 g args ra ->
+    same_on sb1 sb2 (fixed_vars g ++ used_vars g).
+  Proof.
+    intros (Hinst1 & Ht1 & Hs1 & Hk1) (Hinst2 & Ht2 & Hs2 & Hk2) v Hv.
+    pose proof Hinst1 as (Has1 & Hp1 & _). pose proof Hinst2 as (Has2 & Hp2 & _).
+    rewrite Forall_forall in Has1, Has2.
+    assert (Hnoref : forall r, ~ In (PReference r) (sg_params g))
+      by (intros r; exact (value_inst_no_ref defs conforms serialized_size sb1 g args ra r Hinst1)).
+    destruct v as [x | n | s].
+    - (* Fixed by a type argument: the argument in both. *)
+      destruct (existsb (fun p => match p with PType z => String.eqb z x | _ => false end)
+                  (sg_params g)) eqn:EP.
+      + apply existsb_exists in EP as (p & Hp & Ep).
+        destruct p as [| | | z]; try discriminate Ep. apply String.eqb_eq in Ep as ->.
+        destruct (Forall2_combine_left _ _ _ _ Hp1 Hp) as (b & Hin & Ho1).
+        pose proof (Forall2_combine _ _ _ _ _ Hp2 Hin) as Ho2.
+        inversion Ho1 as [| | ? u1 U1]; subst. inversion Ho2 as [| | ? u2 U2]; subst.
+        now rewrite U1, U2.
+      + (* Otherwise not fixed: the join of the same lower bounds. *)
+        assert (Hnf : ~ type_fixed g x).
+        { intros [HP | [HR | HE]].
+          - assert (existsb (fun p => match p with PType z => String.eqb z x | _ => false end)
+                      (sg_params g) = true)
+              by (apply existsb_exists; exists (PType x);
+                  split; [exact HP | apply String.eqb_refl]).
+            congruence.
+          - destruct (ref_vars_param g _ HR) as (r & Hr). exact (Hnoref r Hr).
+          - destruct (event_only_param g _ HE) as (r & Hr). exact (Hnoref r Hr). }
+        destruct (Ht1 x Hv Hnf) as (t1 & T1 & J1), (Ht2 x Hv Hnf) as (t2 & T2 & J2).
+        rewrite T1, T2. f_equal. exact (join_of_unique _ t1 t2 J1 J2).
+    - (* A size variable: each minimal, each an instantiation. *)
+      specialize (Has1 _ Hv). specialize (Has2 _ Hv). cbn in Has1, Has2.
+      destruct (sb_sizes sb1 n) as [k1 |] eqn:K1; [| contradiction].
+      destruct (sb_sizes sb2 n) as [k2 |] eqn:K2; [| contradiction].
+      f_equal. apply N.le_antisymm.
+      + exact (Hs1 n k1 K1 Hv sb2 k2 Hinst2 K2).
+      + exact (Hs2 n k2 K2 Hv sb1 k1 Hinst1 K1).
+    - (* A kind variable: the join of the same lower bounds. *)
+      assert (Hnr : ~ In (VKind s) (ref_vars g)).
+      { intros HR. destruct (ref_vars_param g _ HR) as (r & Hr). exact (Hnoref r Hr). }
+      destruct (Hk1 s Hv Hnr) as (k1 & K1 & J1), (Hk2 s Hv Hnr) as (k2 & K2 & J2).
+      rewrite K1, K2. f_equal. exact (kind_join_of_unique _ k1 k2 J1 J2).
+  Qed.
+End Unique.
