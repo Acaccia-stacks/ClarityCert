@@ -1123,6 +1123,127 @@ Section JointCompute.
   Qed.
 End JointCompute.
 
+(** ** The fixpoint reads [σ] off the variables it computes
+
+    The joint fixpoint under [σ] reads only what [σ] gives the other
+    variables: those of the function parameters' types, through
+    [with_results], and the fixed value of a result variable or a size
+    variable of a function result that an argument or a reference fixes.
+    Two substitutions that agree everywhere but on the variables it
+    computes ([agree_off]) have the same fixpoints ([joint_fix_off]).
+    The computed instantiation runs the fixpoint under a substitution
+    whose result variables are not yet computed, and so has the
+    fixpoint of its own. *)
+
+(** [σ1] and [σ2] agree on every variable except the result variables
+    and size variables of function results that nothing fixes. *)
+Definition agree_off (s : signature) (sb1 sb2 : subst) : Prop :=
+  (forall x, ~ (In x (result_vars s) /\ ~ type_fixed s x) -> sb_types sb1 x = sb_types sb2 x)
+  /\ (forall n, ~ (In n (size_result_vars s) /\ ~ size_fixed s n) ->
+                sb_sizes sb1 n = sb_sizes sb2 n)
+  /\ (forall v, sb_kinds sb1 v = sb_kinds sb2 v).
+
+Lemma agree_off_sym (s : signature) (sb1 sb2 : subst) : agree_off s sb1 sb2 -> agree_off s sb2 sb1.
+Proof.
+  intros (Ht & Hz & Hk). split; [| split]; intros; symmetry; auto.
+Qed.
+
+(** With the same result values, they give every variable the same
+    value. *)
+Lemma with_results_off (s : signature) (sb1 sb2 : subst) g z :
+  agree_off s sb1 sb2 -> forall vs, same_on (with_results sb1 s g z) (with_results sb2 s g z) vs.
+Proof.
+  intros (Ht & Hz & Hk) vs v _. destruct v as [y | n | k]; cbn [with_results sb_types sb_sizes sb_kinds].
+  - destruct (existsb (String.eqb y) (result_vars s)) eqn:E; [reflexivity |]. apply Ht.
+    intros [Hy _]. assert (existsb (String.eqb y) (result_vars s) = true)
+      by (apply existsb_exists; exists y; split; [exact Hy | apply String.eqb_refl]).
+    congruence.
+  - destruct (existsb (String.eqb n) (size_result_vars s)) eqn:E; [reflexivity |]. apply Hz.
+    intros [Hn _]. assert (existsb (String.eqb n) (size_result_vars s) = true)
+      by (apply existsb_exists; exists n; split; [exact Hn | apply String.eqb_refl]).
+    congruence.
+  - apply Hk.
+Qed.
+
+(** The join of types depends only on which bounds there are. *)
+Lemma join_of_iff defs conforms (L1 L2 : ty -> Prop) (t : ty) :
+  (forall u, L1 u <-> L2 u) -> join_of defs conforms L1 t -> join_of defs conforms L2 t.
+Proof. intros HL (l & Hl & H). exists l. split; [intros u; rewrite Hl; apply HL | exact H]. Qed.
+
+(** So does the largest of sizes. *)
+Lemma max_of_iff (L1 L2 : N -> Prop) (k : N) : (forall j, L1 j <-> L2 j) -> max_of L1 k -> max_of L2 k.
+Proof.
+  intros HL [Hle Hk]. split; [intros j Hj; apply Hle, HL, Hj |].
+  destruct Hk as [-> | Hk]; [now left | right; apply HL, Hk].
+Qed.
+
+(** A chain of one step relation is a chain of another that includes
+    it. *)
+Lemma joint_chain_impl step1 step2 xs ns n g z h hz :
+  (forall g z g' z', step1 g z g' z' -> step2 g z g' z') ->
+  joint_chain step1 xs ns n g z h hz -> joint_chain step2 xs ns n g z h hz.
+Proof.
+  intros Himpl. revert g z. induction n as [| n IH]; intros g z Hc; cbn in Hc |- *.
+  - destruct Hc as (Hst & Ht & Hz). split; [exact (Himpl _ _ _ _ Hst) | split; assumption].
+  - destruct Hc as (g' & z' & Hst & Hc). exists g', z'. split; [exact (Himpl _ _ _ _ Hst) | exact (IH _ _ Hc)].
+Qed.
+
+Section JointOff.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable inst_result : signature -> subst -> ty -> Prop.
+
+  Local Abbreviation flower := (fun_lower defs conforms serialized_size inst_result).
+
+  (** A function argument's bounds read [σ] only through the types the
+      definition is named at. *)
+  Lemma fun_lower_same (sb1 sb2 : subst) (s : signature) (args : list arg) (v : sig_var) (c : comp) :
+    (forall vs, same_on sb1 sb2 vs) -> flower sb1 s args v c -> flower sb2 s args v c.
+  Proof.
+    intros Hs (qs & r & g & Hin & qs' & fixed & ra' & sb' & rt & Eq & Hrest).
+    exists qs, r, g. split; [exact Hin |]. exists qs', fixed, ra', sb', rt. split; [| exact Hrest].
+    rewrite <- (apply_tys_same serialized_size sb1 sb2 qs); [exact Eq |].
+    apply Forall_forall. intros q _. apply Hs.
+  Qed.
+
+  Lemma joint_step_off (sb1 sb2 : subst) (s : signature) (args : list arg) g z g' z' :
+    agree_off s sb1 sb2 ->
+    joint_step defs conforms serialized_size inst_result sb1 s args g z g' z' ->
+    joint_step defs conforms serialized_size inst_result sb2 s args g z g' z'.
+  Proof.
+    intros Hoff [Ht Hz].
+    assert (Hf : forall v c, flower (with_results sb1 s g z) s args v c
+                             <-> flower (with_results sb2 s g z) s args v c).
+    { intros v c. split; apply fun_lower_same; apply with_results_off;
+        [exact Hoff | exact (agree_off_sym _ _ _ Hoff)]. }
+    split.
+    - intros x Hx. destruct (Ht x Hx) as [H | [Hn Hj]]; [now left | right; split; [exact Hn |]].
+      refine (join_of_iff defs conforms _ _ _ _ Hj). intros u.
+      split; intros [H | H]; [now left | right; apply Hf, H | now left | right; apply Hf, H].
+    - intros n Hn. destruct (Hz n Hn) as [H | [Hnf Hm]]; [now left | right; split; [exact Hnf |]].
+      refine (max_of_iff _ _ _ _ Hm). intros j.
+      split; intros [H | H]; [now left | right; apply Hf, H | now left | right; apply Hf, H].
+  Qed.
+
+  Theorem joint_fix_off (sb1 sb2 : subst) (s : signature) (args : list arg) (ra : option rest_args)
+      (h : string -> ty) (hz : string -> N) :
+    agree_off s sb1 sb2 ->
+    joint_fix defs conforms serialized_size inst_result sb1 s args ra h hz ->
+    joint_fix defs conforms serialized_size inst_result sb2 s args ra h hz.
+  Proof.
+    intros Hoff (g0 & z0 & n & [Hst Hsz] & Hcap & Hc). pose proof Hoff as (Ht & Hz & _).
+    exists g0, z0, n. split; [split | split; [exact Hcap |]].
+    - (* A fixed result variable starts at its value, the same in both. *)
+      intros x Hx. destruct (Hst x Hx) as [[Hf E] | H]; [left | now right].
+      split; [exact Hf |]. rewrite <- E. symmetry. apply Ht. intros [_ Hn]. contradiction.
+    - intros n' Hn. destruct (Hsz n' Hn) as [[Hf E] | H]; [left | now right].
+      split; [exact Hf |]. rewrite <- E. symmetry. apply Hz. intros [_ Hnf]. contradiction.
+    - exact (joint_chain_impl _ _ _ _ n _ _ _ _
+               (fun g z g' z' => joint_step_off sb1 sb2 s args g z g' z' Hoff) Hc).
+  Qed.
+End JointOff.
+
 Section FixedExamples.
 Local Open Scope string_scope.
 

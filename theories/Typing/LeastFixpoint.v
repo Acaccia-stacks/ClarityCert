@@ -1129,6 +1129,15 @@ Proof. vm_compute. reflexivity. Qed.
 Lemma sig_var_eqb_type (y : string) (w : sig_var) : sig_var_eqb (VType y) w = true -> w = VType y.
 Proof. destruct w; cbn; try discriminate. now intros ->%String.eqb_eq. Qed.
 
+(** The join of kinds depends only on which bounds there are. *)
+Lemma kind_join_of_iff defs conforms (L1 L2 : seq_kind -> Prop) (E1 E2 : ty -> Prop) (k : seq_kind) :
+  (forall k', L1 k' <-> L2 k') -> (forall u, E1 u <-> E2 u) ->
+  kind_join_of defs conforms L1 E1 k -> kind_join_of defs conforms L2 E2 k.
+Proof.
+  intros HL HE (l & le & Hl & Hle & H). exists l, le.
+  split; [intros k'; rewrite Hl; apply HL |]. split; [intros u; rewrite Hle; apply HE | exact H].
+Qed.
+
 Section LeastBelow.
   Variable defs : trait_defs.
   Variable conforms : contract_id -> trait_id -> bool.
@@ -1148,14 +1157,31 @@ Section LeastBelow.
 
   Local Abbreviation app sb t := (apply_ty serialized_size sb None t).
 
-  Theorem least_other_below (sb sb' : subst) (s : signature) (args : list arg)
+  (** An instantiation that gives each variable a function parameter's
+      types read, other than those the joint fixpoint computes, its
+      least value is below every instantiation on them: a type the join
+      of its value lower bounds, a size at most the instantiation's, a
+      kind the join of its value lower bounds. *)
+  Theorem other_below_of (sb sb' : subst) (s : signature) (args : list arg)
       (ra : option rest_args) :
     simple_params s = true -> no_kind_in_refs s = true ->
-    least defs conforms serialized_size inst_result sb s args ra ->
+    is_instantiation defs conforms serialized_size inst_result sb s args ra ->
+    (forall x, In (VType x) (fixed_vars s ++ used_vars s) -> ~ type_fixed s x ->
+               ~ In x (result_vars s) ->
+               exists t, sb_types sb x = Some t
+                         /\ join_of defs conforms (fun u => value_lower s args ra (VType x) (CTy u)) t) ->
+    (forall n k k', In (VSize n) (fixed_vars s ++ used_vars s) ->
+                    (In n (size_result_vars s) -> size_fixed s n) ->
+                    sb_sizes sb n = Some k -> sb_sizes sb' n = Some k' -> (k <= k')%N) ->
+    (forall v, In (VKind v) (fixed_vars s ++ used_vars s) -> ~ In (VKind v) (ref_vars s) ->
+               exists k, sb_kinds sb v = Some k
+                         /\ kind_join_of defs conforms
+                              (fun k => value_lower s args ra (VKind v) (CKind k))
+                              (fun u => value_lower s args ra (VKind v) (CElem u)) k) ->
     is_instantiation defs conforms serialized_size inst_result sb' s args ra ->
     other_below sb sb' s.
   Proof.
-    intros Hs Hk ((Hinst & Htypes & Hsizes & Hkinds) & _) Hinst' qs r q v Hp Hq Hv Hres.
+    intros Hs Hk Hinst Htypes Hsizes Hkinds Hinst' qs r q v Hp Hq Hv Hres.
     assert (HqP : In q (param_tys s))
       by (apply (function_param_tys s qs r q Hp); apply in_app_iff; now left).
     pose proof (param_ty_var s q v HqP Hv) as Hvars.
@@ -1218,8 +1244,7 @@ Section LeastBelow.
             by (apply existsb_exists; exists (VType y); split; [exact HR | apply String.eqb_refl]).
           congruence.
         - rewrite (not_event_only s qs r q _ Hp Hq Hv) in HE. discriminate. }
-      destruct (Htypes y Hvars Hnf) as (t & Ht & [[Hres' _] | [_ (l & Hl & Hj)]]);
-        [exfalso; exact (Hnf (Hres Hres')) |].
+      destruct (Htypes y Hvars Hnf (fun H => Hnf (Hres H))) as (t & Ht & (l & Hl & Hj)).
       exists t, u'. split; [exact Ht | split; [reflexivity |]].
       destruct Hj as [[_ ->] | [_ Hj]]; [cbn [subwb]; apply orb_true_r |].
       apply (join_least_w defs conforms l t Hj). apply Forall_forall. intros u Hu.
@@ -1230,7 +1255,7 @@ Section LeastBelow.
       destruct (sb_sizes sb n) as [k1 |] eqn:E1; [| contradiction].
       destruct (sb_sizes sb' n) as [k2 |] eqn:E2; [| contradiction].
       exists k1, k2. split; [reflexivity | split; [reflexivity |]].
-      exact (Hsizes n k1 E1 Hvars sb' k2 Hinst' E2).
+      exact (Hsizes n k1 k2 Hvars Hres E1 E2).
     - (* A kind variable: the join of its value lower bounds. *)
       unfold no_kind_in_refs in Hk. rewrite forallb_forall in Hk.
       assert (Hnr : ~ In (VKind k) (ref_vars s))
@@ -1239,26 +1264,52 @@ Section LeastBelow.
       specialize (Has' _ Hvars). cbn in Has'.
       destruct (sb_kinds sb' k) as [k2 |] eqn:K2; [| contradiction].
       exists kk, k2. split; [exact K | split; [reflexivity |]].
-      (* No kind variable occurs in a function's result type, so a
-         function argument gives no bound on it. *)
-      assert (Hnofun : forall c,
-                 fun_lower defs conforms serialized_size inst_result sb s args (VKind k) c -> False).
-      { intros c (qs' & r' & g & Hin & qs1 & fixed & ra' & sb'' & rt & _ & _ & _ & _ & Hpos).
-        apply positions_vars in Hpos.
-        assert (Hin' : In (VKind k) (flat_map (fun q => match q with
-                                                        | PReference (RFunction _ r) => ty_vars r
-                                                        | _ => []
-                                                        end) (sg_params s))).
-        { apply in_flat_map. exists (PReference (RFunction qs' r')).
-          split; [exact (in_combine_l _ _ _ _ Hin) | exact Hpos]. }
-        specialize (Hk _ (proj2 (in_app_iff _ _ _) (or_intror Hin'))). discriminate. }
       refine (kind_join_below defs conforms _ _ kk k2 Hj _ _).
-      + intros k' [Hk' | Hf]; [| destruct (Hnofun _ Hf)].
+      + intros k' Hk'.
         destruct (Hlow _ _ Hk') as (k'' & E & Hle). rewrite K2 in E. injection E as <-.
         exact Hle.
-      + intros u [Hu | Hf]; [| destruct (Hnofun _ Hf)].
+      + intros u Hu.
         destruct (Hlow _ _ Hu) as (k'' & E & Hle). rewrite K2 in E. injection E as <-.
         exact Hle.
+  Qed.
+
+  (** No kind variable occurs in a function parameter's result type, so
+      a function argument gives no bound on one. *)
+  Lemma fun_lower_no_kind (sb : subst) (s : signature) (args : list arg) (v : string) (c : comp) :
+    no_kind_in_refs s = true ->
+    ~ fun_lower defs conforms serialized_size inst_result sb s args (VKind v) c.
+  Proof.
+    intros Hk (qs' & r' & g & Hin & qs1 & fixed & ra' & sb'' & rt & _ & _ & _ & _ & Hpos).
+    unfold no_kind_in_refs in Hk. rewrite forallb_forall in Hk.
+    apply positions_vars in Hpos.
+    assert (Hin' : In (VKind v) (flat_map (fun q => match q with
+                                                    | PReference (RFunction _ r) => ty_vars r
+                                                    | _ => []
+                                                    end) (sg_params s))).
+    { apply in_flat_map. exists (PReference (RFunction qs' r')).
+      split; [exact (in_combine_l _ _ _ _ Hin) | exact Hpos]. }
+    specialize (Hk _ (proj2 (in_app_iff _ _ _) (or_intror Hin'))). discriminate.
+  Qed.
+
+  (** The least instantiation is below every instantiation on the
+      variables of function parameters' types the joint fixpoint does
+      not compute. *)
+  Theorem least_other_below (sb sb' : subst) (s : signature) (args : list arg)
+      (ra : option rest_args) :
+    simple_params s = true -> no_kind_in_refs s = true ->
+    least defs conforms serialized_size inst_result sb s args ra ->
+    is_instantiation defs conforms serialized_size inst_result sb' s args ra ->
+    other_below sb sb' s.
+  Proof.
+    intros Hs Hk ((Hinst & Htypes & Hsizes & Hkinds) & _) Hinst'.
+    apply (other_below_of sb sb' s args ra Hs Hk Hinst); [| | | exact Hinst'].
+    - intros x Hx Hnf Hnr. destruct (Htypes x Hx Hnf) as (t & Ht & [[Hr _] | [_ Hj]]);
+        [contradiction | now exists t].
+    - intros n k k' Hn _ E E'. exact (Hsizes n k E Hn sb' k' Hinst' E').
+    - intros v Hv Hnr. destruct (Hkinds v Hv Hnr) as (k & K & Hj). exists k. split; [exact K |].
+      refine (kind_join_of_iff defs conforms _ _ _ _ k _ _ Hj); intros w;
+        (split; [intros [H | H]; [exact H | destruct (fun_lower_no_kind sb s args v _ Hk H)]
+                | now left]).
   Qed.
 
   (** The least instantiation gives each result variable no argument or
