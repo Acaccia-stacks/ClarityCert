@@ -797,10 +797,11 @@ Section JointBelow.
           - unfold simple_params in Hs. rewrite forallb_forall in Hs. exact (Hs q HqP).
           - exact (with_below sb sb' s g Ho Hg qs r q Hparam Hq). }
         destruct (named_below gd qs1 qs2 fixed1 fixed2 ra1 ra2 sb1 sb2 Hqs Hn1 Hn2
-                    (proj1 Hl1) Hinst2) as [Hargs Hra].
+                    (proj1 Hl1) (proj1 Hinst2)) as [Hargs Hra].
         (* Its least instantiation, then its result, below. *)
         pose proof (least_value_below defs conforms serialized_size conforms_sub_trait
-                      gd _ _ ra1 ra2 sb1 sb2 (Hfs qs r gd Hin) Hargs Hra Hl1 Hinst2) as Hvb.
+                      gd _ _ ra1 ra2 sb1 sb2 (Hfs qs r gd Hin) Hargs Hra Hl1 (proj1 Hinst2))
+          as Hvb.
         pose proof (inst_result_mono gd sb1 sb2 rt1 rt2 Hvb Hrt1 Hrt2) as Hrt.
         pose proof (subwb_trans rt1 rt2 r2 Hrt (subtype_w _ _ Hsub)) as Hle.
         destruct (positions_below serialized_size sb' r r2 rt1 Hr2 Hle _ _ Hpos)

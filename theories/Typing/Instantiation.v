@@ -411,13 +411,27 @@ End InstantiationExamples.
       that occurs elsewhere is instantiated there, and [D] only bounds
       it;
     - [(function (Q1 ... Qk) R)]: the argument names a function, taken
-      at one of its definitions [g] ([AFunction]). [g] must admit an
-      instantiation whose parameter types are supertypes of the [Qi[σ]],
-      that is, admit [Q1[σ] ... Qk[σ]] as value arguments, and whose
-      result type is a subtype of [R[σ]]. A definition with a rest
-      parameter and [k - 1] fixed parameters is named at [k], its last
-      argument filling the rest parameter as a one-element list
-      ([named_at]).
+      at one of its definitions [g] ([AFunction]). [g] is taken at its
+      least instantiation for [Q1[σ] ... Qk[σ]] as value arguments
+      ([least_value]), whose parameter types are then supertypes of the
+      [Qi[σ]], and its result type must be a subtype of [R[σ]]. A
+      definition with a rest parameter and [k - 1] fixed parameters is
+      named at [k], its last argument filling the rest parameter as a
+      one-element list ([named_at]).
+
+      Why the least instantiation: 2.6.2 only asks for "an
+      instantiation" with these properties, but with equivalent traits
+      that can be more than one. Take
+      [(define-private (pick (x T) (y T)) x)], named at
+      [((trait a) (trait b))] where [a] and [b] are equivalent, against
+      the result type [(trait a)]:
+      - [T := (trait a)] fits, and so does [T := (trait b)];
+      - the least instantiation is [T := principal], the join of the two
+        traits, and its result [principal] does not fit.
+      Picking one of the two traits is the choice the join refuses to
+      make. So, as at a call, the definition is taken at its least
+      instantiation, and here the argument does not fit
+      ([use_pick_rejected]).
 
     Which definition [g] a function argument is taken at is not part of
     the instantiation: overload resolution tries each, and exactly one
@@ -501,6 +515,78 @@ Definition sigma_has (sb : subst) (v : sig_var) (c : comp) : Prop :=
   | _, _ => False
   end.
 
+(** *** The least value instantiation
+
+    The least instantiation of a definition for value arguments only
+    ([least_value]) is what a function argument names: the definition is
+    taken at it, and its result is checked against the function
+    parameter's result type. It is defined here, before the rules of
+    reference parameters that use it; how "least" is read, the join of
+    the lower bounds, is explained with the least instantiation below. *)
+
+Section LeastValue.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+
+  (** [t] is the join of the types [L] holds of, or [never] if none. *)
+  Definition join_of (L : ty -> Prop) (t : ty) : Prop :=
+    exists l, (forall u, In u l <-> L u)
+              /\ ((l = [] /\ t = TNever) \/ (l <> [] /\ is_join defs conforms l t)).
+
+  (** A variable is fixed by a type argument or by a reference: it
+      occurs in a [(var T)], [(map K V)] or [(non-fungible-token T)]
+      reference, or only in event references. *)
+  Definition type_fixed (s : signature) (x : string) : Prop :=
+    In (PType x) (sg_params s) \/ In (VType x) (ref_vars s)
+    \/ event_only s (VType x) = true.
+
+  (** [k] is the join of the kinds [L] holds of: list kinds join by
+      their element types, and the other kinds only with themselves.
+      With no kind in [L], there is none. *)
+  Definition kind_join_of (L : seq_kind -> Prop) (k : seq_kind) : Prop :=
+    exists l, (forall k', In k' l <-> L k') /\ l <> []
+              /\ ((exists ts e, l = map KList ts /\ is_join defs conforms ts e
+                                /\ k = KList e)
+                  \/ (Forall (fun k' => k' = k) l /\ forall e, k <> KList e)).
+
+  (** [c] is a lower bound of [v]: what a value or rest argument has at a
+      position of [v], a type for a type variable and a kind for a kind
+      variable. *)
+  Definition value_lower (s : signature) (args : list arg) (ra : option rest_args)
+      (v : sig_var) (c : comp) : Prop :=
+    (exists t a, In (PValue t, AValue a) (combine (sg_params s) args)
+                 /\ In (v, c) (positions t a))
+    \/ match sg_rest s, ra with
+       | Some t, Some (RestArgs ts) =>
+           exists a, In a ts /\ In (v, c) (positions t a)
+       | Some t, Some (RestSpread (TList _ e)) => In (v, c) (positions t e)
+       | _, _ => False
+       end.
+
+  (** A least instantiation, given what each type variable not fixed by
+      an argument must be ([type_ok]) and the lower bounds of each kind
+      variable ([kind_lower]). Sizes are least the same way in both
+      layers. *)
+  Definition least_with (inst : subst -> Prop) (type_ok : string -> ty -> Prop)
+      (kind_lower : string -> seq_kind -> Prop) (s : signature) (sb : subst) : Prop :=
+    inst sb
+    /\ (forall x, In (VType x) (fixed_vars s ++ used_vars s) -> ~ type_fixed s x ->
+                  exists t, sb_types sb x = Some t /\ type_ok x t)
+    /\ (forall n k, sb_sizes sb n = Some k -> In (VSize n) (fixed_vars s ++ used_vars s) ->
+                    forall sb' k', inst sb' -> sb_sizes sb' n = Some k' -> (k <= k')%N)
+    /\ (forall v, In (VKind v) (fixed_vars s ++ used_vars s) -> ~ In (VKind v) (ref_vars s) ->
+                  exists k, sb_kinds sb v = Some k
+                            /\ kind_join_of (kind_lower v) k).
+
+  (** The least instantiation for value arguments only. *)
+  Definition least_value (sb : subst) (s : signature) (args : list arg)
+      (ra : option rest_args) : Prop :=
+    least_with (fun sb' => is_value_instantiation defs conforms serialized_size sb' s args ra)
+      (fun x t => join_of (fun u => value_lower s args ra (VType x) (CTy u)) t)
+      (fun v k => value_lower s args ra (VKind v) (CKind k)) s sb.
+End LeastValue.
+
 Section RefParams.
   Variable defs : trait_defs.
   Variable conforms : contract_id -> trait_id -> bool.
@@ -532,7 +618,7 @@ Section RefParams.
     | PReference (RFunction qs r), AFunction g =>
         exists qs' r' fixed ra sb' rt,
           apply_tys sb qs = Some qs' /\ app r = Some r' /\ named_at qs' fixed ra
-          /\ is_value_instantiation defs conforms serialized_size sb' g (map AValue fixed) ra
+          /\ least_value defs conforms serialized_size sb' g (map AValue fixed) ra
           /\ inst_result g sb' rt /\ subtype defs conforms rt r'
     | _, _ => False
     end.
@@ -629,13 +715,16 @@ Proof.
   - constructor.
     + (* [to-int] at [(function (uint) int)]. *)
       right. exists [TUInt], TInt, [TUInt], None, empty_subst, TInt.
-      (* The equalities compute; what remains: [named_at], [to-int]'s
-         instantiation (variables, parameter, conditions), and the
-         result below [U]. *)
-      repeat split;
-        [ now left | constructor
-        | constructor; [econstructor; [reflexivity | apply ST_refl] | constructor]
-        | constructor | apply ST_refl ].
+      split; [reflexivity | split; [reflexivity | split; [now left |]]].
+      split; [| split; [reflexivity | apply ST_refl]].
+      (* [to-int]'s least instantiation: it has no variable, so the
+         empty substitution, an instantiation for [uint]. *)
+      split; [| split; [| split]].
+      * split; [constructor | split; [| split; [exact I | constructor]]].
+        constructor; [econstructor; [reflexivity | apply ST_refl] | constructor].
+      * intros x Hx. cbn in Hx. contradiction.
+      * intros n k Hk. discriminate.
+      * intros v Hv. cbn in Hv. contradiction.
     + constructor; [left; econstructor; [reflexivity | apply ST_refl] | constructor].
   - exact I.
   - constructor.
@@ -698,63 +787,6 @@ Section Least.
   Variable serialized_size : ty -> N.
   Variable inst_result : signature -> subst -> ty -> Prop.
 
-  (** [t] is the join of the types [L] holds of, or [never] if none. *)
-  Definition join_of (L : ty -> Prop) (t : ty) : Prop :=
-    exists l, (forall u, In u l <-> L u)
-              /\ ((l = [] /\ t = TNever) \/ (l <> [] /\ is_join defs conforms l t)).
-
-  (** A variable is fixed by a type argument or by a reference: it
-      occurs in a [(var T)], [(map K V)] or [(non-fungible-token T)]
-      reference, or only in event references. *)
-  Definition type_fixed (s : signature) (x : string) : Prop :=
-    In (PType x) (sg_params s) \/ In (VType x) (ref_vars s)
-    \/ event_only s (VType x) = true.
-
-  (** [k] is the join of the kinds [L] holds of: list kinds join by
-      their element types, and the other kinds only with themselves.
-      With no kind in [L], there is none. *)
-  Definition kind_join_of (L : seq_kind -> Prop) (k : seq_kind) : Prop :=
-    exists l, (forall k', In k' l <-> L k') /\ l <> []
-              /\ ((exists ts e, l = map KList ts /\ is_join defs conforms ts e
-                                /\ k = KList e)
-                  \/ (Forall (fun k' => k' = k) l /\ forall e, k <> KList e)).
-
-  (** [c] is a lower bound of [v]: what a value or rest argument has at a
-      position of [v], a type for a type variable and a kind for a kind
-      variable. *)
-  Definition value_lower (s : signature) (args : list arg) (ra : option rest_args)
-      (v : sig_var) (c : comp) : Prop :=
-    (exists t a, In (PValue t, AValue a) (combine (sg_params s) args)
-                 /\ In (v, c) (positions t a))
-    \/ match sg_rest s, ra with
-       | Some t, Some (RestArgs ts) =>
-           exists a, In a ts /\ In (v, c) (positions t a)
-       | Some t, Some (RestSpread (TList _ e)) => In (v, c) (positions t e)
-       | _, _ => False
-       end.
-
-  (** A least instantiation, given what each type variable not fixed by
-      an argument must be ([type_ok]) and the lower bounds of each kind
-      variable ([kind_lower]). Sizes are least the same way in both
-      layers. *)
-  Definition least_with (inst : subst -> Prop) (type_ok : string -> ty -> Prop)
-      (kind_lower : string -> seq_kind -> Prop) (s : signature) (sb : subst) : Prop :=
-    inst sb
-    /\ (forall x, In (VType x) (fixed_vars s ++ used_vars s) -> ~ type_fixed s x ->
-                  exists t, sb_types sb x = Some t /\ type_ok x t)
-    /\ (forall n k, sb_sizes sb n = Some k -> In (VSize n) (fixed_vars s ++ used_vars s) ->
-                    forall sb' k', inst sb' -> sb_sizes sb' n = Some k' -> (k <= k')%N)
-    /\ (forall v, In (VKind v) (fixed_vars s ++ used_vars s) -> ~ In (VKind v) (ref_vars s) ->
-                  exists k, sb_kinds sb v = Some k
-                            /\ kind_join_of (kind_lower v) k).
-
-  (** The least instantiation for value arguments only. *)
-  Definition least_value (sb : subst) (s : signature) (args : list arg)
-      (ra : option rest_args) : Prop :=
-    least_with (fun sb' => is_value_instantiation defs conforms serialized_size sb' s args ra)
-      (fun x t => join_of (fun u => value_lower s args ra (VType x) (CTy u)) t)
-      (fun v k => value_lower s args ra (VKind v) (CKind k)) s sb.
-
   (** [c] is a lower bound of [v] from a function argument: what the
       result of its instance has at a position of [v] in [R]. *)
   Definition fun_lower (sb : subst) (s : signature) (args : list arg)
@@ -762,7 +794,8 @@ Section Least.
     exists qs r g, In (PReference (RFunction qs r), AFunction g) (combine (sg_params s) args)
     /\ exists qs' fixed ra' sb' rt,
          apply_tys serialized_size sb qs = Some qs' /\ named_at qs' fixed ra'
-         /\ least_value sb' g (map AValue fixed) ra' /\ inst_result g sb' rt
+         /\ least_value defs conforms serialized_size sb' g (map AValue fixed) ra'
+         /\ inst_result g sb' rt
          /\ In (v, c) (positions r rt).
 
   (** *** The joint fixpoint
@@ -828,7 +861,7 @@ Section Least.
     forall x, In x (result_vars s) ->
       (type_fixed s x /\ sb_types sb x = Some (g x))
       \/ (~ type_fixed s x
-          /\ join_of (fun u => value_lower s args ra (VType x) (CTy u)) (g x)).
+          /\ join_of defs conforms (fun u => value_lower s args ra (VType x) (CTy u)) (g x)).
 
   (** One step, from the types [g] to the types [g']: each result
       variable at the join of its type in [g] and of the lower bounds
@@ -839,8 +872,8 @@ Section Least.
     forall x, In x (result_vars s) ->
       (type_fixed s x /\ g' x = g x)
       \/ (~ type_fixed s x
-          /\ join_of (fun u => u = g x
-                               \/ fun_lower (with_results sb s g) s args (VType x) (CTy u))
+          /\ join_of defs conforms
+               (fun u => u = g x \/ fun_lower (with_results sb s g) s args (VType x) (CTy u))
                (g' x)).
 
   (** From [g], [n] steps, then one that gives back the types of [xs] it
@@ -863,11 +896,12 @@ Section Least.
 
   Definition least (sb : subst) (s : signature) (args : list arg)
       (ra : option rest_args) : Prop :=
-    least_with (fun sb' => is_instantiation defs conforms serialized_size inst_result sb' s args ra)
+    least_with defs conforms
+      (fun sb' => is_instantiation defs conforms serialized_size inst_result sb' s args ra)
       (fun x t =>
          (In x (result_vars s) /\ joint_least sb s args ra x t)
          \/ (~ In x (result_vars s)
-             /\ join_of (fun u => value_lower s args ra (VType x) (CTy u)) t))
+             /\ join_of defs conforms (fun u => value_lower s args ra (VType x) (CTy u)) t))
       (fun v k => value_lower s args ra (VKind v) (CKind k)
                   \/ fun_lower sb s args (VKind v) (CKind k))
       s sb.
@@ -1073,6 +1107,52 @@ Proof.
       vm_compute. reflexivity.
   - intros n k Hk. discriminate.
   - intros v Hv. cbn in Hv. repeat (destruct Hv as [Hv | Hv]; [discriminate |]). contradiction.
+Qed.
+
+#[local] Definition trait_id_of (name : string) : trait_id :=
+  {| ti_contract := example_contract; ti_name := name |}.
+
+(** [(use pick)] with
+    [(define-private (use (h (function ((trait a) (trait b)) (trait a)))) ...)]:
+    [pick] is taken at its least instantiation for
+    [((trait a) (trait b))], [T := principal], whose result [principal]
+    is not below [(trait a)]. [T := (trait a)] and [T := (trait b)] are
+    instantiations whose results are, but nothing chooses between the two
+    equivalent traits: the function argument does not fit. *)
+Example use_pick_rejected (sb : subst) :
+  ~ ref_ok ab_defs none_conform no_size prim_result sb
+      (PReference (RFunction [SgTrait (trait_id_of "a"); SgTrait (trait_id_of "b")]
+                             (SgTrait (trait_id_of "a"))))
+      (AFunction pick_sig).
+Proof.
+  intros (qs' & r' & fixed & ra & sb' & rt & Hq & Hr & Hn & Hl & Hrt & Hsub).
+  cbn in Hq, Hr. injection Hq as <-. injection Hr as <-.
+  destruct Hn as [[-> ->] | (q & _ & ->)];
+    [| destruct Hl as ((_ & _ & Hra & _) & _); cbn in Hra; contradiction].
+  destruct Hl as (_ & Htypes & _).
+  destruct (Htypes "T") as (t & Ht & l & Hl & Hj); [cbn; now left | |].
+  { intros [H | [H | H]].
+    - cbn in H. repeat (destruct H as [H | H]; [discriminate |]). contradiction.
+    - cbn in H. contradiction.
+    - vm_compute in H. discriminate. }
+  (* The lower bounds of [T] are the two trait types, whose join is
+     [principal]. *)
+  assert (Hs : same_members l [tr "a"; tr "b"]).
+  { intros u. rewrite Hl. split.
+    - intros [(t' & a & Hin & Hpos) | []].
+      destruct Hin as [Hin | [Hin | []]]; injection Hin as <- <-;
+        destruct Hpos as [Hpos | []]; injection Hpos as <-; [now left | right; now left].
+    - intros [<- | [<- | []]]; left.
+      + exists (SgVar "T"), (tr "a"). split; now left.
+      + exists (SgVar "T"), (tr "b"). split; [right; now left | now left]. }
+  destruct Hj as [[-> _] | [_ Hj]]; [destruct (proj2 (Hs (tr "a")) (or_introl eq_refl)) |].
+  apply (is_join_members ab_defs none_conform l _ t Hs) in Hj.
+  apply (join_spec ab_defs none_conform (none_conform_sub ab_defs)) in Hj.
+  vm_compute in Hj. injection Hj as <-.
+  (* [pick]'s result is [principal], not below [(trait a)]. *)
+  unfold prim_result in Hrt. cbn in Hrt. rewrite Ht in Hrt. injection Hrt as <-.
+  apply (subtypeb_complete ab_defs none_conform (none_conform_sub ab_defs)) in Hsub.
+  vm_compute in Hsub. discriminate.
 Qed.
 
 End LeastExamples.
