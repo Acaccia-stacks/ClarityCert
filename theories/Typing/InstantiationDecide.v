@@ -498,3 +498,179 @@ Example check_to_buff_too_wide :
 Proof. vm_compute. reflexivity. Qed.
 
 End CheckExamples.
+
+(** ** The least value instantiation
+
+    The least instantiation of a candidate for value, size, type and
+    rest arguments ([least_value]) is the one a function argument is
+    taken at (2.6.2). This section computes it as a candidate
+    substitution, checks the candidate, and proves the result sound and
+    complete. *)
+
+(** *** Simple sizes
+
+    The computation is complete for signatures whose parameter types
+    have only numerals and variables as sizes ([simple_params]). With
+    size arithmetic in a parameter type, as in [(buff (N + 1))], a lower
+    bound on the sum is not one on [N], and the largest lower bound of
+    [N] would not be its least size. Contracts write no size arithmetic
+    (2.3.5), and the primitives write it only in their results
+    ([prim_sigs_simple_params]). *)
+
+(** A size in a parameter type is a numeral or a variable. *)
+Definition simple_size (n : sig_size) : bool :=
+  match n with SzLit _ | SzVar _ => true | _ => false end.
+
+(** Every size in [t] is a numeral or a variable. *)
+Fixpoint simple_ty (t : sig_ty) : bool :=
+  match t with
+  | SgBuff n | SgAscii n | SgUtf8 n | SgSeq _ n => simple_size n
+  | SgList n u => simple_size n && simple_ty u
+  | SgOptional u => simple_ty u
+  | SgResponse u e => simple_ty u && simple_ty e
+  | SgTuple fields =>
+      (fix go (fs : list (string * sig_ty)) : bool :=
+         match fs with
+         | [] => true
+         | (_, u) :: rest => simple_ty u && go rest
+         end) fields
+  | _ => true
+  end.
+
+(** Every parameter type of [s], reference kinds and the rest parameter
+    included, has only numerals and variables as sizes. *)
+Definition simple_params (s : signature) : bool := forallb simple_ty (param_tys s).
+
+Lemma prim_sigs_simple_params :
+  forallb (fun p => forallb simple_params (prim_sigs p)) all_prims = true.
+Proof. vm_compute. reflexivity. Qed.
+
+(** *** Arguments and parameters *)
+
+(** The argument of each parameter, as [Forall2] relates them. *)
+Lemma Forall2_combine {A B} (R : A -> B -> Prop) (l1 : list A) (l2 : list B) a b :
+  Forall2 R l1 l2 -> In (a, b) (combine l1 l2) -> R a b.
+Proof. induction 1; cbn; [contradiction |]. intros [[= -> ->] | H']; auto. Qed.
+
+Lemma Forall2_combine_left {A B} (R : A -> B -> Prop) (l1 : list A) (l2 : list B) a :
+  Forall2 R l1 l2 -> In a l1 -> exists b, In (a, b) (combine l1 l2) /\ R a b.
+Proof.
+  induction 1 as [| x y l1 l2 Hxy _ IH]; cbn; [contradiction |].
+  intros [-> | H']; [eauto |]. destruct (IH H') as (b & Hb & Hr). eauto.
+Qed.
+
+Lemma Forall2_combine_impl {A B} (R R' : A -> B -> Prop) (l1 : list A) (l2 : list B) :
+  Forall2 R l1 l2 -> (forall a b, In (a, b) (combine l1 l2) -> R a b -> R' a b) ->
+  Forall2 R' l1 l2.
+Proof.
+  induction 1 as [| x y l1 l2 Hxy _ IH]; intros H'; constructor.
+  - apply H'; [now left | exact Hxy].
+  - apply IH. intros a b Hin. apply H'. now right.
+Qed.
+
+(** The argument of the first size parameter naming [n] that has a size
+    argument. *)
+Definition size_arg (s : signature) (args : list arg) (n : string) : option N :=
+  fold_right (fun pa acc => match pa with
+                            | (PSize m, ASize k) => if String.eqb m n then Some k else acc
+                            | _ => acc
+                            end) None (combine (sg_params s) args).
+
+(** The argument of the first type parameter naming [x] that has a type
+    argument. *)
+Definition type_arg (s : signature) (args : list arg) (x : string) : option ty :=
+  fold_right (fun pa acc => match pa with
+                            | (PType y, AType u) => if String.eqb y x then Some u else acc
+                            | _ => acc
+                            end) None (combine (sg_params s) args).
+
+Lemma size_arg_In (s : signature) (args : list arg) (n : string) (k : N) :
+  size_arg s args n = Some k -> In (PSize n, ASize k) (combine (sg_params s) args).
+Proof.
+  unfold size_arg. induction (combine (sg_params s) args) as [| [p a] l IH]; cbn; [discriminate |].
+  intros H. destruct p as [? | ? | m | ?], a as [? | k' | ? | ? | ?]; try (right; now apply IH).
+  destruct (String.eqb_spec m n); [injection H as <-; subst; now left | right; now apply IH].
+Qed.
+
+Lemma size_arg_exists (s : signature) (args : list arg) (n : string) (k : N) :
+  In (PSize n, ASize k) (combine (sg_params s) args) -> exists k', size_arg s args n = Some k'.
+Proof.
+  unfold size_arg. induction (combine (sg_params s) args) as [| [p a] l IH]; cbn; [contradiction |].
+  intros [E | H].
+  - injection E as -> ->. rewrite String.eqb_refl. eauto.
+  - destruct p as [? | ? | m | ?], a as [? | k' | ? | ? | ?]; try (apply IH; exact H).
+    destruct (String.eqb m n); [eauto | apply IH, H].
+Qed.
+
+Lemma type_arg_In (s : signature) (args : list arg) (x : string) (u : ty) :
+  type_arg s args x = Some u -> In (PType x, AType u) (combine (sg_params s) args).
+Proof.
+  unfold type_arg. induction (combine (sg_params s) args) as [| [p a] l IH]; cbn; [discriminate |].
+  intros H. destruct p as [? | ? | ? | y], a as [? | ? | u' | ? | ?]; try (right; now apply IH).
+  destruct (String.eqb_spec y x); [injection H as <-; subst; now left | right; now apply IH].
+Qed.
+
+Lemma type_arg_exists (s : signature) (args : list arg) (x : string) (u : ty) :
+  In (PType x, AType u) (combine (sg_params s) args) -> exists u', type_arg s args x = Some u'.
+Proof.
+  unfold type_arg. induction (combine (sg_params s) args) as [| [p a] l IH]; cbn; [contradiction |].
+  intros [E | H].
+  - injection E as -> ->. rewrite String.eqb_refl. eauto.
+  - destruct p as [? | ? | ? | y], a as [? | ? | u' | ? | ?]; try (apply IH; exact H).
+    destruct (String.eqb y x); [eauto | apply IH, H].
+Qed.
+
+(** The variables of a parameter type, a size or type parameter, or a
+    condition are variables of the signature. *)
+Lemma param_ty_var (s : signature) (t : sig_ty) (v : sig_var) :
+  In t (param_tys s) -> In v (ty_vars t) -> In v (fixed_vars s ++ used_vars s).
+Proof.
+  intros Ht Hv. apply in_app_iff. left. unfold fixed_vars. apply in_app_iff. left.
+  apply in_flat_map. eauto.
+Qed.
+
+Lemma value_param_ty (s : signature) (t : sig_ty) :
+  In (PValue t) (sg_params s) -> In t (param_tys s).
+Proof.
+  intros H. unfold param_tys. apply in_app_iff. left. apply in_flat_map.
+  exists (PValue t). split; [exact H | now left].
+Qed.
+
+Lemma rest_param_ty (s : signature) (t : sig_ty) :
+  sg_rest s = Some t -> In t (param_tys s).
+Proof. intros H. unfold param_tys. rewrite H. apply in_app_iff. right. now left. Qed.
+
+Lemma type_param_var (s : signature) (x : string) :
+  In (PType x) (sg_params s) -> In (VType x) (fixed_vars s ++ used_vars s).
+Proof.
+  intros H. apply in_app_iff. left. unfold fixed_vars. apply in_app_iff. right.
+  apply in_flat_map. exists (PType x). split; [exact H | now left].
+Qed.
+
+Lemma storable_cond_var (s : signature) (x : string) :
+  In (CStorable x) (sg_conds s) -> In (VType x) (fixed_vars s ++ used_vars s).
+Proof.
+  intros H. apply in_app_iff. right. unfold used_vars. apply in_app_iff. right.
+  apply in_flat_map. exists (CStorable x). split; [exact H | now left].
+Qed.
+
+(** A variable of a [(var T)], [(map K V)] or [(non-fungible-token T)]
+    reference, or one that occurs only in event references, comes with
+    a reference parameter. *)
+Lemma ref_vars_param (s : signature) (v : sig_var) :
+  In v (ref_vars s) -> exists r, In (PReference r) (sg_params s).
+Proof.
+  unfold ref_vars. rewrite in_flat_map. intros (q & Hq & Hv).
+  destruct q; [cbn in Hv; contradiction | eauto | cbn in Hv; contradiction
+              | cbn in Hv; contradiction].
+Qed.
+
+Lemma event_only_param (s : signature) (v : sig_var) :
+  event_only s v = true -> exists r, In (PReference r) (sg_params s).
+Proof.
+  unfold event_only, event_tys. intros H. apply andb_true_iff in H as [H _].
+  apply existsb_exists in H as (w & Hw & _). apply in_flat_map in Hw as (t & Ht & _).
+  apply in_flat_map in Ht as (q & Hq & Ht).
+  destruct q; [cbn in Ht; contradiction | eauto | cbn in Ht; contradiction
+              | cbn in Ht; contradiction].
+Qed.
