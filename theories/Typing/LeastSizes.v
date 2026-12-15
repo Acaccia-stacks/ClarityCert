@@ -471,13 +471,14 @@ Section SubParam.
 
   Lemma b_below_seq (k2 : seq_kind) (m : N) (r : ty) :
     subtypeb defs conforms r (seq_ty k2 (SLit m)) = true -> is_never r = false ->
-    exists k n, r = seq_ty k (SLit n) /\ (n <= m)%N.
+    exists k n, r = seq_ty k (SLit n) /\ (n <= m)%N /\ kind_sub k k2.
   Proof.
     intros H Hnv. destruct k2 as [| | | E]; cbn [seq_ty] in H.
     - destruct (b_below_buff m r H Hnv) as (n & -> & Hn). now exists KBuff, n.
     - destruct (b_below_ascii m r H Hnv) as (n & -> & Hn). now exists KAscii, n.
     - destruct (b_below_utf8 m r H Hnv) as (n & -> & Hn). now exists KUtf8, n.
-    - destruct (b_below_list m E r H Hnv) as (n & e & -> & Hn & _). now exists (KList e), n.
+    - destruct (b_below_list m E r H Hnv) as (n & e & -> & Hn & He). exists (KList e), n.
+      split; [reflexivity | split; [exact Hn | now apply subtypeb_sound]].
   Qed.
 
   (** [never] is below whatever [t] is under [σ]. *)
@@ -615,7 +616,7 @@ Section SubParam.
       cbn [simple_ty] in Hs. rewrite app_seq in Hu2.
       destruct (sb_kinds sb2 s) as [k2 |] eqn:K2,
         (eval_size serialized_size sb2 None sz) as [m |] eqn:Em; cbn in Hu2; try discriminate.
-      injection Hu2 as <-. destruct (b_below_seq _ _ _ Hsub En) as (k & n & -> & Hn).
+      injection Hu2 as <-. destruct (b_below_seq _ _ _ Hsub En) as (k & n & -> & Hn & _).
       cbn [positions] in Hpos. rewrite as_seq_seq_ty in Hpos.
       destruct (Hpos (VKind s) (CKind k)) as (k1 & K1 & Hk); [now left |].
       destruct (size_above sb1 sb2 sz n m [] Hs Em Hn) as (m1 & M1 & Hm1).
