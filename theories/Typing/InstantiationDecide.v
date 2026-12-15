@@ -887,4 +887,108 @@ Section LeastValue.
     intros En H. destruct (below_tuple defs conforms us d En H) as (gs & Hg & Hf).
     apply as_tuple_inv in Hg. eauto.
   Qed.
+
+  (** *** Lower bounds of sizes are below every instantiation
+
+      The candidate gives a size variable the largest of its lower
+      bounds. That is no more than any instantiation gives it: a size an
+      argument has at the variable's position is at most the size the
+      instantiated parameter has there, since the argument is below the
+      parameter ([lower_bounds_below]). The proof goes down the
+      parameter type and the argument's type together; below a shape,
+      an argument other than [never] has the same shape, and [never]
+      has no size position. *)
+
+  (** Each size [j] that [d] has at a position of a size variable [n] of
+      [t] is at most what [σ] gives [n]. *)
+  Definition bounds_below (sb : subst) (t : sig_ty) (d : ty) : Prop :=
+    forall n j, In (VSize n, CSize j) (positions t d) ->
+                exists m, sb_sizes sb n = Some m /\ (j <= m)%N.
+
+  Local Ltac never_first d En :=
+    destruct (is_never d) eqn:En;
+    [destruct d; try discriminate En; intros ? ? Hin; cbn in Hin; contradiction |].
+
+  Theorem lower_bounds_below (sb : subst) (t : sig_ty) :
+    forall u d, app sb t = Some u -> sub d u = true -> bounds_below sb t d.
+  Proof.
+    revert t.
+    apply (sig_ty_size_ind
+             (fun t => forall u d, app sb t = Some u -> sub d u = true -> bounds_below sb t d)
+             (fun _ => True)); try (intros; exact I).
+    (* No size position. *)
+    1-5: intros u d _ _ n j Hin; cbn in Hin; contradiction.
+    (* Buffers and strings: the bound of [d] is below the parameter's. *)
+    1-3: intros sz _ u d Hu Hsub;
+         first [rewrite app_buff in Hu | rewrite app_ascii in Hu | rewrite app_utf8 in Hu];
+         destruct (eval_size serialized_size sb None sz) as [a |] eqn:Ea;
+         cbn in Hu; [| discriminate]; injection Hu as <-;
+         never_first d En;
+         first [ destruct (below_buff_at a d En Hsub) as (j0 & -> & Hle)
+               | destruct (below_ascii_at a d En Hsub) as (j0 & -> & Hle)
+               | destruct (below_utf8_at a d En Hsub) as (j0 & -> & Hle) ];
+         intros n j Hin; destruct sz; cbn in Hin; try contradiction;
+         destruct Hin as [Hin | []]; injection Hin as <- <-; cbn in Ea; eauto.
+    (* Lists: the bound, then the element type. *)
+    - intros sz t _ IH u d Hu Hsub. rewrite app_list in Hu.
+      destruct (eval_size serialized_size sb None sz) as [a |] eqn:Ea;
+        destruct (app sb t) as [v |] eqn:Ev; cbn in Hu; try discriminate.
+      injection Hu as <-. never_first d En.
+      destruct (below_list_at a v d En Hsub) as (j0 & e & -> & Hle & He).
+      intros n j Hin. cbn [positions] in Hin. apply in_app_iff in Hin as [Hin | Hin].
+      + destruct sz; cbn in Hin; try contradiction.
+        destruct Hin as [Hin | []]. injection Hin as <- <-. cbn in Ea. eauto.
+      + exact (IH v e eq_refl He n j Hin).
+    - intros t IH u d Hu Hsub. rewrite app_optional in Hu.
+      destruct (app sb t) as [v |] eqn:Ev; cbn in Hu; [| discriminate]. injection Hu as <-.
+      never_first d En. destruct (below_optional_at v d En Hsub) as (e & -> & He).
+      intros n j Hin. exact (IH v e eq_refl He n j Hin).
+    - intros t1 t2 IH1 IH2 u d Hu Hsub. rewrite app_response in Hu.
+      destruct (app sb t1) as [v1 |] eqn:Ev1, (app sb t2) as [v2 |] eqn:Ev2;
+        cbn in Hu; try discriminate.
+      injection Hu as <-. never_first d En.
+      destruct (below_response_at v1 v2 d En Hsub) as (e1 & e2 & -> & He1 & He2).
+      intros n j Hin. cbn [positions] in Hin. apply in_app_iff in Hin as [Hin | Hin].
+      + exact (IH1 v1 e1 eq_refl He1 n j Hin).
+      + exact (IH2 v2 e2 eq_refl He2 n j Hin).
+    (* Tuples: field by field. *)
+    - intros fs IH u d Hu Hsub. rewrite app_tuple in Hu.
+      destruct (apply_fields serialized_size sb None fs) as [us |] eqn:Eus;
+        cbn in Hu; [| discriminate].
+      injection Hu as <-. never_first d En.
+      destruct (below_tuple_at us d En Hsub) as (gs & -> & Hf).
+      intros n j Hin. rewrite positions_tuple in Hin. clear Hsub En.
+      revert us gs Eus Hf Hin. induction IH as [| [x t] fs' Ht _ IHrec]; intros us gs Eus Hf Hin.
+      + cbn in Hin. contradiction.
+      + cbn [apply_fields] in Eus.
+        destruct (app sb t) as [v |] eqn:Ev; [| cbn in Eus; discriminate].
+        destruct (apply_fields serialized_size sb None fs') as [vs |] eqn:Evs;
+          cbn in Eus; [| discriminate].
+        injection Eus as <-.
+        destruct gs as [| [y g] gs']; [cbn in Hf; discriminate |].
+        rewrite fields_forall2b_cons in Hf.
+        apply andb_true_iff in Hf as [Hf Hrest]. apply andb_true_iff in Hf as [_ Hg].
+        cbn [positions_fields] in Hin. apply in_app_iff in Hin as [Hin | Hin].
+        * exact (Ht v g Ev Hg n j Hin).
+        * exact (IHrec vs gs' eq_refl Hrest Hin).
+    (* A type variable: no size position. *)
+    - intros x u d _ _ n j Hin. cbn in Hin. destruct Hin as [Hin | []]. discriminate.
+    (* A sequence of a kind variable: the bound, by kind. *)
+    - intros s sz _ u d Hu Hsub. rewrite app_seq in Hu.
+      destruct (sb_kinds sb s) as [k |] eqn:Ek,
+        (eval_size serialized_size sb None sz) as [a |] eqn:Ea; cbn in Hu; try discriminate.
+      injection Hu as <-. never_first d En.
+      destruct k as [| | | el]; cbn [seq_ty] in Hsub;
+        first [ destruct (below_buff_at a d En Hsub) as (j0 & -> & Hle)
+              | destruct (below_ascii_at a d En Hsub) as (j0 & -> & Hle)
+              | destruct (below_utf8_at a d En Hsub) as (j0 & -> & Hle)
+              | destruct (below_list_at a el d En Hsub) as (j0 & e & -> & Hle & _) ];
+        intros n j Hin; cbn [positions as_seq] in Hin;
+        (destruct Hin as [Hin | Hin]; [discriminate |]);
+        destruct sz; cbn in Hin; try contradiction;
+        destruct Hin as [Hin | []]; injection Hin as <- <-; cbn in Ea; eauto.
+    (* An element type or a trait: no size position. *)
+    - intros s u d _ _ n j Hin. cbn in Hin. contradiction.
+    - intros x u d _ _ n j Hin. cbn in Hin. contradiction.
+  Qed.
 End LeastValue.
