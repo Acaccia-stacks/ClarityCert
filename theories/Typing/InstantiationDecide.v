@@ -28,6 +28,11 @@ From ClarityCert Require Import
     variable ([join_of]), with [never] for none, and [kind_join] for a
     kind variable ([kind_join_of]), with no join for none. *)
 
+(** Each variable of a value or rest parameter, with what its argument
+    has at the variable's position: [positions] of each value parameter
+    against its argument's type, of the rest parameter against each
+    rest argument's type, and of the rest parameter against a spread
+    list's element type. Parameters of other kinds give nothing. *)
 Definition value_comps (s : signature) (args : list arg) (ra : option rest_args)
     : list (sig_var * comp) :=
   flat_map (fun pa => match pa with (PValue t, AValue a) => positions t a | _ => [] end)
@@ -55,6 +60,9 @@ Proof.
       * destruct l; cbn in Hr |- *; try contradiction. exact Hr.
 Qed.
 
+(** The lower bounds of one variable, in the order of [cs]: the types of
+    the type variable [x], the sizes of the size variable [n], the kinds
+    of the kind variable [v]. *)
 Definition types_at (x : string) (cs : list (sig_var * comp)) : list ty :=
   flat_map (fun vc => match vc with
                       | (VType y, CTy u) => if String.eqb y x then [u] else []
@@ -111,9 +119,18 @@ Section JoinList.
   Hypothesis conforms_sub_trait : forall c x y,
     conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
 
+  (** The value of a type variable with the lower bounds [us]: [never]
+      when there is none, the least type (2.6.2), and otherwise their
+      join, [None] when it is undefined. *)
   Definition join_list (us : list ty) : option ty :=
     match us with [] => Some TNever | _ => join defs conforms us end.
 
+  (** The value of a kind variable with the lower bounds [ks]:
+      - none: no value, since no kind is below every other (2.6.2);
+      - list kinds: the list kind of the join of their element types,
+        when every lower bound is a list kind and the join is defined;
+      - another kind: that kind, when every lower bound is the same.
+      Otherwise, as for [buff] and [string-ascii], there is none. *)
   Definition kind_join (ks : list seq_kind) : option seq_kind :=
     match ks with
     | [] => None
@@ -225,3 +242,259 @@ Example concat_mixed_lower :
 Proof. vm_compute. reflexivity. Qed.
 
 End LowerExamples.
+
+(** ** Checking a value instantiation
+
+    Whether a substitution is an instantiation of a candidate for value,
+    size, type and rest arguments ([is_value_instantiation]) is decided
+    one condition at a time, subtyping by [subtypeb]
+    ([check_value_inst_spec]).
+
+    A spread argument [l] must be below [(list K P[σ])] for some bound
+    [K]. If any bound fits, so does [l]'s own: a list of bound [k] is
+    below a list of bound [K] only when [k <= K], and below the list of
+    bound [k] with the same element type when it is below that one
+    ([spread_bound]). [never] is below every list. *)
+
+(** [f] holds of the two lists element by element, and they have the
+    same length: the boolean form of [Forall2]. *)
+Fixpoint forall2b {A B} (f : A -> B -> bool) (l1 : list A) (l2 : list B) : bool :=
+  match l1, l2 with
+  | [], [] => true
+  | a :: l1', b :: l2' => f a b && forall2b f l1' l2'
+  | _, _ => false
+  end.
+
+Lemma forall2b_spec {A B} (f : A -> B -> bool) (R : A -> B -> Prop) :
+  (forall a b, f a b = true <-> R a b) ->
+  forall l1 l2, forall2b f l1 l2 = true <-> Forall2 R l1 l2.
+Proof.
+  intros Hf. induction l1 as [| a l1 IH]; intros [| b l2]; cbn.
+  - split; constructor.
+  - split; [discriminate | intros H; inversion H].
+  - split; [discriminate | intros H; inversion H].
+  - rewrite andb_true_iff, Hf, IH. split; [intros []; now constructor |].
+    intros H. now inversion H.
+Qed.
+
+(** [σ] assigns the variable [v]: a type to a type variable, a size to a
+    size variable, a kind to a kind variable ([assigned]). An
+    instantiation assigns every variable of its candidate, those its
+    parameters fix and those its result and conditions use. *)
+Definition assignedb (sb : subst) (v : sig_var) : bool :=
+  match v with
+  | VType x => match sb_types sb x with Some _ => true | None => false end
+  | VSize x => match sb_sizes sb x with Some _ => true | None => false end
+  | VKind x => match sb_kinds sb x with Some _ => true | None => false end
+  end.
+
+Lemma assignedb_spec (sb : subst) (v : sig_var) : assignedb sb v = true <-> assigned sb v.
+Proof.
+  destruct v as [x | x | x]; cbn;
+    [destruct (sb_types sb x) | destruct (sb_sizes sb x) | destruct (sb_kinds sb x)];
+    split; congruence.
+Qed.
+
+(** The bound of a spread argument's own list type. *)
+Definition spread_bound (l : ty) : N :=
+  match l with TList (SLit k) _ => k | _ => 0%N end.
+
+Section CheckValue.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+
+  (** The hypothesis of [subtypeb_spec], which this section uses to
+      decide subtyping. It is a hypothesis because [conforms] is a
+      parameter, provided by the host ([Host.Abi]), where it will become
+      a lemma. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+
+  Local Abbreviation sub := (subtypeb defs conforms).
+  Local Abbreviation app sb t := (apply_ty serialized_size sb None t).
+
+  Lemma sub_spec (s t : ty) : sub s t = true <-> subtype defs conforms s t.
+  Proof. split; [apply subtypeb_sound | apply subtypeb_complete]; exact conforms_sub_trait. Qed.
+
+  (** One parameter and its argument ([param_ok]):
+      - a value parameter [P] and a value argument of type [A]:
+        [P[σ]] is defined and [A <: P[σ]];
+      - a size parameter naming [N] and a size argument [k]: [σ]
+        assigns [k] to [N], so the argument fixes it;
+      - a type parameter naming [T] and a type argument [U]: [σ]
+        assigns [U] to [T].
+      Any other pairing, a reference parameter included, fails: a value
+      instantiation has no reference argument. *)
+  Definition param_okb (sb : subst) (p : sig_param) (a : arg) : bool :=
+    match p, a with
+    | PValue t, AValue a => match app sb t with Some u => sub a u | None => false end
+    | PSize n, ASize k => match sb_sizes sb n with Some k' => N.eqb k' k | None => false end
+    | PType x, AType u => match sb_types sb x with Some u' => ty_eqb u' u | None => false end
+    | _, _ => false
+    end.
+
+  Lemma param_okb_spec (sb : subst) (p : sig_param) (a : arg) :
+    param_okb sb p a = true <-> param_ok defs conforms serialized_size sb p a.
+  Proof.
+    split.
+    - destruct p as [t | r | n | x], a; cbn; try discriminate.
+      + destruct (app sb t) as [u |] eqn:E; [| discriminate].
+        intros H. econstructor; [exact E | now apply sub_spec].
+      + destruct (sb_sizes sb n) as [k |] eqn:E; [| discriminate].
+        intros H. apply N.eqb_eq in H as <-. now constructor.
+      + destruct (sb_types sb x) as [u |] eqn:E; [| discriminate].
+        intros H. apply ty_eqb_true in H as <-. now constructor.
+    - intros H. inversion H as [t a' u Ha Hs | n k Hk | x u Hu]; subst; cbn.
+      + rewrite Ha. now apply sub_spec.
+      + rewrite Hk. apply N.eqb_refl.
+      + rewrite Hu. apply ty_eqb_refl.
+  Qed.
+
+  (** The rest parameter and what fills it ([rest_ok], 2.6.5):
+      - no rest parameter: no rest argument and no spread;
+      - rest arguments, one or more: each is below [P[σ]], [P] the
+        rest parameter's type, all under the one [σ];
+      - a spread [l]: [l] is below [(list K P[σ])] at its own bound
+        [K] ([spread_own_bound]).
+      Rest arguments or a spread without a rest parameter, or a rest
+      parameter with neither, fail: that is an arity the candidate does
+      not accept. *)
+  Definition rest_okb (sb : subst) (rest : option sig_ty) (ra : option rest_args) : bool :=
+    match rest, ra with
+    | None, None => true
+    | Some t, Some (RestArgs ts) =>
+        negb (is_nil ts)
+        && match app sb t with Some u => forallb (fun a => sub a u) ts | None => false end
+    | Some t, Some (RestSpread l) =>
+        match app sb t with
+        | Some u => sub l (TList (SLit (spread_bound l)) u)
+        | None => false
+        end
+    | _, _ => false
+    end.
+
+  (** A spread argument below a list of some bound is below the list of
+      its own bound. *)
+  Lemma spread_own_bound (l u : ty) (k : N) :
+    sub l (TList (SLit k) u) = true -> sub l (TList (SLit (spread_bound l)) u) = true.
+  Proof.
+    intros H. destruct (is_never l) eqn:En.
+    - destruct l; try discriminate. apply sub_spec, ST_never.
+    - destruct (below_list defs conforms k u l En H) as ([n e] & Hp & He).
+      apply as_list_inv in Hp. cbn in Hp, He. subst l. cbn [spread_bound subtypeb].
+      now rewrite He, N.leb_refl, andb_true_r, orb_true_r.
+  Qed.
+
+  Lemma rest_okb_spec (sb : subst) (rest : option sig_ty) (ra : option rest_args) :
+    rest_okb sb rest ra = true <-> rest_ok defs conforms serialized_size sb rest ra.
+  Proof.
+    destruct rest as [t |], ra as [[ts | l] |]; cbn; try (split; easy).
+    - rewrite andb_true_iff, negb_true_iff. split.
+      + intros [Hn H]. split; [now destruct ts |].
+        destruct (app sb t) as [u |]; [| discriminate].
+        exists u. split; [reflexivity |].
+        apply Forall_forall. intros a Ha. rewrite forallb_forall in H. now apply sub_spec, H.
+      + intros [Hn (u & -> & H)]. split; [now destruct ts |].
+        apply forallb_forall. intros a Ha. rewrite Forall_forall in H. now apply sub_spec, H.
+    - split.
+      + destruct (app sb t) as [u |]; [| discriminate].
+        intros H. exists u, (spread_bound l). split; [reflexivity |]. now apply sub_spec.
+      + intros (u & k & -> & H). apply (spread_own_bound l u k), sub_spec, H.
+  Qed.
+
+  (** A condition of the signature ([cond_ok], 3): the type [σ] assigns
+      to [T] is storable ([to-consensus-buff], [from-consensus-buff?]),
+      or the size it assigns to [N] is within its bound (the width of
+      the [*-to-buff-*] primitives). *)
+  Definition cond_okb (sb : subst) (c : sig_cond) : bool :=
+    match c with
+    | CStorable x => match sb_types sb x with Some u => storable u | None => false end
+    | CSizeAtMost x b => match sb_sizes sb x with Some k => (k <=? b)%N | None => false end
+    end.
+
+  Lemma cond_okb_spec (sb : subst) (c : sig_cond) : cond_okb sb c = true <-> cond_ok sb c.
+  Proof.
+    destruct c as [x | x b]; cbn.
+    - destruct (sb_types sb x) as [u |]; split.
+      + intros H. now exists u.
+      + now intros (u' & [=<-] & H).
+      + discriminate.
+      + now intros (u' & [=] & _).
+    - destruct (sb_sizes sb x) as [k |]; split.
+      + intros H. exists k. split; [reflexivity | now apply N.leb_le].
+      + intros (k' & [=<-] & H). now apply N.leb_le.
+      + discriminate.
+      + now intros (k' & [=] & _).
+  Qed.
+
+  (** [σ] is a value instantiation of [s] for the call: it assigns every
+      variable of [s], each parameter accepts its argument, the rest
+      parameter accepts the rest arguments or the spread, and the
+      conditions hold. *)
+  Definition check_value_inst (sb : subst) (s : signature) (args : list arg)
+      (ra : option rest_args) : bool :=
+    forallb (assignedb sb) (fixed_vars s ++ used_vars s)
+    && forall2b (param_okb sb) (sg_params s) args
+    && rest_okb sb (sg_rest s) ra
+    && forallb (cond_okb sb) (sg_conds s).
+
+  Theorem check_value_inst_spec (sb : subst) (s : signature) (args : list arg)
+      (ra : option rest_args) :
+    check_value_inst sb s args ra = true
+    <-> is_value_instantiation defs conforms serialized_size sb s args ra.
+  Proof.
+    unfold check_value_inst, is_value_instantiation, instantiation_with.
+    rewrite !andb_true_iff, !forallb_forall, !Forall_forall,
+      (forall2b_spec _ _ (param_okb_spec sb)), rest_okb_spec.
+    split.
+    - intros (((Ha & Hp) & Hr) & Hc). split; [| split; [exact Hp | split; [exact Hr |]]].
+      + intros v Hv. now apply assignedb_spec, Ha.
+      + intros c Hc'. now apply cond_okb_spec, Hc.
+    - intros (Ha & Hp & Hr & Hc). split; [split; [split |] |]; [| exact Hp | exact Hr |].
+      + intros v Hv. now apply assignedb_spec, Ha.
+      + intros c Hc'. now apply cond_okb_spec, Hc.
+  Qed.
+End CheckValue.
+
+Section CheckExamples.
+Local Open Scope string_scope.
+
+#[local] Definition only_size (sz : list (string * N)) : string -> option N :=
+  fun x => option_map snd (find (fun p => String.eqb (fst p) x) sz).
+
+#[local] Definition no_size : ty -> N := fun _ => 0%N.
+
+#[local] Definition buff (n : N) : ty := TBuff (SLit n).
+
+#[local] Definition concat_sigma (m : N) : subst :=
+  {| sb_types := fun _ => None; sb_sizes := only_size [("N", 1%N); ("M", m)];
+     sb_kinds := fun s => if String.eqb s "S" then Some KBuff else None |}.
+
+(** [(concat 0x01 0x0203 0x040506)]: [S := buff], [N := 1], [M := 3]
+    is an instantiation, and [M := 2] is not, since [(buff 3)] is not
+    below [(buff 2)]. *)
+Example check_concat :
+  check_value_inst no_defs none_conform no_size (concat_sigma 3) concat_sig
+    [AValue (buff 1)] (Some (RestArgs [buff 2; buff 3])) = true
+  /\ check_value_inst no_defs none_conform no_size (concat_sigma 2) concat_sig
+       [AValue (buff 1)] (Some (RestArgs [buff 2; buff 3])) = false.
+Proof. vm_compute. split; reflexivity. Qed.
+
+(** [(concat 0x01 xs...)] with [xs : (list 4 (buff 2))]: the spread is
+    checked against [(list 4 (buff 2))], [S[M]] at the list's own
+    bound. *)
+Example check_concat_spread :
+  check_value_inst no_defs none_conform no_size (concat_sigma 2) concat_sig
+    [AValue (buff 1)] (Some (RestSpread (TList (SLit 4) (buff 2)))) = true.
+Proof. vm_compute. reflexivity. Qed.
+
+(** [(uint-to-buff-be u5 u20)]: [W := 20] is above the bound of 16. *)
+Example check_to_buff_too_wide :
+  check_value_inst no_defs none_conform no_size
+    {| sb_types := fun _ => None; sb_sizes := only_size [("W", 20%N)];
+       sb_kinds := fun _ => None |}
+    (to_buff_sig SgUInt) [AValue TUInt; ASize 20] None = false.
+Proof. vm_compute. reflexivity. Qed.
+
+End CheckExamples.
