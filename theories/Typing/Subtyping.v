@@ -2948,3 +2948,305 @@ Section MeetJoin.
   Qed.
 
 End MeetJoin.
+
+(** ** The weak order
+
+    The join is not least under [<:]: two distinct equivalent traits join
+    to [principal], which is below neither, although each trait is above
+    both. "Least" in 2.6.2 is read "the way [lub] is", and the order that
+    reading uses is a weaker one, [≤w] ([subwb]): subtyping with all the
+    principal-like types ([principal], the trait types and the contract
+    literal types) in one class, each [≤w] every other, at any depth.
+
+    Subtyping is included in it ([subtypeb_subwb]), it is a preorder
+    ([subwb_refl], [subwb_trans]), and the join is least under it: a type
+    [≤w]-above every member of a set is [≤w]-above its join
+    ([join_least_w]). It needs no trait definitions and no conformance,
+    since within the principal-like class every type is related to every
+    other. *)
+
+Fixpoint subwb (s t : ty) {struct s} : bool :=
+  ty_eqb s t ||
+  match s, t with
+  | TNever, _ => true
+  | TBuff (SLit n), TBuff (SLit m)
+  | TAscii (SLit n), TAscii (SLit m)
+  | TUtf8 (SLit n), TUtf8 (SLit m) => (n <=? m)%N
+  | TList (SLit n) s', TList (SLit m) t' => (n <=? m)%N && subwb s' t'
+  | TOptional s', TOptional t' => subwb s' t'
+  | TResponse s1 s2, TResponse t1 t2 => subwb s1 t1 && subwb s2 t2
+  | TTuple fs, TTuple gs => fields_forall2b subwb fs gs
+  | _, _ => principal_like s && principal_like t
+  end.
+
+Lemma subwb_refl (t : ty) : subwb t t = true.
+Proof. destruct t; cbn [subwb]; now rewrite ty_eqb_refl. Qed.
+
+(** Field lists are related by [R'] where they are by [R], when [R]
+    implies [R'] on their types. *)
+Lemma fields_forall2b_impl (R R' : ty -> ty -> bool) fs :
+  Forall (fun f => forall t, R (snd f) t = true -> R' (snd f) t = true) fs ->
+  forall gs, fields_forall2b R fs gs = true -> fields_forall2b R' fs gs = true.
+Proof.
+  induction 1 as [| [x s] fs Hs _ IH]; intros [| [y t] gs]; cbn; try discriminate; auto.
+  intros H. apply andb_prop in H as [H Hr]. apply andb_prop in H as [Hxy Hst].
+  cbn [snd] in Hs. rewrite Hxy, (Hs t Hst). cbn. now apply IH.
+Qed.
+
+(** Subtyping is included in [≤w]. *)
+Lemma subtypeb_subwb defs conforms (s : ty) :
+  forall t, subtypeb defs conforms s t = true -> subwb s t = true.
+Proof.
+  induction s as [| | | | | n | n | n | n s IH | s IH | s1 s2 IH1 IH2
+                  | fs IH | x | c | x];
+    intros t H; cbn [subtypeb] in H; cbn [subwb]; apply orb_true_iff in H as [H | H];
+    try (rewrite H; reflexivity);
+    apply orb_true_iff; right;
+    destruct t; repeat match goal with n : size |- _ => destruct n end;
+    try discriminate; try reflexivity; try exact H.
+  (* Lists, optionals, responses: the components by induction. *)
+  - apply andb_prop in H as [Hn H]. now rewrite Hn, (IH _ H).
+  - now apply IH.
+  - apply andb_prop in H as [H1 H2]. now rewrite (IH1 _ H1), (IH2 _ H2).
+  (* Tuples: field by field. *)
+  - refine (fields_forall2b_impl _ _ fs _ _ H).
+    eapply Forall_impl; [| exact IH]. intros f Hf u. apply Hf.
+Qed.
+
+Lemma subwb_trans (s : ty) :
+  forall t u, subwb s t = true -> subwb t u = true -> subwb s u = true.
+Proof.
+  induction s as [| | | | | n | n | n | n s IH | s IH | s1 s2 IH1 IH2
+                  | fs IH | x | c | x];
+    intros t u Hst Htu.
+  (* If [s = t] or [t = u], one of the hypotheses is the goal. *)
+  all: lazymatch type of Hst with
+       | subwb ?s0 _ = true => destruct (ty_eqb s0 t) eqn:Est
+       end; [apply ty_eqb_true in Est as <-; exact Htu |].
+  all: destruct (ty_eqb t u) eqn:Etu; [apply ty_eqb_true in Etu as <-; exact Hst |].
+  (* Otherwise both steps are rules; so is their composition. *)
+  all: cbn [subwb] in Hst |- *; rewrite Est, orb_false_l in Hst;
+    apply orb_true_iff; right.
+  (* The rule of the first step, by the head of [t]. *)
+  all: destruct t; repeat match goal with n : size |- _ => destruct n end;
+    try discriminate.
+  (* The rule of the second step, by the head of [u]. *)
+  all: cbn [subwb] in Htu; rewrite Etu, orb_false_l in Htu;
+    destruct u; repeat match goal with n : size |- _ => destruct n end;
+    try discriminate; try reflexivity.
+  (* Compose: bounds by [lia], components by induction, tuples field by
+     field. *)
+  all: repeat match goal with H : _ && _ = true |- _ =>
+                apply andb_prop in H as [? ?] end;
+    try (apply andb_true_intro; split);
+    try (rewrite N.leb_le in *; lia);
+    first [ eapply IH; eassumption
+          | eapply IH1; eassumption
+          | eapply IH2; eassumption
+          | eapply fields_forall2b_trans; eassumption ].
+Qed.
+
+(** *** Above a type of a shape
+
+    Above a type of a shape other than the principal-like ones, a type
+    has that shape, with larger bounds and components above; above a
+    principal-like type, a type is principal-like. *)
+
+Local Ltac above H :=
+  apply orb_true_iff in H as [H | H];
+  [ apply ty_eqb_true in H as <-
+  | match goal with P : ty |- _ =>
+      destruct P; repeat match goal with n : size |- _ => destruct n end;
+      cbn in H; try discriminate H end ].
+
+Lemma w_above_int (P : ty) : subwb TInt P = true -> P = TInt.
+Proof. intros H. cbn [subwb] in H. above H; reflexivity. Qed.
+
+Lemma w_above_uint (P : ty) : subwb TUInt P = true -> P = TUInt.
+Proof. intros H. cbn [subwb] in H. above H; reflexivity. Qed.
+
+Lemma w_above_bool (P : ty) : subwb TBool P = true -> P = TBool.
+Proof. intros H. cbn [subwb] in H. above H; reflexivity. Qed.
+
+Lemma w_above_buff (n : N) (P : ty) :
+  subwb (TBuff (SLit n)) P = true -> exists m, P = TBuff (SLit m) /\ (n <= m)%N.
+Proof.
+  intros H. cbn [subwb] in H. above H; [exists n; split; [reflexivity | lia] |].
+  eexists. split; [reflexivity | now apply N.leb_le].
+Qed.
+
+Lemma w_above_ascii (n : N) (P : ty) :
+  subwb (TAscii (SLit n)) P = true -> exists m, P = TAscii (SLit m) /\ (n <= m)%N.
+Proof.
+  intros H. cbn [subwb] in H. above H; [exists n; split; [reflexivity | lia] |].
+  eexists. split; [reflexivity | now apply N.leb_le].
+Qed.
+
+Lemma w_above_utf8 (n : N) (P : ty) :
+  subwb (TUtf8 (SLit n)) P = true -> exists m, P = TUtf8 (SLit m) /\ (n <= m)%N.
+Proof.
+  intros H. cbn [subwb] in H. above H; [exists n; split; [reflexivity | lia] |].
+  eexists. split; [reflexivity | now apply N.leb_le].
+Qed.
+
+Lemma w_above_list (n : N) (e P : ty) :
+  subwb (TList (SLit n) e) P = true ->
+  exists m E, P = TList (SLit m) E /\ (n <= m)%N /\ subwb e E = true.
+Proof.
+  intros H. cbn [subwb] in H.
+  above H; [exists n, e; split; [reflexivity | split; [lia | apply subwb_refl]] |].
+  apply andb_prop in H as [Hn H]. eexists _, _. split; [reflexivity |].
+  split; [now apply N.leb_le | exact H].
+Qed.
+
+Lemma w_above_optional (e P : ty) :
+  subwb (TOptional e) P = true -> exists E, P = TOptional E /\ subwb e E = true.
+Proof.
+  intros H. cbn [subwb] in H.
+  above H; [exists e; split; [reflexivity | apply subwb_refl] |]. eauto.
+Qed.
+
+Lemma w_above_response (e1 e2 P : ty) :
+  subwb (TResponse e1 e2) P = true ->
+  exists E1 E2, P = TResponse E1 E2 /\ subwb e1 E1 = true /\ subwb e2 E2 = true.
+Proof.
+  intros H. cbn [subwb] in H.
+  above H; [exists e1, e2; split; [reflexivity | split; apply subwb_refl] |].
+  apply andb_prop in H as [H1 H2]. eauto.
+Qed.
+
+Lemma w_above_tuple (fs : list (string * ty)) (P : ty) :
+  subwb (TTuple fs) P = true ->
+  exists Gs, P = TTuple Gs /\ fields_forall2b subwb fs Gs = true.
+Proof.
+  intros H. cbn [subwb] in H.
+  above H; [exists fs; split; [reflexivity | apply fields_forall2b_refl, subwb_refl] |].
+  eauto.
+Qed.
+
+Lemma w_above_principal_like (s P : ty) :
+  principal_like s = true -> subwb s P = true -> principal_like P = true.
+Proof.
+  intros Hs H. destruct s; try discriminate Hs; cbn [subwb] in H;
+    apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H as <-; reflexivity);
+    destruct P; try discriminate H; reflexivity.
+Qed.
+
+(** A field list [≤w]-below [Gs] starts as [Gs] does. *)
+Lemma w_above_fields (x : string) (a : ty) (fs Gs : list (string * ty)) :
+  fields_forall2b subwb ((x, a) :: fs) Gs = true ->
+  exists U Gs', Gs = (x, U) :: Gs' /\ subwb a U = true /\ fields_forall2b subwb fs Gs' = true.
+Proof.
+  destruct Gs as [| [y U] Gs']; cbn; [discriminate |].
+  intros H. apply andb_prop in H as [H Hr]. apply andb_prop in H as [Hxy Ha].
+  apply String.eqb_eq in Hxy as <-. eauto.
+Qed.
+
+(** *** The join is least *)
+
+Theorem join_least_w defs conforms (ts : list ty) (t : ty) :
+  is_join defs conforms ts t ->
+  forall P, Forall (fun m => subwb m P = true) ts -> subwb t P = true.
+Proof.
+  revert ts t.
+  apply (is_join_mut defs conforms
+           (fun ts t _ => forall P, Forall (fun m => subwb m P = true) ts -> subwb t P = true)
+           (fun ts t _ => forall P, Forall (fun m => subwb m P = true) ts -> subwb t P = true)
+           (fun fss gs _ => forall Gs, fss <> [] ->
+                              Forall (fun fs => fields_forall2b subwb fs Gs = true) fss ->
+                              fields_forall2b subwb gs Gs = true)).
+  (* [never] is below everything. *)
+  1: intros ts _ _ P _; cbn [subwb]; apply orb_true_r.
+  (* The members other than [never]. *)
+  1: intros ts t _ IH P HP; apply IH, Forall_drop_never, HP.
+  (* [int], [uint], [bool]: the join is a member. *)
+  1-3: intros [| m ts] Hne Hall P HP; [contradiction |];
+       inversion Hall; subst; inversion HP; subst; assumption.
+  (* Buffers and strings: the largest bound is at most [P]'s. *)
+  1-3: intros [| n0 ns] Hne P HP; [contradiction |];
+       rewrite Forall_map in HP;
+       inversion HP as [| ? ? H0 _]; subst;
+       first [ destruct (w_above_buff n0 P H0) as (m & -> & _)
+             | destruct (w_above_ascii n0 P H0) as (m & -> & _)
+             | destruct (w_above_utf8 n0 P H0) as (m & -> & _) ];
+       cbn [subwb]; apply orb_true_iff; right; apply N.leb_le, max_bound_le;
+       eapply Forall_impl; [| exact HP]; intros n Hn; cbv beta in Hn;
+       first [ destruct (w_above_buff n _ Hn) as (m' & E & Hle)
+             | destruct (w_above_ascii n _ Hn) as (m' & E & Hle)
+             | destruct (w_above_utf8 n _ Hn) as (m' & E & Hle) ];
+       injection E as <-; exact Hle.
+  (* Lists: the largest bound, and the join of the element types. *)
+  - intros [| p0 ps] e Hne _ IH P HP; [contradiction |].
+    rewrite Forall_map in HP. inversion HP as [| ? ? H0 _]; subst.
+    destruct (w_above_list (fst p0) (snd p0) P H0) as (m & E & -> & _ & _).
+    assert (Hps : Forall (fun p => (fst p <= m)%N /\ subwb (snd p) E = true) (p0 :: ps)).
+    { eapply Forall_impl; [| exact HP]. intros p Hp. cbv beta in Hp.
+      destruct (w_above_list _ _ _ Hp) as (m' & E' & Eq & Hle & Hs).
+      injection Eq as <- <-. auto. }
+    cbn [subwb]. apply orb_true_iff. right. apply andb_true_intro. split.
+    + apply N.leb_le, max_bound_le, Forall_map.
+      eapply Forall_impl; [| exact Hps]. now intros p [Hp _].
+    + apply IH, Forall_map. eapply Forall_impl; [| exact Hps]. now intros p [_ Hp].
+  (* Optionals and responses: the joins of the components. *)
+  - intros [| e0 ts] e Hne _ IH P HP; [contradiction |].
+    rewrite Forall_map in HP. inversion HP as [| ? ? H0 _]; subst.
+    destruct (w_above_optional e0 P H0) as (E & -> & _).
+    cbn [subwb]. apply orb_true_iff. right. apply IH.
+    eapply Forall_impl; [| exact HP]. intros u Hu. cbv beta in Hu.
+    destruct (w_above_optional _ _ Hu) as (E' & Eq & Hs). now injection Eq as <-.
+  - intros [| p0 ps] a b Hne _ IH1 _ IH2 P HP; [contradiction |].
+    rewrite Forall_map in HP. inversion HP as [| ? ? H0 _]; subst.
+    destruct (w_above_response (fst p0) (snd p0) P H0) as (E1 & E2 & -> & _ & _).
+    assert (Hps : Forall (fun p => subwb (fst p) E1 = true /\ subwb (snd p) E2 = true)
+                    (p0 :: ps)).
+    { eapply Forall_impl; [| exact HP]. intros p Hp. cbv beta in Hp.
+      destruct (w_above_response _ _ _ Hp) as (E1' & E2' & Eq & H1 & H2).
+      injection Eq as <- <-. auto. }
+    cbn [subwb]. apply orb_true_iff. right. apply andb_true_intro. split.
+    + apply IH1, Forall_map. eapply Forall_impl; [| exact Hps]. now intros p [Hp _].
+    + apply IH2, Forall_map. eapply Forall_impl; [| exact Hps]. now intros p [_ Hp].
+  (* Tuples: field by field. *)
+  - intros [| fs0 fss] gs Hne _ IH P HP; [contradiction |].
+    rewrite Forall_map in HP. inversion HP as [| ? ? H0 _]; subst.
+    destruct (w_above_tuple fs0 P H0) as (Gs & -> & _).
+    cbn [subwb]. apply orb_true_iff. right. apply IH; [discriminate |].
+    eapply Forall_impl; [| exact HP]. intros fs Hfs. cbv beta in Hfs.
+    destruct (w_above_tuple _ _ Hfs) as (Gs' & Eq & Hf). now injection Eq as <-.
+  (* A unique upper member: it is a member. *)
+  - intros ts m _ [Hm _] _ P HP. rewrite Forall_forall in HP. apply HP, Hm.
+  (* [principal]: [P] is above a principal-like member, so principal-like. *)
+  - intros [| m ts] Hne Hpl _ P HP; [contradiction |].
+    inversion Hpl as [| ? ? Hm _]; subst. inversion HP as [| ? ? H0 _]; subst.
+    pose proof (w_above_principal_like m P Hm H0) as HPl.
+    cbn [subwb]. rewrite HPl. apply orb_true_r.
+  (* Field lists: empty, or the join of the first fields and of the
+     rest. *)
+  - intros [| fs0 fss] Hall Gs Hne HP; [contradiction |].
+    inversion Hall; subst. now inversion HP.
+  - intros x [| p0 ps] u gs _ IH1 _ IH2 Gs Hne HP; [contradiction |].
+    inversion HP as [| ? ? H0 _]; subst.
+    destruct (w_above_fields x (fst p0) (snd p0) Gs H0) as (U & Gs' & -> & _ & _).
+    assert (Hps : Forall (fun p => subwb (fst p) U = true
+                                   /\ fields_forall2b subwb (snd p) Gs' = true) (p0 :: ps)).
+    { rewrite Forall_map in HP.
+      eapply Forall_impl; [| exact HP]. intros p Hp. cbv beta in Hp.
+      destruct (w_above_fields _ _ _ _ Hp) as (U' & Gs'' & Eq & H1 & H2).
+      injection Eq as <- <-. auto. }
+    cbn [fields_forall2b]. rewrite String.eqb_refl. cbn.
+    apply andb_true_intro. split.
+    + apply IH1, Forall_map. eapply Forall_impl; [| exact Hps]. now intros p [Hp _].
+    + apply IH2; [discriminate |]. apply Forall_map.
+      eapply Forall_impl; [| exact Hps]. now intros p [_ Hp].
+Qed.
+
+(** [principal] is [≤w]-below any trait, as the join of two equivalent
+    traits must be to be least, also inside an [optional]; sizes and
+    shapes are compared as by subtyping: [(buff 32)] is not below
+    [(buff 20)], nor [int] below [uint]. *)
+Example subwb_examples (x : trait_id) :
+  subwb TPrincipal (TTrait x) = true
+  /\ subwb (TOptional TPrincipal) (TOptional (TTrait x)) = true
+  /\ subwb (TBuff (SLit 32)) (TBuff (SLit 20)) = false
+  /\ subwb TInt TUInt = false.
+Proof. repeat split. Qed.
