@@ -1586,3 +1586,315 @@ Section Unique.
       rewrite K1, K2. f_equal. exact (kind_join_of_unique _ k1 k2 J1 J2).
   Qed.
 End Unique.
+
+(** ** Checking an instantiation
+
+    Whether a substitution is an instantiation of a candidate, reference
+    arguments included ([is_instantiation]), is decided one condition at
+    a time ([check_inst_spec]). A reference argument is checked by kind
+    ([ref_okb]): storage and token references by the declared types,
+    event references by subtyping, and a function argument by its
+    definition's least instantiation, computed by [least_valueb], and
+    the result of that instance, which a parameter gives
+    ([inst_resultb]).
+
+    A function argument is decided for definitions whose parameter types
+    have only numerals and variables as sizes, where [least_valueb] is
+    complete. Its definition has one least instantiation, up to its own
+    variables ([least_value_unique]), and the result of an instance
+    depends only on those ([inst_result_local]), so the one
+    [least_valueb] computes decides it. *)
+
+(** [k] argument types for a definition, in the form its parameters
+    take: all of them for its fixed parameters when it has no rest
+    parameter, or all but the last, which fills its rest parameter. *)
+Definition named_args (g : signature) (qs : list ty) : option (list ty * option rest_args) :=
+  match sg_rest g with
+  | None => Some (qs, None)
+  | Some _ => match rev qs with
+              | q :: rqs => Some (rev rqs, Some (RestArgs [q]))
+              | [] => None
+              end
+  end.
+
+Lemma named_args_named_at (g : signature) (qs fixed : list ty) (ra : option rest_args) :
+  named_args g qs = Some (fixed, ra) -> named_at qs fixed ra.
+Proof.
+  unfold named_args, named_at. destruct (sg_rest g).
+  - destruct (rev qs) as [| q rqs] eqn:E; [discriminate |].
+    intros [= <- <-]. right. exists q. split; [| reflexivity].
+    rewrite <- (rev_involutive qs), E. reflexivity.
+  - intros [= <- <-]. now left.
+Qed.
+
+(** [σ] gives [v] exactly [c] ([sigma_has]). *)
+Definition sigma_hasb (sb : subst) (v : sig_var) (c : comp) : bool :=
+  match v, c with
+  | VType x, CTy u => match sb_types sb x with Some u' => ty_eqb u' u | None => false end
+  | VSize x, CSize k => match sb_sizes sb x with Some k' => N.eqb k' k | None => false end
+  | VKind x, CKind k =>
+      match sb_kinds sb x with
+      | Some k' => if seq_kind_eq_dec k' k then true else false
+      | None => false
+      end
+  | _, _ => false
+  end.
+
+Lemma sigma_hasb_spec (sb : subst) (v : sig_var) (c : comp) :
+  sigma_hasb sb v c = true <-> sigma_has sb v c.
+Proof.
+  destruct v as [x | x | x], c as [u | k | k]; cbn; try (split; discriminate || contradiction).
+  - destruct (sb_types sb x) as [u' |]; [| split; discriminate].
+    split; [intros H; apply ty_eqb_true in H; now subst | intros [= ->]; apply ty_eqb_refl].
+  - destruct (sb_sizes sb x) as [k' |]; [| split; discriminate].
+    split; [intros H; apply N.eqb_eq in H; now subst | intros [= ->]; apply N.eqb_refl].
+  - destruct (sb_kinds sb x) as [k' |]; [| split; discriminate].
+    destruct (seq_kind_eq_dec k' k) as [-> | Hne]; [split; reflexivity |].
+    split; [discriminate | intros [= E]; contradiction].
+Qed.
+
+(** [f] decides [R] on the pairs of the two lists, position by
+    position. *)
+Lemma forall2b_spec_in {A B} (f : A -> B -> bool) (R : A -> B -> Prop) (l1 : list A) (l2 : list B) :
+  (forall a b, In (a, b) (combine l1 l2) -> f a b = true <-> R a b) ->
+  forall2b f l1 l2 = true <-> Forall2 R l1 l2.
+Proof.
+  revert l2. induction l1 as [| a l1 IH]; intros [| b l2] Hf; cbn.
+  - split; constructor.
+  - split; [discriminate | intros H; inversion H].
+  - split; [discriminate | intros H; inversion H].
+  - rewrite andb_true_iff, (Hf a b (or_introl eq_refl)), IH.
+    + split; [intros []; now constructor | intros H; now inversion H].
+    + intros a' b' Hin. apply Hf. now right.
+Qed.
+
+Section CheckInst.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable inst_result : signature -> subst -> ty -> Prop.
+
+  (** The result type of a definition's instance, as a function. *)
+  Variable inst_resultb : signature -> subst -> option ty.
+
+  (** The hypothesis of [subtypeb_spec] and [join_spec]. It is a
+      hypothesis because [conforms] is a parameter, provided by the host
+      ([Host.Abi]), where it will become a lemma. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+
+  (** [inst_resultb] computes [inst_result]. Both are parameters: the
+      result of a function of the contract is inferred from its body
+      (2.6.4), which typing provides, as a relation and as a function. *)
+  Hypothesis inst_result_spec : forall g sb rt,
+    inst_result g sb rt <-> inst_resultb g sb = Some rt.
+
+  (** The result of an instance depends only on the definition's
+      variables: a primitive's result type mentions only variables of its
+      signature, and a function of the contract is typed under the
+      substitution of its own variables. It is a hypothesis for the same
+      reason as [inst_result_spec]. *)
+  Hypothesis inst_result_local : forall g sb1 sb2,
+    same_on sb1 sb2 (fixed_vars g ++ used_vars g) -> inst_resultb g sb1 = inst_resultb g sb2.
+
+  Local Abbreviation sub := (subtypeb defs conforms).
+  Local Abbreviation app sb t := (apply_ty serialized_size sb None t).
+
+  Let sub_iff (s t : ty) : sub s t = true <-> subtype defs conforms s t :=
+    sub_spec defs conforms conforms_sub_trait s t.
+
+  (** One reference parameter and its argument ([ref_ok]):
+      - [(var T)], [(non-fungible-token T)]: [T[σ]] is the declared type;
+      - [(map K V)]: [K[σ]] and [V[σ]] are the declared types;
+      - [(fungible-token)]: nothing to check;
+      - [(event T)]: [T[σ]] is below the declared type;
+      - [(function (Q ...) R)]: the definition, named at [Q[σ] ...] in
+        the form of its parameters ([named_args]), has a least
+        instantiation, whose result is below [R[σ]].
+      Any other pairing fails. *)
+  Definition ref_okb (sb : subst) (p : sig_param) (a : arg) : bool :=
+    match p, a with
+    | PReference (RVar t), ARef (RVar d)
+    | PReference (RNonFungibleToken t), ARef (RNonFungibleToken d) =>
+        match app sb t with Some d' => ty_eqb d' d | None => false end
+    | PReference (RMap k v), ARef (RMap dk dv) =>
+        match app sb k, app sb v with
+        | Some dk', Some dv' => ty_eqb dk' dk && ty_eqb dv' dv
+        | _, _ => false
+        end
+    | PReference RFungibleToken, ARef RFungibleToken => true
+    | PReference (REvent t), ARef (REvent d) =>
+        match app sb t with Some u => sub u d | None => false end
+    | PReference (RFunction qs r), AFunction g =>
+        match apply_tys serialized_size sb qs, app sb r with
+        | Some qs', Some r' =>
+            match named_args g qs' with
+            | Some (fixed, ra) =>
+                match least_valueb defs conforms serialized_size g (map AValue fixed) ra with
+                | Some sb' =>
+                    match inst_resultb g sb' with Some rt => sub rt r' | None => false end
+                | None => false
+                end
+            | None => false
+            end
+        | _, _ => false
+        end
+    | _, _ => false
+    end.
+
+  (** A definition named in the form its least instantiation accepts is
+      named as [named_args] names it. *)
+  Lemma named_at_args (g : signature) (qs fixed : list ty) (ra : option rest_args) (sb : subst) :
+    named_at qs fixed ra -> least_value defs conforms serialized_size sb g (map AValue fixed) ra ->
+    named_args g qs = Some (fixed, ra).
+  Proof.
+    intros Hn ((_ & _ & Hr & _) & _). unfold named_args.
+    destruct Hn as [[-> ->] | (q & <- & ->)]; destruct (sg_rest g); cbn in Hr; try contradiction.
+    - reflexivity.
+    - rewrite rev_app_distr. cbn. now rewrite rev_involutive.
+  Qed.
+
+  Lemma ref_okb_spec (sb : subst) (p : sig_param) (a : arg) :
+    (forall g, a = AFunction g -> simple_params g = true) ->
+    ref_okb sb p a = true <-> ref_ok defs conforms serialized_size inst_result sb p a.
+  Proof.
+    intros Hsimple.
+    (* Only a reference parameter has a rule here. *)
+    destruct p as [t | rk | n | x]; [destruct a; cbn; split; easy | | destruct a; cbn; split; easy
+                                    | destruct a; cbn; split; easy].
+    destruct rk as [t | k v | | t | t | qs r], a as [u | n | u | ra | g]; cbn; try (split; easy);
+      try (destruct ra as [d | dk dv | | d | d | ps dr]; cbn; try (split; easy)).
+    (* Storage and token references: the declared types. *)
+    1,3: destruct (app sb t) as [d' |]; [| split; discriminate];
+         split; [intros H; apply ty_eqb_true in H; now subst | intros [= ->]; apply ty_eqb_refl].
+    - destruct (app sb k) as [dk' |], (app sb v) as [dv' |]; try (split; [discriminate | intuition discriminate]).
+      rewrite andb_true_iff. split.
+      + intros [H1 H2]. apply ty_eqb_true in H1, H2. now subst.
+      + intros [[= ->] [= ->]]. now rewrite !ty_eqb_refl.
+    (* Events: below the declared type. *)
+    - split.
+      + destruct (app sb t) as [u |]; [| discriminate]. intros H. exists u.
+        split; [reflexivity | now apply sub_iff].
+      + intros (u & -> & H). now apply sub_iff.
+    (* A function argument: its least instantiation. *)
+    - split.
+      + destruct (apply_tys serialized_size sb qs) as [qs' |] eqn:Eq,
+          (app sb r) as [r' |] eqn:Er; try discriminate.
+        destruct (named_args g qs') as [[fixed ra'] |] eqn:En; [| discriminate].
+        destruct (least_valueb defs conforms serialized_size g (map AValue fixed) ra')
+          as [sb' |] eqn:El; [| discriminate].
+        destruct (inst_resultb g sb') as [rt |] eqn:Et; [| discriminate].
+        intros H. exists qs', r', fixed, ra', sb', rt.
+        split; [reflexivity | split; [reflexivity | split; [| split; [| split]]]].
+        * exact (named_args_named_at g qs' fixed ra' En).
+        * exact (least_valueb_sound defs conforms serialized_size conforms_sub_trait _ _ _ _ El).
+        * now apply inst_result_spec.
+        * now apply sub_iff.
+      + intros (qs' & r' & fixed & ra' & sb' & rt & Eq & Er & Hn & Hl & Hrt & Hsub).
+        rewrite Eq, Er, (named_at_args g qs' fixed ra' sb' Hn Hl).
+        destruct (least_valueb_complete defs conforms serialized_size conforms_sub_trait
+                    g (map AValue fixed) ra' sb' (Hsimple g eq_refl) Hl) as (sb'' & El).
+        rewrite El.
+        pose proof (least_valueb_sound defs conforms serialized_size conforms_sub_trait
+                      _ _ _ _ El) as Hl''.
+        rewrite (inst_result_local g sb'' sb'
+                   (least_value_unique defs conforms serialized_size conforms_sub_trait
+                      sb'' sb' g _ ra' Hl'' Hl)).
+        apply inst_result_spec in Hrt. rewrite Hrt. now apply sub_iff.
+  Qed.
+
+  (** A variable that occurs only in event references has, in [σ], what
+      each event's declared type has at its positions ([events_ok]). *)
+  Definition events_okb (sb : subst) (s : signature) (args : list arg) : bool :=
+    forall2b (fun p a =>
+                match p, a with
+                | PReference (REvent t), ARef (REvent d) =>
+                    forallb (fun vc => negb (event_only s (fst vc)) || sigma_hasb sb (fst vc) (snd vc))
+                      (positions t d)
+                | _, _ => true
+                end) (sg_params s) args.
+
+  Lemma events_okb_spec (sb : subst) (s : signature) (args : list arg) :
+    events_okb sb s args = true <-> events_ok sb s args.
+  Proof.
+    apply forall2b_spec_in. intros p a _.
+    destruct p as [| [] | |], a as [| | | [] |]; try (split; easy).
+    rewrite forallb_forall, Forall_forall. split.
+    - intros H vc Hvc He. specialize (H vc Hvc). rewrite He in H. cbn in H.
+      now apply sigma_hasb_spec.
+    - intros H vc Hvc. destruct (event_only s (fst vc)) eqn:He; [| reflexivity].
+      cbn. now apply sigma_hasb_spec, H.
+  Qed.
+
+  (** [σ] is an instantiation of [s] for the call: it assigns every
+      variable of [s], each parameter accepts its argument as a value,
+      size or type ([param_okb]) or as a reference ([ref_okb]), the rest
+      parameter accepts the rest arguments or the spread, the conditions
+      hold, and the variables of event references only take the
+      declared types. *)
+  Definition check_inst (sb : subst) (s : signature) (args : list arg)
+      (ra : option rest_args) : bool :=
+    forallb (assignedb sb) (fixed_vars s ++ used_vars s)
+    && forall2b (fun p a => param_okb defs conforms serialized_size sb p a || ref_okb sb p a)
+         (sg_params s) args
+    && rest_okb defs conforms serialized_size sb (sg_rest s) ra
+    && forallb (cond_okb sb) (sg_conds s)
+    && events_okb sb s args.
+
+  Theorem check_inst_spec (sb : subst) (s : signature) (args : list arg) (ra : option rest_args) :
+    (forall g, In (AFunction g) args -> simple_params g = true) ->
+    check_inst sb s args ra = true
+    <-> is_instantiation defs conforms serialized_size inst_result sb s args ra.
+  Proof.
+    intros Hsimple. unfold check_inst, is_instantiation, instantiation_with.
+    rewrite !andb_true_iff, !forallb_forall, !Forall_forall,
+      (rest_okb_spec defs conforms serialized_size conforms_sub_trait), events_okb_spec.
+    rewrite (forall2b_spec_in _ (fun p a => param_ok defs conforms serialized_size sb p a
+                                          \/ ref_ok defs conforms serialized_size inst_result sb p a)).
+    2: { intros p a Hin. rewrite orb_true_iff,
+           (param_okb_spec defs conforms serialized_size conforms_sub_trait), ref_okb_spec;
+           [reflexivity |]. intros g ->. exact (Hsimple g (in_combine_r _ _ _ _ Hin)). }
+    split.
+    - intros ((((Ha & Hp) & Hr) & Hc) & He). repeat split; auto.
+      + intros v Hv. now apply assignedb_spec, Ha.
+      + intros c Hc'. now apply cond_okb_spec, Hc.
+    - intros ((Ha & Hp & Hr & Hc) & He). repeat split; auto.
+      + intros v Hv. now apply assignedb_spec, Ha.
+      + intros c Hc'. now apply cond_okb_spec, Hc.
+  Qed.
+End CheckInst.
+
+Section CheckInstExamples.
+Local Open Scope string_scope.
+
+(** A primitive's result: its result type under the substitution. *)
+#[local] Definition prim_resultb (g : signature) (sb : subst) : option ty :=
+  apply_ty no_size sb None (sg_result g).
+
+#[local] Definition map_sig : signature :=
+  {| sg_params := [PReference (RFunction [SgElem "S"] (SgVar "U"));
+                   PValue (SgSeq "S" (SzVar "N"))];
+     sg_rest := None; sg_result := SgList (SzVar "N") (SgVar "U"); sg_conds := [] |}.
+
+#[local] Definition to_int_sig : signature := fixed_sig [SgUInt] SgInt.
+
+(** The signatures are those of chapter 3. *)
+Example check_inst_sigs : seq_sigs SqMap = [map_sig] /\ arith_sigs ArToInt = [to_int_sig].
+Proof. split; reflexivity. Qed.
+
+#[local] Definition map_sigma (u : ty) : subst :=
+  {| sb_types := fun x => if String.eqb x "U" then Some u else None;
+     sb_sizes := only_size [("N", 3%N)];
+     sb_kinds := fun s => if String.eqb s "S" then Some (KList TUInt) else None |}.
+
+(** [(map to-int xs)] with [xs : (list 3 uint)]: [to-int] named at
+    [(uint)], its least instantiation, returns [int], below [U := int]
+    but not below [U := bool]. *)
+Example check_map_to_int :
+  check_inst no_defs none_conform no_size prim_resultb (map_sigma TInt) map_sig
+    [AFunction to_int_sig; AValue (TList (SLit 3) TUInt)] None = true
+  /\ check_inst no_defs none_conform no_size prim_resultb (map_sigma TBool) map_sig
+       [AFunction to_int_sig; AValue (TList (SLit 3) TUInt)] None = false.
+Proof. vm_compute. split; reflexivity. Qed.
+
+End CheckInstExamples.
