@@ -3344,3 +3344,262 @@ Example subwb_examples (x : trait_id) :
   /\ subwb (TBuff (SLit 32)) (TBuff (SLit 20)) = false
   /\ subwb TInt TUInt = false.
 Proof. repeat split. Qed.
+
+(** ** The size order
+
+    [≤s] ([subsb]) relates two types of the same shape whose sizes are in
+    order, position by position: [(list 2 (buff 4)) ≤s (list 3 (buff 8))].
+    Everything else must be equal: no [never] below another type, and no
+    principal-like type below another. It is subtyping restricted to
+    sizes ([subsb_sub]). Lowering the sizes of an instantiation lowers
+    its types in [≤s], and its proofs of leastness use that. *)
+
+Fixpoint subsb (s t : ty) {struct s} : bool :=
+  ty_eqb s t ||
+  match s, t with
+  | TBuff (SLit n), TBuff (SLit m)
+  | TAscii (SLit n), TAscii (SLit m)
+  | TUtf8 (SLit n), TUtf8 (SLit m) => (n <=? m)%N
+  | TList (SLit n) s', TList (SLit m) t' => (n <=? m)%N && subsb s' t'
+  | TOptional s', TOptional t' => subsb s' t'
+  | TResponse s1 s2, TResponse t1 t2 => subsb s1 t1 && subsb s2 t2
+  | TTuple fs, TTuple gs => fields_forall2b subsb fs gs
+  | _, _ => false
+  end.
+
+Lemma subsb_refl (t : ty) : subsb t t = true.
+Proof. destruct t; cbn [subsb]; now rewrite ty_eqb_refl. Qed.
+
+Lemma subsb_trans (s : ty) :
+  forall t u, subsb s t = true -> subsb t u = true -> subsb s u = true.
+Proof.
+  induction s as [| | | | | n | n | n | n s IH | s IH | s1 s2 IH1 IH2
+                  | fs IH | x | c | x];
+    intros t u Hst Htu.
+  (* If [s = t] or [t = u], one of the hypotheses is the goal. *)
+  all: lazymatch type of Hst with
+       | subsb ?s0 _ = true => destruct (ty_eqb s0 t) eqn:Est
+       end; [apply ty_eqb_true in Est as <-; exact Htu |].
+  all: destruct (ty_eqb t u) eqn:Etu; [apply ty_eqb_true in Etu as <-; exact Hst |].
+  (* Otherwise both steps are rules; so is their composition. *)
+  all: cbn [subsb] in Hst |- *; rewrite Est, orb_false_l in Hst;
+    apply orb_true_iff; right.
+  all: destruct t; repeat match goal with n : size |- _ => destruct n end;
+    try discriminate.
+  all: cbn [subsb] in Htu; rewrite Etu, orb_false_l in Htu;
+    destruct u; repeat match goal with n : size |- _ => destruct n end;
+    try discriminate; try reflexivity.
+  all: repeat match goal with H : _ && _ = true |- _ =>
+                apply andb_prop in H as [? ?] end;
+    try (apply andb_true_intro; split);
+    try (rewrite N.leb_le in *; lia);
+    first [ eapply IH; eassumption
+          | eapply IH1; eassumption
+          | eapply IH2; eassumption
+          | eapply fields_forall2b_trans; eassumption ].
+Qed.
+
+(** The size order is included in subtyping. *)
+Lemma subsb_sub defs conforms (s : ty) :
+  forall t, subsb s t = true -> subtypeb defs conforms s t = true.
+Proof.
+  induction s as [| | | | | n | n | n | n s IH | s IH | s1 s2 IH1 IH2
+                  | fs IH | x | c | x];
+    intros t H; cbn [subsb] in H; cbn [subtypeb]; apply orb_true_iff in H as [H | H];
+    try (rewrite H; reflexivity);
+    apply orb_true_iff; right;
+    destruct t; repeat match goal with n : size |- _ => destruct n end;
+    try discriminate; try exact H.
+  - apply andb_prop in H as [Hn H]. now rewrite Hn, (IH _ H).
+  - now apply IH.
+  - apply andb_prop in H as [H1 H2]. now rewrite (IH1 _ H1), (IH2 _ H2).
+  - refine (fields_forall2b_impl _ _ fs _ _ H).
+    eapply Forall_impl; [| exact IH]. intros f Hf u. apply Hf.
+Qed.
+
+(** *** Shapes in the size order
+
+    Above or below a type of a shape with sizes, a type has that shape,
+    with bounds in order and components in order; above or below any
+    other type, a type is that type. *)
+
+(** A type with no size and no component is related only to itself. *)
+Definition sizeless (t : ty) : bool :=
+  match t with
+  | TBuff _ | TAscii _ | TUtf8 _ | TList _ _ | TOptional _ | TResponse _ _ | TTuple _ => false
+  | _ => true
+  end.
+
+Lemma s_below_sizeless (t r : ty) : sizeless t = true -> subsb r t = true -> r = t.
+Proof.
+  intros Ht H. destruct r, t; repeat match goal with n : size |- _ => destruct n end;
+    try discriminate Ht; cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (now apply ty_eqb_true in H); discriminate H.
+Qed.
+
+Lemma s_above_sizeless (t r : ty) : sizeless t = true -> subsb t r = true -> r = t.
+Proof.
+  intros Ht H. destruct t, r; repeat match goal with n : size |- _ => destruct n end;
+    try discriminate Ht; cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (symmetry; now apply ty_eqb_true in H); discriminate H.
+Qed.
+
+Lemma s_below_buff (m : N) (r : ty) :
+  subsb r (TBuff (SLit m)) = true -> exists n, r = TBuff (SLit n) /\ (n <= m)%N.
+Proof.
+  intros H. destruct r; repeat match goal with n : size |- _ => destruct n end;
+    cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as ->. exists m. split; [reflexivity | lia].
+  - eexists. split; [reflexivity | now apply N.leb_le].
+Qed.
+
+Lemma s_above_buff (n : N) (r : ty) :
+  subsb (TBuff (SLit n)) r = true -> exists m, r = TBuff (SLit m) /\ (n <= m)%N.
+Proof.
+  intros H. destruct r; repeat match goal with n : size |- _ => destruct n end;
+    cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as <-. exists n. split; [reflexivity | lia].
+  - eexists. split; [reflexivity | now apply N.leb_le].
+Qed.
+
+Lemma s_below_ascii (m : N) (r : ty) :
+  subsb r (TAscii (SLit m)) = true -> exists n, r = TAscii (SLit n) /\ (n <= m)%N.
+Proof.
+  intros H. destruct r; repeat match goal with n : size |- _ => destruct n end;
+    cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as ->. exists m. split; [reflexivity | lia].
+  - eexists. split; [reflexivity | now apply N.leb_le].
+Qed.
+
+Lemma s_above_ascii (n : N) (r : ty) :
+  subsb (TAscii (SLit n)) r = true -> exists m, r = TAscii (SLit m) /\ (n <= m)%N.
+Proof.
+  intros H. destruct r; repeat match goal with n : size |- _ => destruct n end;
+    cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as <-. exists n. split; [reflexivity | lia].
+  - eexists. split; [reflexivity | now apply N.leb_le].
+Qed.
+
+Lemma s_below_utf8 (m : N) (r : ty) :
+  subsb r (TUtf8 (SLit m)) = true -> exists n, r = TUtf8 (SLit n) /\ (n <= m)%N.
+Proof.
+  intros H. destruct r; repeat match goal with n : size |- _ => destruct n end;
+    cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as ->. exists m. split; [reflexivity | lia].
+  - eexists. split; [reflexivity | now apply N.leb_le].
+Qed.
+
+Lemma s_above_utf8 (n : N) (r : ty) :
+  subsb (TUtf8 (SLit n)) r = true -> exists m, r = TUtf8 (SLit m) /\ (n <= m)%N.
+Proof.
+  intros H. destruct r; repeat match goal with n : size |- _ => destruct n end;
+    cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as <-. exists n. split; [reflexivity | lia].
+  - eexists. split; [reflexivity | now apply N.leb_le].
+Qed.
+
+Lemma s_below_list (m : N) (E r : ty) :
+  subsb r (TList (SLit m) E) = true ->
+  exists n e, r = TList (SLit n) e /\ (n <= m)%N /\ subsb e E = true.
+Proof.
+  intros H. destruct r; repeat match goal with n : size |- _ => destruct n end;
+    cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as -> ->.
+    exists m, E. split; [reflexivity | split; [lia | apply subsb_refl]].
+  - apply andb_prop in H as [Hn H]. eexists _, _.
+    split; [reflexivity | split; [now apply N.leb_le | exact H]].
+Qed.
+
+Lemma s_above_list (n : N) (e r : ty) :
+  subsb (TList (SLit n) e) r = true ->
+  exists m E, r = TList (SLit m) E /\ (n <= m)%N /\ subsb e E = true.
+Proof.
+  intros H. destruct r; repeat match goal with n : size |- _ => destruct n end;
+    cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as <- <-.
+    exists n, e. split; [reflexivity | split; [lia | apply subsb_refl]].
+  - apply andb_prop in H as [Hn H]. eexists _, _.
+    split; [reflexivity | split; [now apply N.leb_le | exact H]].
+Qed.
+
+Lemma s_below_optional (E r : ty) :
+  subsb r (TOptional E) = true -> exists e, r = TOptional e /\ subsb e E = true.
+Proof.
+  intros H. destruct r; repeat match goal with n : size |- _ => destruct n end;
+    cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as ->. exists E. split; [reflexivity | apply subsb_refl].
+  - eauto.
+Qed.
+
+Lemma s_above_optional (e r : ty) :
+  subsb (TOptional e) r = true -> exists E, r = TOptional E /\ subsb e E = true.
+Proof.
+  intros H. destruct r; repeat match goal with n : size |- _ => destruct n end;
+    cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as <-. exists e. split; [reflexivity | apply subsb_refl].
+  - eauto.
+Qed.
+
+Lemma s_below_response (E1 E2 r : ty) :
+  subsb r (TResponse E1 E2) = true ->
+  exists e1 e2, r = TResponse e1 e2 /\ subsb e1 E1 = true /\ subsb e2 E2 = true.
+Proof.
+  intros H. destruct r; repeat match goal with n : size |- _ => destruct n end;
+    cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as -> ->.
+    exists E1, E2. split; [reflexivity | split; apply subsb_refl].
+  - apply andb_prop in H as [H1 H2]. eauto.
+Qed.
+
+Lemma s_above_response (e1 e2 r : ty) :
+  subsb (TResponse e1 e2) r = true ->
+  exists E1 E2, r = TResponse E1 E2 /\ subsb e1 E1 = true /\ subsb e2 E2 = true.
+Proof.
+  intros H. destruct r; repeat match goal with n : size |- _ => destruct n end;
+    cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as <- <-.
+    exists e1, e2. split; [reflexivity | split; apply subsb_refl].
+  - apply andb_prop in H as [H1 H2]. eauto.
+Qed.
+
+Lemma s_below_tuple (Us : list (string * ty)) (r : ty) :
+  subsb r (TTuple Us) = true -> exists gs, r = TTuple gs /\ fields_forall2b subsb gs Us = true.
+Proof.
+  intros H. destruct r; repeat match goal with n : size |- _ => destruct n end;
+    cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as ->.
+    exists Us. split; [reflexivity | apply fields_forall2b_refl, subsb_refl].
+  - eauto.
+Qed.
+
+Lemma s_above_tuple (gs : list (string * ty)) (r : ty) :
+  subsb (TTuple gs) r = true -> exists Us, r = TTuple Us /\ fields_forall2b subsb gs Us = true.
+Proof.
+  intros H. destruct r; repeat match goal with n : size |- _ => destruct n end;
+    cbn [subsb] in H; apply orb_true_iff in H as [H | H];
+    try (apply ty_eqb_true in H; discriminate H); try discriminate H.
+  - apply ty_eqb_true in H. injection H as <-.
+    exists gs. split; [reflexivity | apply fields_forall2b_refl, subsb_refl].
+  - eauto.
+Qed.
+
+(** [(list 2 (buff 4)) ≤s (list 3 (buff 8))], and it is subtyping; but
+    [never] is not [≤s]-below [int], nor a trait below [principal]. *)
+Example subsb_examples (x : trait_id) :
+  subsb (TList (SLit 2) (TBuff (SLit 4))) (TList (SLit 3) (TBuff (SLit 8))) = true
+  /\ subsb TNever TInt = false
+  /\ subsb (TTrait x) TPrincipal = false.
+Proof. repeat split. Qed.
