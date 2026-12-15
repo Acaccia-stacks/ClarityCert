@@ -1180,4 +1180,299 @@ Section LeastValue.
     (* A trait: the same type. *)
     - intros x _ u Hu _ _. exists u. split; [exact Hu | intros d Hd _; exact Hd].
   Qed.
+
+  (** *** The candidate
+
+      [least_valueb] computes a candidate substitution, [value_cand],
+      and keeps it when it passes [check_value_inst]. *)
+
+  (** The candidate substitution, from the lower bounds [cs] of the value
+      and rest arguments:
+      - a type variable: the type argument of a type parameter naming
+        it, or else the join of its lower bounds, [never] for none, and
+        nothing when the join is undefined;
+      - a size variable: the size argument of a size parameter naming
+        it, or else the largest of its lower bounds, [0] for none;
+      - a kind variable: the join of its lower bounds, nothing for none
+        or when the join is undefined. *)
+  Definition value_cand (s : signature) (args : list arg) (ra : option rest_args) : subst :=
+    let cs := value_comps s args ra in
+    {| sb_types := fun x => match type_arg s args x with
+                            | Some u => Some u
+                            | None => join_list defs conforms (types_at x cs)
+                            end;
+       sb_sizes := fun n => match size_arg s args n with
+                            | Some k => Some k
+                            | None => Some (max_bound (sizes_at n cs))
+                            end;
+       sb_kinds := fun v => kind_join defs conforms (kinds_at v cs) |}.
+
+  (** The candidate, when it is an instantiation. *)
+  Definition least_valueb (s : signature) (args : list arg) (ra : option rest_args)
+      : option subst :=
+    let sb := value_cand s args ra in
+    if check_value_inst defs conforms serialized_size sb s args ra then Some sb else None.
+
+  (** A value instantiation has no reference parameter: [param_ok] pairs
+      none with an argument. *)
+  Lemma value_inst_no_ref (sb : subst) (s : signature) (args : list arg)
+      (ra : option rest_args) (r : ref_kind sig_ty) :
+    is_value_instantiation defs conforms serialized_size sb s args ra ->
+    ~ In (PReference r) (sg_params s).
+  Proof.
+    intros (_ & Hp & _) Hin. destruct (Forall2_combine_left _ _ _ _ Hp Hin) as (b & _ & Hb).
+    inversion Hb.
+  Qed.
+
+  (** Every instantiation gives a size variable at least each of its
+      lower bounds: [lower_bounds_below], for each value argument, rest
+      argument and spread element. *)
+  Lemma value_lower_size (sb : subst) (s : signature) (args : list arg)
+      (ra : option rest_args) (n : string) (j : N) :
+    is_value_instantiation defs conforms serialized_size sb s args ra ->
+    value_lower s args ra (VSize n) (CSize j) ->
+    exists m, sb_sizes sb n = Some m /\ (j <= m)%N.
+  Proof.
+    intros (_ & Hp & Hr & _) [(t & a & Hin & Hpos) | Hrest].
+    - pose proof (Forall2_combine _ _ _ _ _ Hp Hin) as Ho.
+      inversion Ho as [? ? u Hu Hs | |]; subst.
+      exact (lower_bounds_below sb t u a Hu (proj2 (sub_iff _ _) Hs) n j Hpos).
+    - destruct (sg_rest s) as [t |], ra as [[ts | l] |]; cbn in Hr, Hrest; try contradiction.
+      + destruct Hrest as (a & Ha & Hpos). destruct Hr as (_ & u & Hu & Hall).
+        rewrite Forall_forall in Hall.
+        exact (lower_bounds_below sb t u a Hu (proj2 (sub_iff _ _) (Hall a Ha)) n j Hpos).
+      + destruct l; try contradiction. destruct Hr as (u & k & Hu & Hs).
+        apply sub_iff in Hs.
+        destruct (below_list_at k u (TList n0 l) eq_refl Hs) as (j0 & e & Eq & _ & He).
+        injection Eq as _ ->.
+        exact (lower_bounds_below sb t u e Hu He n j Hrest).
+  Qed.
+
+  (** *** Soundness
+
+      A candidate that passes the check is least ([value_cand_least]):
+      its type and kind variables are the joins of their lower bounds
+      ([join_list_spec], [kind_join_spec]), and its sizes are at most
+      any instantiation's ([value_lower_size]). *)
+
+  Theorem value_cand_least (s : signature) (args : list arg) (ra : option rest_args) :
+    check_value_inst defs conforms serialized_size (value_cand s args ra) s args ra = true ->
+    least_value defs conforms serialized_size (value_cand s args ra) s args ra.
+  Proof.
+    intros Hc. apply (check_value_inst_spec defs conforms serialized_size conforms_sub_trait) in Hc.
+    pose proof Hc as Hinst. destruct Hc as (Has & _). rewrite Forall_forall in Has.
+    split; [exact Hinst | split; [| split]].
+    - (* A type variable no argument fixes: the join of its lower bounds. *)
+      intros x Hx Hnf. specialize (Has _ Hx). unfold value_cand in Has |- *.
+      cbn [assigned sb_types] in Has |- *.
+      destruct (type_arg s args x) as [u |] eqn:Ea.
+      + exfalso. apply Hnf. left. apply type_arg_In in Ea. exact (in_combine_l _ _ _ _ Ea).
+      + destruct (join_list defs conforms (types_at x (value_comps s args ra))) as [t |] eqn:Ej;
+          [| contradiction].
+        exists t. split; [reflexivity |].
+        refine (proj1 (join_list_spec defs conforms conforms_sub_trait _ _ t _) Ej).
+        intros u. rewrite types_at_spec. apply value_comps_spec.
+    - (* A size: at most any instantiation's. *)
+      intros n k Hk Hn sb' k' Hinst' Hk'. unfold value_cand in Hk. cbn [sb_sizes] in Hk.
+      destruct (size_arg s args n) as [k0 |] eqn:Ea.
+      + injection Hk as <-. apply size_arg_In in Ea. destruct Hinst' as (_ & Hp & _).
+        pose proof (Forall2_combine _ _ _ _ _ Hp Ea) as Ho.
+        inversion Ho as [| n' k'' Hs |]; subst. rewrite Hs in Hk'. injection Hk' as ->. lia.
+      + injection Hk as <-. apply max_bound_le, Forall_forall. intros j Hj.
+        apply sizes_at_spec, value_comps_spec in Hj.
+        destruct (value_lower_size sb' s args ra n j Hinst' Hj) as (m & Hm & Hle).
+        rewrite Hk' in Hm. injection Hm as <-. exact Hle.
+    - (* A kind variable: the join of its kinds. *)
+      intros v Hv _. specialize (Has _ Hv). unfold value_cand in Has |- *.
+      cbn [assigned sb_kinds] in Has |- *.
+      destruct (kind_join defs conforms (kinds_at v (value_comps s args ra))) as [k |] eqn:Ek;
+        [| contradiction].
+      exists k. split; [reflexivity |].
+      refine (proj1 (kind_join_spec defs conforms conforms_sub_trait _ _ k _) Ek).
+      intros k'. rewrite kinds_at_spec. apply value_comps_spec.
+  Qed.
+
+  Corollary least_valueb_sound (s : signature) (args : list arg) (ra : option rest_args)
+      (sb : subst) :
+    least_valueb s args ra = Some sb -> least_value defs conforms serialized_size sb s args ra.
+  Proof.
+    unfold least_valueb. destruct (check_value_inst _ _ _ _ _ _ _) eqn:Ec; [| discriminate].
+    intros [= <-]. now apply value_cand_least.
+  Qed.
+
+  (** *** Completeness
+
+      For a signature with simple sizes, when a least instantiation
+      exists, the candidate passes the check ([value_cand_complete]). It
+      gives the same types and kinds as the least instantiation, since
+      both are the joins of the same lower bounds, and sizes that are at
+      least the lower bounds and at most the least instantiation's. So
+      [lower_sizes] carries each parameter over from the least
+      instantiation to the candidate, and the conditions hold since the
+      types are the same and the sizes no larger. *)
+
+  Theorem value_cand_complete (s : signature) (args : list arg) (ra : option rest_args)
+      (sb : subst) :
+    simple_params s = true -> least_value defs conforms serialized_size sb s args ra ->
+    check_value_inst defs conforms serialized_size (value_cand s args ra) s args ra = true.
+  Proof.
+    intros Hsimple (Hinst & Htypes & Hsizes & Hkinds).
+    apply (check_value_inst_spec defs conforms serialized_size conforms_sub_trait).
+    pose proof Hinst as (Has & Hp & Hr & Hc). rewrite Forall_forall in Has, Hc.
+    remember (value_cand s args ra) as cand eqn:Ecand.
+    assert (Hnoref : forall r, ~ In (PReference r) (sg_params s))
+      by (intros r; exact (value_inst_no_ref sb s args ra r Hinst)).
+    (* The candidate gives the types of the least instantiation. *)
+    assert (Ht : forall x, In (VType x) (fixed_vars s ++ used_vars s) ->
+                           sb_types cand x = sb_types sb x).
+    { intros x Hx. subst cand. unfold value_cand. cbn [sb_types].
+      destruct (type_arg s args x) as [u |] eqn:Ea.
+      - apply type_arg_In in Ea. pose proof (Forall2_combine _ _ _ _ _ Hp Ea) as Ho.
+        inversion Ho as [| | x' u' Hu]; subst. now rewrite Hu.
+      - assert (Hnf : ~ type_fixed s x).
+        { intros [HP | [HR | HE]].
+          - destruct (Forall2_combine_left _ _ _ _ Hp HP) as (b & Hin & Ho).
+            inversion Ho as [| | x' u Hu]; subst.
+            destruct (type_arg_exists s args x u Hin) as (u' & E). congruence.
+          - destruct (ref_vars_param s _ HR) as (r & Hr'). exact (Hnoref r Hr').
+          - destruct (event_only_param s _ HE) as (r & Hr'). exact (Hnoref r Hr'). }
+        destruct (Htypes x Hx Hnf) as (t & Hsb & Hj). rewrite Hsb.
+        refine (proj2 (join_list_spec defs conforms conforms_sub_trait _ _ t _) Hj).
+        intros u. rewrite types_at_spec. apply value_comps_spec. }
+    (* And its kinds. *)
+    assert (Hk : forall v, In (VKind v) (fixed_vars s ++ used_vars s) ->
+                           sb_kinds cand v = sb_kinds sb v).
+    { intros v Hv. subst cand. unfold value_cand. cbn [sb_kinds].
+      destruct (Hkinds v Hv) as (k & Hsb & Hj).
+      { intros HR. destruct (ref_vars_param s _ HR) as (r & Hr'). exact (Hnoref r Hr'). }
+      rewrite Hsb. refine (proj2 (kind_join_spec defs conforms conforms_sub_trait _ _ k _) Hj).
+      intros k'. rewrite kinds_at_spec. apply value_comps_spec. }
+    (* Its sizes: at least the lower bounds, at most the least
+       instantiation's, and the size argument where there is one. *)
+    assert (Hsz : forall n, exists m, sb_sizes cand n = Some m
+                    /\ (forall j, value_lower s args ra (VSize n) (CSize j) -> (j <= m)%N)
+                    /\ (forall m', sb_sizes sb n = Some m' -> (m <= m')%N)
+                    /\ (forall k, In (PSize n, ASize k) (combine (sg_params s) args) -> m = k)).
+    { intros n. subst cand. unfold value_cand. cbn [sb_sizes].
+      destruct (size_arg s args n) as [k0 |] eqn:Ea.
+      - apply size_arg_In in Ea.
+        assert (Hk0 : sb_sizes sb n = Some k0).
+        { pose proof (Forall2_combine _ _ _ _ _ Hp Ea) as Ho. inversion Ho; subst. assumption. }
+        exists k0. split; [reflexivity | split; [| split]].
+        + intros j Hj. destruct (value_lower_size sb s args ra n j Hinst Hj) as (m & Hm & Hle).
+          rewrite Hk0 in Hm. injection Hm as <-. exact Hle.
+        + intros m' Hm'. rewrite Hk0 in Hm'. injection Hm' as <-. lia.
+        + intros k Hin. pose proof (Forall2_combine _ _ _ _ _ Hp Hin) as Ho.
+          inversion Ho; subst. congruence.
+      - exists (max_bound (sizes_at n (value_comps s args ra))).
+        split; [reflexivity | split; [| split]].
+        + intros j Hj. apply max_bound_ge, sizes_at_spec, value_comps_spec, Hj.
+        + intros m' Hm'. apply max_bound_le, Forall_forall. intros j Hj.
+          apply sizes_at_spec, value_comps_spec in Hj.
+          destruct (value_lower_size sb s args ra n j Hinst Hj) as (m & Hm & Hle).
+          rewrite Hm' in Hm. injection Hm as <-. exact Hle.
+        + intros k Hin. destruct (size_arg_exists s args n k Hin) as (k' & E). congruence. }
+    assert (Hag : forall t, In t (param_tys s) -> agree sb cand t).
+    { intros t Ht' v Hv. pose proof (param_ty_var s t v Ht' Hv) as Hvars.
+      destruct v as [x | n | x]; [exact (Ht x Hvars) | exact I | exact (Hk x Hvars)]. }
+    assert (Hdef : forall t n, In (VSize n) (ty_vars t) -> sb_sizes cand n <> None).
+    { intros t n _. destruct (Hsz n) as (m & Hm & _). congruence. }
+    assert (Hbound : forall t d,
+               (forall n j, In (VSize n, CSize j) (positions t d) ->
+                            value_lower s args ra (VSize n) (CSize j)) ->
+               bounds_below cand t d).
+    { intros t d Hpos n j Hin. destruct (Hsz n) as (m & Hm & Hlow & _).
+      exists m. split; [exact Hm |]. apply Hlow, Hpos, Hin. }
+    assert (Hsimple' : forall t, In t (param_tys s) -> simple_ty t = true).
+    { intros t Ht'. unfold simple_params in Hsimple. rewrite forallb_forall in Hsimple.
+      exact (Hsimple t Ht'). }
+    clear Ecand.
+    split; [| split; [| split]].
+    - (* Every variable is assigned. *)
+      apply Forall_forall. intros v Hv. destruct v as [x | n | x]; cbn [assigned].
+      + rewrite (Ht x Hv). exact (Has _ Hv).
+      + destruct (Hsz n) as (m & Hm & _). congruence.
+      + rewrite (Hk x Hv). exact (Has _ Hv).
+    - (* Each parameter accepts its argument. *)
+      apply (Forall2_combine_impl _ _ _ _ Hp). intros p a Hin Ho.
+      inversion Ho as [t a' u Hu Hs | n k Hsk | x u Hu]; subst.
+      + assert (HtP : In t (param_tys s)) by exact (value_param_ty s t (in_combine_l _ _ _ _ Hin)).
+        destruct (lower_sizes sb cand t (Hsimple' t HtP) u Hu (Hag t HtP) (Hdef t))
+          as (u' & Hu' & Hlow).
+        econstructor; [exact Hu' |]. apply sub_iff, Hlow; [now apply sub_iff |].
+        apply Hbound. intros n j Hnj. left. exists t, a'. split; assumption.
+      + destruct (Hsz n) as (m & Hm & _ & _ & Heq). rewrite (Heq k Hin) in Hm. now constructor.
+      + constructor. rewrite (Ht x (type_param_var s x (in_combine_l _ _ _ _ Hin))). exact Hu.
+    - (* The rest parameter accepts the rest arguments or the spread. *)
+      destruct (sg_rest s) as [t |] eqn:Er, ra as [[ts | l] |]; cbn in Hr |- *;
+        try contradiction; try exact I.
+      + destruct Hr as (Hne & u & Hu & Hall). split; [exact Hne |].
+        pose proof (rest_param_ty s t Er) as HtP.
+        destruct (lower_sizes sb cand t (Hsimple' t HtP) u Hu (Hag t HtP) (Hdef t))
+          as (u' & Hu' & Hlow).
+        exists u'. split; [exact Hu' |]. rewrite Forall_forall in Hall |- *. intros a Ha.
+        apply sub_iff, Hlow; [now apply sub_iff, Hall |].
+        apply Hbound. intros n j Hnj. right. rewrite Er. exists a. split; assumption.
+      + destruct Hr as (u & k & Hu & Hs).
+        pose proof (rest_param_ty s t Er) as HtP.
+        destruct (lower_sizes sb cand t (Hsimple' t HtP) u Hu (Hag t HtP) (Hdef t))
+          as (u' & Hu' & Hlow).
+        destruct (is_never l) eqn:En.
+        * destruct l; try discriminate En. exists u', 0%N. split; [exact Hu' | apply ST_never].
+        * apply sub_iff in Hs. destruct (below_list_at k u l En Hs) as (j & e & -> & _ & He).
+          exists u', j. split; [exact Hu' |]. apply sub_iff, sub_list; [lia |].
+          apply Hlow; [exact He |]. apply Hbound. intros n j' Hnj. right. rewrite Er. exact Hnj.
+    - (* The conditions hold: the same types, and sizes no larger. *)
+      apply Forall_forall. intros c Hcin. specialize (Hc c Hcin). destruct c as [x | n b];
+        unfold cond_ok in Hc |- *.
+      + destruct Hc as (u & Hu & Hst). exists u. split; [| exact Hst].
+        rewrite (Ht x (storable_cond_var s x Hcin)). exact Hu.
+      + destruct Hc as (k & Hk' & Hle). destruct (Hsz n) as (m & Hm & _ & Hmin & _).
+        exists m. split; [exact Hm |]. specialize (Hmin k Hk'). lia.
+  Qed.
+
+  Corollary least_valueb_complete (s : signature) (args : list arg) (ra : option rest_args)
+      (sb : subst) :
+    simple_params s = true -> least_value defs conforms serialized_size sb s args ra ->
+    exists sb', least_valueb s args ra = Some sb'.
+  Proof.
+    intros Hs Hl. unfold least_valueb.
+    rewrite (value_cand_complete s args ra sb Hs Hl). eauto.
+  Qed.
 End LeastValue.
+
+Section LeastValueExamples.
+Local Open Scope string_scope.
+
+#[local] Definition sha256_sig : signature := fixed_sig [SgBuff (SzVar "N")] (SgBuff (SzLit 32)).
+#[local] Definition len_sig : signature := fixed_sig [SgSeq "S" (SzVar "N")] SgUInt.
+
+#[local] Definition sizes_of (r : option subst) (n : string) : option (option N) :=
+  option_map (fun sb => sb_sizes sb n) r.
+
+(** [(sha256 0x0102)]: [((buff N)) -> (buff 32)] with [N := 2]. *)
+Example sha256_least_valueb :
+  sizes_of (least_valueb no_defs none_conform no_size sha256_sig
+              [AValue (TBuff (SLit 2))] None) "N" = Some (Some 2%N).
+Proof. vm_compute. reflexivity. Qed.
+
+(** [(concat 0x01 0x0203 0x040506)]: [(S[N] S[M]...)] with [S := buff],
+    [N := 1], and [M := 3], the largest bound of the rest arguments. *)
+Example concat_least_valueb :
+  sizes_of (least_valueb no_defs none_conform no_size concat_sig
+              [AValue (TBuff (SLit 1))] (Some (RestArgs [TBuff (SLit 2); TBuff (SLit 3)]))) "M"
+  = Some (Some 3%N).
+Proof. vm_compute. reflexivity. Qed.
+
+(** [(len (panic))]: [S] has no lower bound, so no least instantiation. *)
+Example len_panic_least_valueb :
+  least_valueb no_defs none_conform no_size len_sig [AValue TNever] None = None.
+Proof. vm_compute. reflexivity. Qed.
+
+(** [(concat 0x01 "a")]: [buff] and [string-ascii] have no join. *)
+Example concat_mixed_least_valueb :
+  least_valueb no_defs none_conform no_size concat_sig
+    [AValue (TBuff (SLit 1))] (Some (RestArgs [TAscii (SLit 1)])) = None.
+Proof. vm_compute. reflexivity. Qed.
+
+End LeastValueExamples.
