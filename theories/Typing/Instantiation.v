@@ -442,12 +442,14 @@ End InstantiationExamples.
     function of the contract it is inferred from the instance's body
     (2.6.4), which typing provides. Nothing is assumed of it here. *)
 
-(** What a declared type has at a position of a parameter type: a type,
-    a size or a sequence kind. *)
+(** What a type has at a position of a parameter type: a type, a size or
+    a sequence kind; or, at an [elem(S)] position, a type that the
+    element type of [S] must be above ([CElem]). *)
 Inductive comp :=
 | CTy (u : ty)
 | CSize (n : N)
-| CKind (k : seq_kind).
+| CKind (k : seq_kind)
+| CElem (u : ty).
 
 Definition size_positions (n : sig_size) (k : N) : list (sig_var * comp) :=
   match n with SzVar x => [(VSize x, CSize k)] | _ => [] end.
@@ -474,6 +476,7 @@ Fixpoint positions (t : sig_ty) (d : ty) {struct t} : list (sig_var * comp) :=
       | Some (k, SLit m) => (VKind s, CKind k) :: size_positions n m
       | _ => []
       end
+  | SgElem s, _ => [(VKind s, CElem d)]
   | _, _ => []
   end.
 
@@ -512,6 +515,7 @@ Definition sigma_has (sb : subst) (v : sig_var) (c : comp) : Prop :=
   | VType x, CTy u => sb_types sb x = Some u
   | VSize x, CSize k => sb_sizes sb x = Some k
   | VKind x, CKind k => sb_kinds sb x = Some k
+  | VKind x, CElem u => exists k, sb_kinds sb x = Some k /\ elem_ty k = u
   | _, _ => False
   end.
 
@@ -541,14 +545,25 @@ Section LeastValue.
     In (PType x) (sg_params s) \/ In (VType x) (ref_vars s)
     \/ event_only s (VType x) = true.
 
-  (** [k] is the join of the kinds [L] holds of: list kinds join by
-      their element types, and the other kinds only with themselves.
-      With no kind in [L], there is none. *)
-  Definition kind_join_of (L : seq_kind -> Prop) (k : seq_kind) : Prop :=
-    exists l, (forall k', In k' l <-> L k') /\ l <> []
-              /\ ((exists ts e, l = map KList ts /\ is_join defs conforms ts e
-                                /\ k = KList e)
-                  \/ (Forall (fun k' => k' = k) l /\ forall e, k <> KList e)).
+  (** [k] is the least kind above the kinds [L] holds of, whose element
+      type is above the types [E] holds of, read through the join:
+      - kinds that are all list kinds: the list kind of the join of
+        their element types and of [E];
+      - kinds that are all the same other kind: that kind, whose element
+        type is fixed; that [E] fits it is the instantiation's to check;
+      - no kind: the list kind of the join of [E], when no other kind's
+        element type is above all of [E]. When one is, both it and a
+        list kind fit and neither is below the other; and with [E]
+        empty too, no kind is below every other ([(len (panic))]).
+      Otherwise, as for [buff] and [string-ascii], there is none. *)
+  Definition kind_join_of (L : seq_kind -> Prop) (E : ty -> Prop) (k : seq_kind) : Prop :=
+    exists l le, (forall k', In k' l <-> L k') /\ (forall u, In u le <-> E u)
+      /\ ((exists ts e, l = map KList ts /\ ts ++ le <> []
+                        /\ is_join defs conforms (ts ++ le) e /\ k = KList e
+                        /\ (ts = [] -> ~ exists f, (forall e', f <> KList e')
+                                                   /\ Forall (fun u => subtype defs conforms u
+                                                                         (elem_ty f)) le))
+          \/ (l <> [] /\ Forall (fun k' => k' = k) l /\ forall e, k <> KList e)).
 
   (** [c] is a lower bound of [v]: what a value or rest argument has at a
       position of [v], a type for a type variable and a kind for a kind
@@ -565,11 +580,12 @@ Section LeastValue.
        end.
 
   (** A least instantiation, given what each type variable not fixed by
-      an argument must be ([type_ok]) and the lower bounds of each kind
-      variable ([kind_lower]). Sizes are least the same way in both
-      layers. *)
+      an argument must be ([type_ok]), and the lower bounds of each kind
+      variable ([kind_lower]) and of its element type ([elem_lower]).
+      Sizes are least the same way in both layers. *)
   Definition least_with (inst : subst -> Prop) (type_ok : string -> ty -> Prop)
-      (kind_lower : string -> seq_kind -> Prop) (s : signature) (sb : subst) : Prop :=
+      (kind_lower : string -> seq_kind -> Prop) (elem_lower : string -> ty -> Prop)
+      (s : signature) (sb : subst) : Prop :=
     inst sb
     /\ (forall x, In (VType x) (fixed_vars s ++ used_vars s) -> ~ type_fixed s x ->
                   exists t, sb_types sb x = Some t /\ type_ok x t)
@@ -577,14 +593,15 @@ Section LeastValue.
                     forall sb' k', inst sb' -> sb_sizes sb' n = Some k' -> (k <= k')%N)
     /\ (forall v, In (VKind v) (fixed_vars s ++ used_vars s) -> ~ In (VKind v) (ref_vars s) ->
                   exists k, sb_kinds sb v = Some k
-                            /\ kind_join_of (kind_lower v) k).
+                            /\ kind_join_of (kind_lower v) (elem_lower v) k).
 
   (** The least instantiation for value arguments only. *)
   Definition least_value (sb : subst) (s : signature) (args : list arg)
       (ra : option rest_args) : Prop :=
     least_with (fun sb' => is_value_instantiation defs conforms serialized_size sb' s args ra)
       (fun x t => join_of (fun u => value_lower s args ra (VType x) (CTy u)) t)
-      (fun v k => value_lower s args ra (VKind v) (CKind k)) s sb.
+      (fun v k => value_lower s args ra (VKind v) (CKind k))
+      (fun v u => value_lower s args ra (VKind v) (CElem u)) s sb.
 End LeastValue.
 
 Section RefParams.
@@ -753,9 +770,10 @@ End RefExamples.
       instance also gives lower bounds, at the variable's positions in
       the reference's result type [R] ([fun_lower]);
     - a size variable has the smallest value of any instantiation;
-    - a kind variable is the join of its lower bounds, the kinds the
-      arguments, and function arguments' results, have at its
-      positions ([kind_join_of]). Kinds are
+    - a kind variable is the join of its lower bounds ([kind_join_of]):
+      the kinds the arguments, and function arguments' results, have at
+      its [S[N]] positions, and the types they have at its [elem(S)]
+      positions, which its element type must be above. Kinds are
       ordered as their sequences are at one bound: [buff], [string-ascii]
       and [string-utf8] each only below itself, and [(list _ T)] below
       [(list _ U)] when [T <: U]. A kind variable has no least
@@ -973,6 +991,8 @@ Section Least.
              /\ join_of defs conforms (fun u => value_lower s args ra (VType x) (CTy u)) t))
       (fun v k => value_lower s args ra (VKind v) (CKind k)
                   \/ fun_lower sb s args (VKind v) (CKind k))
+      (fun v u => value_lower s args ra (VKind v) (CElem u)
+                  \/ fun_lower sb s args (VKind v) (CElem u))
       s sb
     /\ (forall n, In n (size_result_vars s) -> ~ size_fixed s n ->
                   exists k, sb_sizes sb n = Some k /\ joint_size sb s args ra n k).
@@ -1039,13 +1059,23 @@ Example len_panic_not_admitted defs conforms :
 Proof.
   intros [sb ((_ & _ & _ & Hkinds) & _)].
   assert (HS : In (VKind "S") (fixed_vars len_sig ++ used_vars len_sig)) by (cbn; auto).
-  destruct (Hkinds "S" HS ltac:(cbn; tauto)) as (k & _ & [| k' l] & Hl & Hne & _);
-    [contradiction |].
-  (* A lower bound would come from the argument, at [S]'s position. *)
-  destruct (proj1 (Hl k') (or_introl eq_refl))
-    as [[(t & a & Hin & Hpos) | Hr] | (qs & r & g & Hin & _)];
-    [| cbn in Hr; contradiction | destruct Hin as [Hin | []]; discriminate].
-  destruct Hin as [Hin | []]. injection Hin as <- <-. cbn in Hpos. contradiction.
+  destruct (Hkinds "S" HS ltac:(cbn; tauto)) as (k & _ & l & le & Hl & Hle & Hk).
+  (* A lower bound, of the kind or of its element type, would come from
+     the argument, at [S]'s position: [never] has none. *)
+  assert (Hnl : l = []).
+  { destruct l as [| k' l]; [reflexivity | exfalso].
+    destruct (proj1 (Hl k') (or_introl eq_refl))
+      as [[(t & a & Hin & Hpos) | Hr] | (qs & r & g & Hin & _)];
+      [| cbn in Hr; contradiction | destruct Hin as [Hin | []]; discriminate].
+    destruct Hin as [Hin | []]. injection Hin as <- <-. cbn in Hpos. contradiction. }
+  assert (Hnle : le = []).
+  { destruct le as [| u le]; [reflexivity | exfalso].
+    destruct (proj1 (Hle u) (or_introl eq_refl))
+      as [[(t & a & Hin & Hpos) | Hr] | (qs & r & g & Hin & _)];
+      [| cbn in Hr; contradiction | destruct Hin as [Hin | []]; discriminate].
+    destruct Hin as [Hin | []]. injection Hin as <- <-. cbn in Hpos. contradiction. }
+  subst l le. destruct Hk as [(ts & e & El & Hne & _) | (Hne & _)]; [| now apply Hne].
+  destruct ts; [now apply Hne | discriminate El].
 Qed.
 
 (** [(len (list 0x01 0x0203))]: [(S[N]) -> uint] with
@@ -1085,7 +1115,7 @@ Proof.
   - (* [S]: the argument's kind is its one lower bound. *)
     intros v Hv _. cbn in Hv. destruct Hv as [Hv | [Hv | []]]; [| discriminate].
     injection Hv as <-. exists (KList (TBuff (SLit 2))). split; [reflexivity |].
-    exists [KList (TBuff (SLit 2))]. split; [| split; [discriminate |]].
+    exists [KList (TBuff (SLit 2))], []. split; [| split].
     + intros k. split.
       * intros [<- | []]. left. left.
         exists (SgSeq "S" (SzVar "N")), (TList (SLit 2) (TBuff (SLit 2))). split; now left.
@@ -1094,7 +1124,15 @@ Proof.
         destruct Hin as [Hin | []]. injection Hin as <- <-.
         destruct Hpos as [Hpos | Hpos]; [injection Hpos as <-; now left |].
         destruct Hpos as [Hpos | []]. discriminate.
-    + left. exists [TBuff (SLit 2)], (TBuff (SLit 2)). split; [reflexivity | split; [| reflexivity]].
+    + (* No [elem(S)] position: no bound on the element type. *)
+      intros u. split; [intros [] |].
+      intros [[(t & a & Hin & Hpos) | Hr] | (qs & r & g & Hin & _)];
+        [| cbn in Hr; contradiction | destruct Hin as [Hin | []]; discriminate].
+      destruct Hin as [Hin | []]. injection Hin as <- <-.
+      destruct Hpos as [Hpos | Hpos]; [discriminate |].
+      destruct Hpos as [Hpos | []]. discriminate.
+    + left. exists [TBuff (SLit 2)], (TBuff (SLit 2)).
+      split; [reflexivity | split; [discriminate | split; [| split; [reflexivity | discriminate]]]].
       apply (join_spec defs none_conform (none_conform_sub defs)). vm_compute. reflexivity.
 Qed.
 

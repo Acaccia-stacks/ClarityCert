@@ -138,7 +138,9 @@ Section Positions.
         (eval_size serialized_size sb None sz) as [a |] eqn:Ea; cbn in Hd; try discriminate.
       injection Hd as <-. cbn [positions] in Hin. rewrite as_seq_seq_ty in Hin.
       destruct Hin as [Hin | Hin]; [injection Hin as <- <-; exact Ek | size_pos].
-    - intros s d _ v c Hin. cbn in Hin. contradiction.
+    - intros s d Hd v c Hin. destruct Hin as [Hin | []]. injection Hin as <- <-.
+      cbn in Hd |- *. destruct (sb_kinds sb s) as [k |]; [| discriminate].
+      injection Hd as <-. now exists k.
     - intros x d _ v c Hin. cbn in Hin. contradiction.
   Qed.
 
@@ -403,7 +405,7 @@ Section FixedSpec.
         destruct (type_arg_exists s args x u Hin) as (u' & E). congruence. }
       destruct (fixed_comps_has sb s args ra (VType x) Hs Hinst Href) as (c & Hc).
       pose proof (fixed_comps_exact sb s args ra Hinst _ _ Hc) as Hsc.
-      destruct c as [u | | ]; cbn in Hsc; try contradiction.
+      destruct c as [u | | | ]; cbn in Hsc; try contradiction.
       destruct (types_at x (fixed_comps s args)) as [| u0 us] eqn:Et.
       { exfalso. assert (In u (types_at x (fixed_comps s args))) by (now apply types_at_spec).
         rewrite Et in H. contradiction. }
@@ -435,7 +437,7 @@ Section FixedSpec.
         destruct (size_arg_exists s args n k Hin) as (k' & E). congruence. }
       destruct (fixed_comps_has sb s args ra (VSize n) Hs Hinst Href) as (c & Hc).
       pose proof (fixed_comps_exact sb s args ra Hinst _ _ Hc) as Hsc.
-      destruct c as [| k |]; cbn in Hsc; try contradiction.
+      destruct c as [| k | |]; cbn in Hsc; try contradiction.
       destruct (sizes_at n (fixed_comps s args)) as [| k0 ks] eqn:Et.
       { exfalso. assert (In k (sizes_at n (fixed_comps s args))) by (now apply sizes_at_spec).
         rewrite Et in H. contradiction. }

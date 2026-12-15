@@ -49,6 +49,7 @@ Definition comp_below (sb : subst) (v : sig_var) (c : comp) : Prop :=
   | VType x, CTy w => exists u, sb_types sb x = Some u /\ subwb w u = true
   | VSize n, CSize j => exists m, sb_sizes sb n = Some m /\ (j <= m)%N
   | VKind s, CKind k => exists k', sb_kinds sb s = Some k' /\ kind_lew k k' = true
+  | VKind s, CElem w => exists k', sb_kinds sb s = Some k' /\ subwb w (elem_ty k') = true
   | _, _ => False
   end.
 
@@ -151,8 +152,11 @@ Section Positions.
         destruct sz; cbn in Hin; try contradiction;
         destruct Hin as [Hin | []]; injection Hin as <- <-; cbn in Ea;
         exists a; exact (conj Ea Hle).
-    (* An element type or a trait: no variable position. *)
-    - intros s u d _ _ v c Hin. cbn in Hin. contradiction.
+    (* An element type: the argument is below the kind's element type. *)
+    - intros s u d Hu Hsub v c Hin. destruct Hin as [Hin | []]. injection Hin as <- <-.
+      cbn in Hu |- *. destruct (sb_kinds sb s) as [k |]; [| discriminate].
+      injection Hu as <-. exists k. split; [reflexivity | exact Hsub].
+    (* A trait: no variable position. *)
     - intros x u d _ _ v c Hin. cbn in Hin. contradiction.
   Qed.
 End Positions.
@@ -378,25 +382,51 @@ End Monotone.
 (** A join of kinds each below [k2] is below [k2]: list kinds have a
     list kind above them, above every element type, and another kind
     has every lower bound equal to it. *)
-Lemma kind_join_below defs conforms (L : seq_kind -> Prop) (k k2 : seq_kind) :
-  kind_join_of defs conforms L k -> (forall k', L k' -> kind_lew k' k2 = true) ->
+(** Below the element type of a kind other than a list kind, a one-unit
+    buffer or string, [≤w] is subtyping. *)
+Lemma subwb_flat_elem defs conforms (f : seq_kind) (u : ty) :
+  (forall e, f <> KList e) -> subwb u (elem_ty f) = true -> subtype defs conforms u (elem_ty f).
+Proof.
+  intros Hnl H. destruct (is_never u) eqn:En.
+  { destruct u; try discriminate En. apply ST_never. }
+  destruct f as [| | | e]; [| | | now destruct (Hnl e)]; cbn [elem_ty] in H |- *.
+  - destruct (w_below_buff 1 u En H) as (j & -> & Hj). now apply ST_buff.
+  - destruct (w_below_ascii 1 u En H) as (j & -> & Hj). now apply ST_ascii.
+  - destruct (w_below_utf8 1 u En H) as (j & -> & Hj). now apply ST_utf8.
+Qed.
+
+Lemma kind_join_below defs conforms (L : seq_kind -> Prop) (E : ty -> Prop) (k k2 : seq_kind) :
+  kind_join_of defs conforms L E k -> (forall k', L k' -> kind_lew k' k2 = true) ->
+  (forall u, E u -> subwb u (elem_ty k2) = true) ->
   kind_lew k k2 = true.
 Proof.
-  intros (l & Hl & Hne & Hk) HL.
+  intros (l & le & Hl & Hle & Hk) HL HE.
   assert (Hbelow : forall k', In k' l -> kind_lew k' k2 = true) by (intros k' Hk'; apply HL, Hl, Hk').
-  destruct l as [| k0 l]; [contradiction |].
-  destruct Hk as [(ts & e & El & Hj & ->) | [Hall Hnl]].
-  - destruct ts as [| t0 ts]; [discriminate El |]. injection El as -> El.
-    destruct (kind_lew_inv _ _ (Hbelow _ (or_introl eq_refl)))
-      as [[<- Hnl] | (e1 & e2 & _ & -> & _)]; [now destruct (Hnl t0) |].
+  assert (Hbe : forall u, In u le -> subwb u (elem_ty k2) = true) by (intros u Hu; apply HE, Hle, Hu).
+  destruct Hk as [(ts & e & El & Hne & Hj & -> & Hflat) | (Hne & Hall & Hnl)].
+  - (* [σ2]'s kind is a list kind: below a kind bound that is one, or,
+       with none, since no other kind's element type is above the
+       element bounds. *)
+    assert (Hk2 : exists e2, k2 = KList e2).
+    { destruct ts as [| t0 ts].
+      - assert (Hnl2 : (forall e', k2 <> KList e') \/ exists e2, k2 = KList e2)
+          by (destruct k2 as [| | | e2]; [left; intros e' H; discriminate H .. | right; eauto]).
+        destruct Hnl2 as [Hnl2 | Hk]; [| exact Hk]. exfalso. apply (Hflat eq_refl).
+        exists k2. split; [exact Hnl2 |]. apply Forall_forall. intros u Hu.
+        apply subwb_flat_elem; [exact Hnl2 | exact (Hbe u Hu)].
+      - subst l. destruct (kind_lew_inv _ _ (Hbelow _ (or_introl eq_refl)))
+          as [[<- Hnl] | (e1 & e2 & _ & -> & _)]; [now destruct (Hnl t0) | now exists e2]. }
+    destruct Hk2 as (e2 & ->).
     unfold kind_lew. cbn [seq_ty]. apply subwb_list; [lia |].
     apply (join_least_w defs conforms _ e Hj). apply Forall_forall. intros t Ht.
-    assert (Hin : In (KList t) (KList t0 :: l)).
-    { destruct Ht as [<- | Ht]; [now left | right; rewrite El; now apply in_map]. }
-    destruct (kind_lew_inv _ _ (Hbelow _ Hin))
-      as [[E Hnl] | (e1' & e2' & E1' & E2' & He)]; [now destruct (Hnl t) |].
-    injection E1' as <-. injection E2' as <-. exact He.
-  - inversion Hall as [| ? ? -> _]; subst. exact (Hbelow _ (or_introl eq_refl)).
+    apply in_app_iff in Ht as [Ht | Ht].
+    + assert (Hin : In (KList t) l) by (rewrite El; now apply in_map).
+      destruct (kind_lew_inv _ _ (Hbelow _ Hin))
+        as [[E' Hnl] | (e1' & e2' & E1' & E2' & He)]; [now destruct (Hnl t) |].
+      injection E1' as <-. injection E2' as <-. exact He.
+    + exact (Hbe t Ht).
+  - destruct l as [| k0 l]; [contradiction |].
+    inversion Hall as [| ? ? -> _]; subst. exact (Hbelow _ (or_introl eq_refl)).
 Qed.
 
 (** Value arguments, each [≤w]-below the other's at its position. *)
@@ -545,16 +575,19 @@ Section LeastValueBelow.
       destruct (Hlow _ _ Hj) as (m & Em & Hle). rewrite E2 in Em. injection Em as <-.
       exact Hle.
     - (* A kind variable: the join of kinds each below [σ2]'s kind. *)
-      destruct (Hkinds s Hv) as (k & K1 & l & Hl' & Hne & Hk).
+      destruct (Hkinds s Hv) as (k & K1 & Hj).
       { intros HR. destruct (ref_vars_param g _ HR) as (r & Hr).
         exact (value_inst_no_ref defs conforms serialized_size sb1 g args1 ra1 r Hinst1 Hr). }
       specialize (Has2 _ Hv). cbn in Has2.
       destruct (sb_kinds sb2 s) as [k2 |] eqn:E2; [| contradiction].
       exists k, k2. split; [exact K1 | split; [reflexivity |]].
-      (* Each lower bound is below [σ2]'s kind. *)
-      refine (kind_join_below defs conforms _ k k2 (ex_intro _ l (conj Hl' (conj Hne Hk))) _).
-      intros k' Hk'. destruct (Hlow _ _ Hk') as (k'' & E & Hle).
-      rewrite E2 in E. injection E as <-. exact Hle.
+      (* Each lower bound, of the kind or of its element type, is below
+         [σ2]'s. *)
+      refine (kind_join_below defs conforms _ _ k k2 Hj _ _).
+      + intros k' Hk'. destruct (Hlow _ _ Hk') as (k'' & E & Hle).
+        rewrite E2 in E. injection E as <-. exact Hle.
+      + intros u Hu. destruct (Hlow _ _ Hu) as (k'' & E & Hle).
+        rewrite E2 in E. injection E as <-. exact Hle.
   Qed.
 End LeastValueBelow.
 
@@ -974,7 +1007,7 @@ Proof.
     destruct (as_seq d) as [[k [m | w]] |]; cbn in Hin; try contradiction.
     destruct Hin as [E | Hin]; [injection E as <- _; now left |].
     right. exact (size_positions_vars _ _ _ _ Hin).
-  - intros s d v c Hin. cbn in Hin. contradiction.
+  - intros s d v c Hin. destruct Hin as [E | []]. injection E as <- _. now left.
   - intros x d v c Hin. cbn in Hin. contradiction.
 Qed.
 
@@ -1206,20 +1239,26 @@ Section LeastBelow.
       specialize (Has' _ Hvars). cbn in Has'.
       destruct (sb_kinds sb' k) as [k2 |] eqn:K2; [| contradiction].
       exists kk, k2. split; [exact K | split; [reflexivity |]].
-      refine (kind_join_below defs conforms _ kk k2 Hj _).
-      intros k' [Hk' | (qs' & r' & g & Hin & qs1 & fixed & ra' & sb'' & rt
-                        & _ & _ & _ & _ & Hpos)].
-      + destruct (Hlow _ _ Hk') as (k'' & E & Hle). rewrite K2 in E. injection E as <-.
-        exact Hle.
-      + (* No kind variable occurs in a function's result type. *)
-        exfalso. apply positions_vars in Hpos.
+      (* No kind variable occurs in a function's result type, so a
+         function argument gives no bound on it. *)
+      assert (Hnofun : forall c,
+                 fun_lower defs conforms serialized_size inst_result sb s args (VKind k) c -> False).
+      { intros c (qs' & r' & g & Hin & qs1 & fixed & ra' & sb'' & rt & _ & _ & _ & _ & Hpos).
+        apply positions_vars in Hpos.
         assert (Hin' : In (VKind k) (flat_map (fun q => match q with
                                                         | PReference (RFunction _ r) => ty_vars r
                                                         | _ => []
                                                         end) (sg_params s))).
         { apply in_flat_map. exists (PReference (RFunction qs' r')).
           split; [exact (in_combine_l _ _ _ _ Hin) | exact Hpos]. }
-        specialize (Hk _ (proj2 (in_app_iff _ _ _) (or_intror Hin'))). discriminate.
+        specialize (Hk _ (proj2 (in_app_iff _ _ _) (or_intror Hin'))). discriminate. }
+      refine (kind_join_below defs conforms _ _ kk k2 Hj _ _).
+      + intros k' [Hk' | Hf]; [| destruct (Hnofun _ Hf)].
+        destruct (Hlow _ _ Hk') as (k'' & E & Hle). rewrite K2 in E. injection E as <-.
+        exact Hle.
+      + intros u [Hu | Hf]; [| destruct (Hnofun _ Hf)].
+        destruct (Hlow _ _ Hu) as (k'' & E & Hle). rewrite K2 in E. injection E as <-.
+        exact Hle.
   Qed.
 
   (** The least instantiation gives each result variable no argument or

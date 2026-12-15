@@ -63,7 +63,8 @@ Qed.
 
 (** The lower bounds of one variable, in the order of [cs]: the types of
     the type variable [x], the sizes of the size variable [n], the kinds
-    of the kind variable [v]. *)
+    of the kind variable [v], and the types its element type must be
+    above. *)
 Definition types_at (x : string) (cs : list (sig_var * comp)) : list ty :=
   flat_map (fun vc => match vc with
                       | (VType y, CTy u) => if String.eqb y x then [u] else []
@@ -82,9 +83,15 @@ Definition kinds_at (v : string) (cs : list (sig_var * comp)) : list seq_kind :=
                       | _ => []
                       end) cs.
 
+Definition elems_at (v : string) (cs : list (sig_var * comp)) : list ty :=
+  flat_map (fun vc => match vc with
+                      | (VKind y, CElem u) => if String.eqb y v then [u] else []
+                      | _ => []
+                      end) cs.
+
 Local Ltac select_spec :=
-  unfold types_at, sizes_at, kinds_at; rewrite in_flat_map; split;
-  [ intros ([[y | y | y] [u' | u' | u']] & Hin & Hu); cbn in Hu; try contradiction;
+  unfold types_at, sizes_at, kinds_at, elems_at; rewrite in_flat_map; split;
+  [ intros ([[y | y | y] [u' | u' | u' | u']] & Hin & Hu); cbn in Hu; try contradiction;
     match type of Hu with context [String.eqb y ?x] =>
       destruct (String.eqb_spec y x); [| contradiction] end;
     destruct Hu as [<- | []]; subst; exact Hin
@@ -101,6 +108,15 @@ Proof. select_spec. Qed.
 Lemma kinds_at_spec (v : string) (cs : list (sig_var * comp)) (k : seq_kind) :
   In k (kinds_at v cs) <-> In (VKind v, CKind k) cs.
 Proof. select_spec. Qed.
+
+Lemma elems_at_spec (v : string) (cs : list (sig_var * comp)) (u : ty) :
+  In u (elems_at v cs) <-> In (VKind v, CElem u) cs.
+Proof. select_spec. Qed.
+
+(** Lists with the same members, appended, have the same members. *)
+Lemma same_members_app {A} (a a' b b' : list A) :
+  same_members a a' -> same_members b b' -> same_members (a ++ b) (a' ++ b').
+Proof. intros Ha Hb x. rewrite !in_app_iff, (Ha x), (Hb x). reflexivity. Qed.
 
 (** The element type of a list kind. *)
 Definition as_klist (k : seq_kind) : option ty :=
@@ -126,18 +142,50 @@ Section JoinList.
   Definition join_list (us : list ty) : option ty :=
     match us with [] => Some TNever | _ => join defs conforms us end.
 
-  (** The value of a kind variable with the lower bounds [ks]:
-      - none: no value, since no kind is below every other (2.6.2);
-      - list kinds: the list kind of the join of their element types,
-        when every lower bound is a list kind and the join is defined;
-      - another kind: that kind, when every lower bound is the same.
+  (** Some kind other than a list kind has an element type above every
+      type of [le]: [buff]'s is [(buff 1)], and the strings' are their
+      one-character strings. *)
+  Definition flat_admits (le : list ty) : bool :=
+    existsb (fun f => forallb (fun u => subtypeb defs conforms u (elem_ty f)) le)
+      [KBuff; KAscii; KUtf8].
+
+  Lemma flat_admits_spec (le : list ty) :
+    flat_admits le = true
+    <-> exists f, (forall e, f <> KList e)
+                  /\ Forall (fun u => subtype defs conforms u (elem_ty f)) le.
+  Proof.
+    unfold flat_admits. rewrite existsb_exists. split.
+    - intros (f & Hf & H). exists f. split.
+      + intros e ->. destruct Hf as [Hf | [Hf | [Hf | []]]]; discriminate.
+      + rewrite forallb_forall in H. apply Forall_forall. intros u Hu.
+        exact (subtypeb_sound defs conforms _ _ (H u Hu)).
+    - intros (f & Hnl & H). exists f. split.
+      + destruct f as [| | | e]; [now left | right; now left | right; right; now left |].
+        now destruct (Hnl e).
+      + apply forallb_forall. intros u Hu. rewrite Forall_forall in H.
+        exact (subtypeb_complete defs conforms conforms_sub_trait _ _ (H u Hu)).
+  Qed.
+
+  (** The value of a kind variable with the lower bounds [ks], and the
+      types [le] its element type must be above:
+      - list kinds: the list kind of the join of their element types and
+        of [le], when every lower bound is a list kind and the join is
+        defined;
+      - another kind: that kind, when every lower bound is the same;
+      - none: the list kind of the join of [le], when [le] is not empty
+        and no other kind's element type is above all of it; otherwise
+        no value, since no kind is below every other (2.6.2).
       Otherwise, as for [buff] and [string-ascii], there is none. *)
-  Definition kind_join (ks : list seq_kind) : option seq_kind :=
+  Definition kind_join (ks : list seq_kind) (le : list ty) : option seq_kind :=
     match ks with
-    | [] => None
+    | [] =>
+        match le with
+        | [] => None
+        | _ => if flat_admits le then None else option_map KList (join defs conforms le)
+        end
     | KList _ :: _ =>
         match all_some as_klist ks with
-        | Some ts => option_map KList (join defs conforms ts)
+        | Some ts => option_map KList (join defs conforms (ts ++ le))
         | None => None
         end
     | k :: rest =>
@@ -164,42 +212,71 @@ Section JoinList.
         now apply (join_spec defs conforms conforms_sub_trait).
   Qed.
 
-  Theorem kind_join_spec (L : seq_kind -> Prop) (ks : list seq_kind) (k : seq_kind) :
-    (forall k', In k' ks <-> L k') ->
-    kind_join ks = Some k <-> kind_join_of defs conforms L k.
+  Theorem kind_join_spec (L : seq_kind -> Prop) (E : ty -> Prop) (ks : list seq_kind)
+      (le : list ty) (k : seq_kind) :
+    (forall k', In k' ks <-> L k') -> (forall u, In u le <-> E u) ->
+    kind_join ks le = Some k <-> kind_join_of defs conforms L E k.
   Proof.
-    intros HL. unfold kind_join_of. split.
-    - intros H. exists ks. split; [exact HL |].
-      destruct ks as [| k0 rest]; [discriminate |]. split; [discriminate |].
-      destruct k0 as [| | | t0].
-      (* A non-list kind: every member is the first. *)
-      1-3: cbn in H; destruct (forallb _ rest) eqn:E; [| discriminate];
-           injection H as <-; right; split; [| discriminate];
-           constructor; [reflexivity |];
-           apply Forall_forall; intros k' Hk';
-           rewrite forallb_forall in E; specialize (E k' Hk');
-           destruct (seq_kind_eq_dec k' _); [assumption | discriminate].
-      (* A list kind: every member is a list, and the element types join. *)
-      left. cbn [kind_join] in H.
-      destruct (all_some as_klist (KList t0 :: rest)) as [ts |] eqn:Ets; [| discriminate].
-      destruct (join defs conforms ts) as [e |] eqn:Ee; [| discriminate].
-      injection H as <-. exists ts, e. split; [| split; [| reflexivity]].
-      + exact (all_some_inv as_klist KList as_klist_inv _ _ Ets).
-      + now apply (join_spec defs conforms conforms_sub_trait).
-    - intros (l & Hl & Hne & Hk).
+    intros HL HE. unfold kind_join_of. split.
+    - intros H. exists ks, le. split; [exact HL | split; [exact HE |]].
+      destruct ks as [| k0 rest].
+      + (* No kind bound: the element bounds, and no other kind fits. *)
+        destruct le as [| u le']; cbn [kind_join] in H; [discriminate |].
+        destruct (flat_admits (u :: le')) eqn:Ef; [discriminate |].
+        destruct (join defs conforms (u :: le')) as [e |] eqn:Ee; cbn in H; [| discriminate].
+        injection H as <-. left. exists [], e.
+        split; [reflexivity | split; [discriminate | split; [| split; [reflexivity |]]]].
+        * now apply (join_spec defs conforms conforms_sub_trait).
+        * intros _ Hf. apply flat_admits_spec in Hf. congruence.
+      + destruct k0 as [| | | t0].
+        (* A non-list kind: every member is the first. *)
+        1-3: cbn in H; destruct (forallb _ rest) eqn:Eb; [| discriminate];
+             injection H as <-; right; split; [discriminate | split; [| discriminate]];
+             constructor; [reflexivity |];
+             apply Forall_forall; intros k' Hk';
+             rewrite forallb_forall in Eb; specialize (Eb k' Hk');
+             destruct (seq_kind_eq_dec k' _); [assumption | discriminate].
+        (* A list kind: every member is a list, and the element types and
+           the element bounds join. *)
+        left. cbn [kind_join] in H.
+        destruct (all_some as_klist (KList t0 :: rest)) as [ts |] eqn:Ets; [| discriminate].
+        destruct (join defs conforms (ts ++ le)) as [e |] eqn:Ee; [| discriminate].
+        injection H as <-.
+        pose proof (all_some_inv as_klist KList as_klist_inv _ _ Ets) as Eks.
+        exists ts, e. split; [exact Eks |].
+        destruct ts as [| t ts']; [discriminate Eks |].
+        split; [discriminate | split; [| split; [reflexivity | discriminate]]].
+        now apply (join_spec defs conforms conforms_sub_trait).
+    - intros (l & le' & Hl & Hle & Hk).
       assert (Hs : same_members l ks) by (intros k'; rewrite Hl, HL; reflexivity).
-      destruct Hk as [(ts & e & -> & Hj & ->) | [Hall Hnl]].
+      assert (Hse : same_members le' le) by (intros u; rewrite Hle, HE; reflexivity).
+      destruct Hk as [(ts & e & -> & Hne & Hj & -> & Hflat) | (Hne & Hall & Hnl)].
       + (* [ks] is a list of list kinds, with the same element types. *)
         destruct (same_members_image KList as_klist (fun _ => eq_refl) as_klist_inv ts ks Hs)
           as (ts' & -> & Hts).
-        pose proof (is_join_members defs conforms ts ts' e Hts Hj) as Hj'.
+        pose proof (is_join_members defs conforms _ _ e (same_members_app _ _ _ _ Hts Hse) Hj)
+          as Hj'.
         apply (join_spec defs conforms conforms_sub_trait) in Hj'.
-        destruct ts' as [| t ts'']; [now destruct (same_members_nonempty _ _ Hs Hne) |].
-        cbn [map kind_join].
-        change (KList t :: map KList ts'') with (map KList (t :: ts'')).
-        rewrite (all_some_map as_klist KList (fun _ => eq_refl)).
-        change (option_map KList (join defs conforms (t :: ts'')) = Some (KList e)).
-        now rewrite Hj'.
+        destruct ts' as [| t ts''].
+        * (* No kind bound: [ts] is empty too, so the element bounds are
+             not, and no other kind fits them. *)
+          assert (Ets : ts = []).
+          { destruct ts as [| t ts]; [reflexivity |].
+            destruct (proj1 (Hts t) (or_introl eq_refl)). }
+          subst ts. rewrite app_nil_l in Hj'.
+          destruct le as [| u le]; cbn [map kind_join].
+          { exfalso. apply Hne. cbn. destruct le' as [| u le']; [reflexivity |].
+            destruct (proj1 (Hse u) (or_introl eq_refl)). }
+          destruct (flat_admits (u :: le)) eqn:Ef.
+          { exfalso. apply (Hflat eq_refl).
+            apply flat_admits_spec in Ef as (f & Hnl & Hf). exists f. split; [exact Hnl |].
+            exact (same_members_Forall _ _ _ (same_members_sym _ _ Hse) Hf). }
+          now rewrite Hj'.
+        * cbn [map kind_join].
+          change (KList t :: map KList ts'') with (map KList (t :: ts'')).
+          rewrite (all_some_map as_klist KList (fun _ => eq_refl)).
+          change (option_map KList (join defs conforms ((t :: ts'') ++ le)) = Some (KList e)).
+          now rewrite Hj'.
       + (* Every member of [ks] is [k], which is not a list kind. *)
         pose proof (same_members_Forall _ _ _ Hs Hall) as Hall'.
         destruct ks as [| k0 rest]; [now destruct (same_members_nonempty _ _ Hs Hne) |].
@@ -230,7 +307,8 @@ Local Open Scope string_scope.
 Example concat_lower :
   let cs := value_comps concat_sig [AValue (buffs 1 1)] (Some (RestArgs [buffs 1 2])) in
   kinds_at "S" cs = [KList (TBuff (SLit 1)); KList (TBuff (SLit 2))]
-  /\ kind_join no_defs none_conform (kinds_at "S" cs) = Some (KList (TBuff (SLit 2)))
+  /\ kind_join no_defs none_conform (kinds_at "S" cs) (elems_at "S" cs)
+     = Some (KList (TBuff (SLit 2)))
   /\ sizes_at "N" cs = [1%N] /\ sizes_at "M" cs = [1%N].
 Proof. vm_compute. repeat split. Qed.
 
@@ -239,7 +317,7 @@ Proof. vm_compute. repeat split. Qed.
 Example concat_mixed_lower :
   let cs := value_comps concat_sig [AValue (TBuff (SLit 1))]
               (Some (RestArgs [TAscii (SLit 1)])) in
-  kind_join no_defs none_conform (kinds_at "S" cs) = None.
+  kind_join no_defs none_conform (kinds_at "S" cs) (elems_at "S" cs) = None.
 Proof. vm_compute. reflexivity. Qed.
 
 End LowerExamples.
@@ -988,8 +1066,9 @@ Section LeastValue.
         (destruct Hin as [Hin | Hin]; [discriminate |]);
         destruct sz; cbn in Hin; try contradiction;
         destruct Hin as [Hin | []]; injection Hin as <- <-; cbn in Ea; eauto.
-    (* An element type or a trait: no size position. *)
-    - intros s u d _ _ n j Hin. cbn in Hin. contradiction.
+    (* An element type: a position of the kind variable, not of a size. *)
+    - intros s u d _ _ n j Hin. destruct Hin as [Hin | []]. discriminate.
+    (* A trait: no size position. *)
     - intros x u d _ _ n j Hin. cbn in Hin. contradiction.
   Qed.
 
@@ -1194,8 +1273,8 @@ Section LeastValue.
         nothing when the join is undefined;
       - a size variable: the size argument of a size parameter naming
         it, or else the largest of its lower bounds, [0] for none;
-      - a kind variable: the join of its lower bounds, nothing for none
-        or when the join is undefined. *)
+      - a kind variable: the join of its lower bounds and of the bounds
+        on its element type ([kind_join]), nothing when there is none. *)
   Definition value_cand (s : signature) (args : list arg) (ra : option rest_args) : subst :=
     let cs := value_comps s args ra in
     {| sb_types := fun x => match type_arg s args x with
@@ -1206,7 +1285,7 @@ Section LeastValue.
                             | Some k => Some k
                             | None => Some (max_bound (sizes_at n cs))
                             end;
-       sb_kinds := fun v => kind_join defs conforms (kinds_at v cs) |}.
+       sb_kinds := fun v => kind_join defs conforms (kinds_at v cs) (elems_at v cs) |}.
 
   (** The candidate, when it is an instantiation. *)
   Definition least_valueb (s : signature) (args : list arg) (ra : option rest_args)
@@ -1283,14 +1362,15 @@ Section LeastValue.
         apply sizes_at_spec, value_comps_spec in Hj.
         destruct (value_lower_size sb' s args ra n j Hinst' Hj) as (m & Hm & Hle).
         rewrite Hk' in Hm. injection Hm as <-. exact Hle.
-    - (* A kind variable: the join of its kinds. *)
+    - (* A kind variable: the join of its kinds and element bounds. *)
       intros v Hv _. specialize (Has _ Hv). unfold value_cand in Has |- *.
       cbn [assigned sb_kinds] in Has |- *.
-      destruct (kind_join defs conforms (kinds_at v (value_comps s args ra))) as [k |] eqn:Ek;
-        [| contradiction].
+      destruct (kind_join defs conforms (kinds_at v (value_comps s args ra))
+                  (elems_at v (value_comps s args ra))) as [k |] eqn:Ek; [| contradiction].
       exists k. split; [reflexivity |].
-      refine (proj1 (kind_join_spec defs conforms conforms_sub_trait _ _ k _) Ek).
-      intros k'. rewrite kinds_at_spec. apply value_comps_spec.
+      refine (proj1 (kind_join_spec defs conforms conforms_sub_trait _ _ _ _ k _ _) Ek).
+      + intros k'. rewrite kinds_at_spec. apply value_comps_spec.
+      + intros u. rewrite elems_at_spec. apply value_comps_spec.
   Qed.
 
   Corollary least_valueb_sound (s : signature) (args : list arg) (ra : option rest_args)
@@ -1346,8 +1426,9 @@ Section LeastValue.
     { intros v Hv. subst cand. unfold value_cand. cbn [sb_kinds].
       destruct (Hkinds v Hv) as (k & Hsb & Hj).
       { intros HR. destruct (ref_vars_param s _ HR) as (r & Hr'). exact (Hnoref r Hr'). }
-      rewrite Hsb. refine (proj2 (kind_join_spec defs conforms conforms_sub_trait _ _ k _) Hj).
-      intros k'. rewrite kinds_at_spec. apply value_comps_spec. }
+      rewrite Hsb. refine (proj2 (kind_join_spec defs conforms conforms_sub_trait _ _ _ _ k _ _) Hj).
+      - intros k'. rewrite kinds_at_spec. apply value_comps_spec.
+      - intros u. rewrite elems_at_spec. apply value_comps_spec. }
     (* Its sizes: at least the lower bounds, at most the least
        instantiation's, and the size argument where there is one. *)
     assert (Hsz : forall n, exists m, sb_sizes cand n = Some m
@@ -1476,6 +1557,43 @@ Example concat_mixed_least_valueb :
     [AValue (TBuff (SLit 1))] (Some (RestArgs [TAscii (SLit 1)])) = None.
 Proof. vm_compute. reflexivity. Qed.
 
+(** A signature [(S[N] elem(S)) -> bool], which no primitive has, called
+    with [(list 0x01)] and [0x0203]: [S] has the kind bound
+    [(list _ (buff 1))] and the element bound [(buff 2)], whose join is
+    [(list _ (buff 2))], the least kind whose element type is above
+    [(buff 2)]. *)
+#[local] Definition seq_elem_sig : signature :=
+  fixed_sig [SgSeq "S" (SzVar "N"); SgElem "S"] SgBool.
+
+Example seq_elem_least_valueb :
+  option_map (fun sb => (sb_kinds sb "S", sb_sizes sb "N"))
+    (least_valueb no_defs none_conform no_size seq_elem_sig
+       [AValue (TList (SLit 1) (TBuff (SLit 1))); AValue (TBuff (SLit 2))] None)
+  = Some (Some (KList (TBuff (SLit 2))), Some 1%N).
+Proof. vm_compute. reflexivity. Qed.
+
+(** The same with [0x01] and [0x0203]: [S] is [buff], whose element type
+    [(buff 1)] is not above [(buff 2)], so there is no instantiation. *)
+Example seq_elem_buff_rejected :
+  least_valueb no_defs none_conform no_size seq_elem_sig
+    [AValue (TBuff (SLit 1)); AValue (TBuff (SLit 2))] None = None.
+Proof. vm_compute. reflexivity. Qed.
+
+#[local] Definition elem_only_sig : signature := fixed_sig [SgElem "S"] SgBool.
+
+(** A signature [(elem(S)) -> bool], with no [S[N]] position: called
+    with [1], only list kinds have an element type above [int], so
+    [S := (list _ int)]; called with [0x01], [buff]'s element type
+    [(buff 1)] is above it as well as [(list _ (buff 1))]'s, neither kind
+    is below the other, and there is no least. *)
+Example elem_only_least_valueb :
+  option_map (fun sb => sb_kinds sb "S")
+    (least_valueb no_defs none_conform no_size elem_only_sig [AValue TInt] None)
+  = Some (Some (KList TInt))
+  /\ least_valueb no_defs none_conform no_size elem_only_sig [AValue (TBuff (SLit 1))] None
+     = None.
+Proof. vm_compute. split; reflexivity. Qed.
+
 End LeastValueExamples.
 
 (** ** The least value instantiation is unique
@@ -1527,15 +1645,15 @@ Section Unique.
     congruence.
   Qed.
 
-  (** A set of kinds has at most one join. *)
-  Lemma kind_join_of_unique (L : seq_kind -> Prop) (k1 k2 : seq_kind) :
-    kind_join_of defs conforms L k1 -> kind_join_of defs conforms L k2 -> k1 = k2.
+  (** Sets of kinds and of element bounds have at most one join. *)
+  Lemma kind_join_of_unique (L : seq_kind -> Prop) (E : ty -> Prop) (k1 k2 : seq_kind) :
+    kind_join_of defs conforms L E k1 -> kind_join_of defs conforms L E k2 -> k1 = k2.
   Proof.
-    intros H1 H2. destruct H1 as (l & Hl & Hk).
-    assert (E1 : kind_join defs conforms l = Some k1)
-      by (apply (kind_join_spec defs conforms conforms_sub_trait L); [exact Hl | now exists l]).
-    assert (E2 : kind_join defs conforms l = Some k2)
-      by (apply (kind_join_spec defs conforms conforms_sub_trait L); [exact Hl | exact H2]).
+    intros H1 H2. pose proof H1 as (l & le & Hl & Hle & _).
+    assert (E1 : kind_join defs conforms l le = Some k1)
+      by exact (proj2 (kind_join_spec defs conforms conforms_sub_trait L E l le k1 Hl Hle) H1).
+    assert (E2 : kind_join defs conforms l le = Some k2)
+      by exact (proj2 (kind_join_spec defs conforms conforms_sub_trait L E l le k2 Hl Hle) H2).
     congruence.
   Qed.
 
@@ -1583,7 +1701,7 @@ Section Unique.
       assert (Hnr : ~ In (VKind s) (ref_vars g)).
       { intros HR. destruct (ref_vars_param g _ HR) as (r & Hr). exact (Hnoref r Hr). }
       destruct (Hk1 s Hv Hnr) as (k1 & K1 & J1), (Hk2 s Hv Hnr) as (k2 & K2 & J2).
-      rewrite K1, K2. f_equal. exact (kind_join_of_unique _ k1 k2 J1 J2).
+      rewrite K1, K2. f_equal. exact (kind_join_of_unique _ _ k1 k2 J1 J2).
   Qed.
 End Unique.
 
@@ -1637,13 +1755,20 @@ Definition sigma_hasb (sb : subst) (v : sig_var) (c : comp) : bool :=
       | Some k' => if seq_kind_eq_dec k' k then true else false
       | None => false
       end
+  | VKind x, CElem u =>
+      match sb_kinds sb x with Some k' => ty_eqb (elem_ty k') u | None => false end
   | _, _ => false
   end.
 
 Lemma sigma_hasb_spec (sb : subst) (v : sig_var) (c : comp) :
   sigma_hasb sb v c = true <-> sigma_has sb v c.
 Proof.
-  destruct v as [x | x | x], c as [u | k | k]; cbn; try (split; discriminate || contradiction).
+  destruct v as [x | x | x], c as [u | k | k | u]; cbn;
+    try (split; [discriminate | intros H; contradiction]).
+  4: { destruct (sb_kinds sb x) as [k' |].
+       - split; [intros H; apply ty_eqb_true in H; now exists k' |].
+         intros (k'' & [= <-] & <-). apply ty_eqb_refl.
+       - split; [discriminate | now intros (k'' & [=] & _)]. }
   - destruct (sb_types sb x) as [u' |]; [| split; discriminate].
     split; [intros H; apply ty_eqb_true in H; now subst | intros [= ->]; apply ty_eqb_refl].
   - destruct (sb_sizes sb x) as [k' |]; [| split; discriminate].
