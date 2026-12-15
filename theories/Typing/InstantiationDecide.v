@@ -674,3 +674,217 @@ Proof.
   destruct q; [cbn in Ht; contradiction | eauto | cbn in Ht; contradiction
               | cbn in Ht; contradiction].
 Qed.
+
+(** *** Unfolding the type functions
+
+    [apply_ty] and [ty_vars] are mutual fixpoints, and [simple_ty] and
+    [positions] have a fixpoint inside for tuple fields; unfolded on a
+    type with unknown components, they do not fold back. These
+    equations unfold them one level, with the tuple fields given by a
+    named function. *)
+
+Section Unfold.
+  Variable serialized_size : ty -> N.
+  Variable sb : subst.
+  Variable rest_sum : option N.
+
+  Local Abbreviation app := (apply_ty serialized_size sb rest_sum).
+  Local Abbreviation ev := (eval_size serialized_size sb rest_sum).
+
+  (** The tuple fields, substituted. *)
+  Fixpoint apply_fields (fs : list (string * sig_ty)) : option (list (string * ty)) :=
+    match fs with
+    | [] => Some []
+    | (x, u) :: rest =>
+        match app u, apply_fields rest with
+        | Some v, Some vs => Some ((x, v) :: vs)
+        | _, _ => None
+        end
+    end.
+
+  Lemma app_buff n : app (SgBuff n) = option_map (fun k => TBuff (SLit k)) (ev n).
+  Proof. reflexivity. Qed.
+  Lemma app_ascii n : app (SgAscii n) = option_map (fun k => TAscii (SLit k)) (ev n).
+  Proof. reflexivity. Qed.
+  Lemma app_utf8 n : app (SgUtf8 n) = option_map (fun k => TUtf8 (SLit k)) (ev n).
+  Proof. reflexivity. Qed.
+  Lemma app_list n u :
+    app (SgList n u) = match ev n, app u with
+                       | Some k, Some v => Some (TList (SLit k) v)
+                       | _, _ => None
+                       end.
+  Proof. reflexivity. Qed.
+  Lemma app_optional u : app (SgOptional u) = option_map TOptional (app u).
+  Proof. reflexivity. Qed.
+  Lemma app_response u e :
+    app (SgResponse u e) = match app u, app e with
+                           | Some v, Some f => Some (TResponse v f)
+                           | _, _ => None
+                           end.
+  Proof. reflexivity. Qed.
+  Lemma app_tuple fs : app (SgTuple fs) = option_map TTuple (apply_fields fs).
+  Proof. reflexivity. Qed.
+  Lemma app_seq s n :
+    app (SgSeq s n) = match sb_kinds sb s, ev n with
+                      | Some k, Some m => Some (seq_ty k (SLit m))
+                      | _, _ => None
+                      end.
+  Proof. reflexivity. Qed.
+End Unfold.
+
+(** The variables of tuple fields. *)
+Fixpoint fields_vars (fs : list (string * sig_ty)) : list sig_var :=
+  match fs with
+  | [] => []
+  | (_, u) :: rest => ty_vars u ++ fields_vars rest
+  end.
+
+Lemma ty_vars_list n u : ty_vars (SgList n u) = size_vars n ++ ty_vars u.
+Proof. reflexivity. Qed.
+Lemma ty_vars_response u e : ty_vars (SgResponse u e) = ty_vars u ++ ty_vars e.
+Proof. reflexivity. Qed.
+Lemma ty_vars_tuple fs : ty_vars (SgTuple fs) = fields_vars fs.
+Proof. reflexivity. Qed.
+
+(** Tuple fields have only numerals and variables as sizes. *)
+Fixpoint simple_fields (fs : list (string * sig_ty)) : bool :=
+  match fs with
+  | [] => true
+  | (_, u) :: rest => simple_ty u && simple_fields rest
+  end.
+
+Lemma simple_ty_tuple fs : simple_ty (SgTuple fs) = simple_fields fs.
+Proof. reflexivity. Qed.
+
+(** The positions in tuple fields, field by field. *)
+Fixpoint positions_fields (fs : list (string * sig_ty)) (gs : list (string * ty))
+    : list (sig_var * comp) :=
+  match fs, gs with
+  | (_, u) :: fs', (_, e) :: gs' => positions u e ++ positions_fields fs' gs'
+  | _, _ => []
+  end.
+
+Lemma positions_tuple fs gs : positions (SgTuple fs) (TTuple gs) = positions_fields fs gs.
+Proof. reflexivity. Qed.
+
+Lemma fields_forall2b_cons (R : ty -> ty -> bool) y g gs x v vs :
+  fields_forall2b R ((y, g) :: gs) ((x, v) :: vs)
+  = String.eqb y x && R g v && fields_forall2b R gs vs.
+Proof. reflexivity. Qed.
+
+Section LeastValue.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+
+  (** The hypothesis of [subtypeb_spec] and [join_spec], which this
+      section uses to decide subtyping and the join. It is a hypothesis
+      because [conforms] is a parameter, provided by the host
+      ([Host.Abi]), where it will become a lemma. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+
+  Local Abbreviation sub := (subtypeb defs conforms).
+  Local Abbreviation app sb t := (apply_ty serialized_size sb None t).
+
+  Let sub_iff (s t : ty) : sub s t = true <-> subtype defs conforms s t :=
+    sub_spec defs conforms conforms_sub_trait s t.
+
+  (** *** Subtyping at the head
+
+      Below a type of a shape, a type other than [never] has that shape,
+      with smaller bounds and components below; and the rules build the
+      converse. *)
+
+  Lemma sub_never (u : ty) : sub TNever u = true.
+  Proof. cbn [subtypeb]. apply orb_true_r. Qed.
+
+  Lemma sub_buff (j a : N) : (j <= a)%N -> sub (TBuff (SLit j)) (TBuff (SLit a)) = true.
+  Proof. intros H. apply N.leb_le in H. cbn [subtypeb]. now rewrite H, orb_true_r. Qed.
+
+  Lemma sub_ascii (j a : N) : (j <= a)%N -> sub (TAscii (SLit j)) (TAscii (SLit a)) = true.
+  Proof. intros H. apply N.leb_le in H. cbn [subtypeb]. now rewrite H, orb_true_r. Qed.
+
+  Lemma sub_utf8 (j a : N) : (j <= a)%N -> sub (TUtf8 (SLit j)) (TUtf8 (SLit a)) = true.
+  Proof. intros H. apply N.leb_le in H. cbn [subtypeb]. now rewrite H, orb_true_r. Qed.
+
+  Lemma sub_list (j a : N) (e u : ty) :
+    (j <= a)%N -> sub e u = true -> sub (TList (SLit j) e) (TList (SLit a) u) = true.
+  Proof. intros H He. apply N.leb_le in H. cbn [subtypeb]. now rewrite H, He, orb_true_r. Qed.
+
+  Lemma sub_optional (e u : ty) : sub e u = true -> sub (TOptional e) (TOptional u) = true.
+  Proof. intros He. cbn [subtypeb]. now rewrite He, orb_true_r. Qed.
+
+  Lemma sub_response (e1 e2 u1 u2 : ty) :
+    sub e1 u1 = true -> sub e2 u2 = true -> sub (TResponse e1 e2) (TResponse u1 u2) = true.
+  Proof. intros H1 H2. cbn [subtypeb]. now rewrite H1, H2, orb_true_r. Qed.
+
+  Lemma sub_tuple (gs us : list (string * ty)) :
+    fields_forall2b sub gs us = true -> sub (TTuple gs) (TTuple us) = true.
+  Proof. intros H. cbn [subtypeb]. now rewrite H, orb_true_r. Qed.
+
+  Local Ltac head_inv H :=
+    cbn [subtypeb] in H; apply orb_true_iff in H as [H | H];
+    [apply ty_eqb_true in H; injection H as <-; try lia | ].
+
+  Lemma below_buff_at (a : N) (d : ty) :
+    is_never d = false -> sub d (TBuff (SLit a)) = true ->
+    exists j, d = TBuff (SLit j) /\ (j <= a)%N.
+  Proof.
+    intros En H. destruct (below_buff defs conforms a d En H) as (j & Hj & _).
+    apply as_buff_inv in Hj. subst d. exists j. split; [reflexivity |].
+    head_inv H. now apply N.leb_le.
+  Qed.
+
+  Lemma below_ascii_at (a : N) (d : ty) :
+    is_never d = false -> sub d (TAscii (SLit a)) = true ->
+    exists j, d = TAscii (SLit j) /\ (j <= a)%N.
+  Proof.
+    intros En H. destruct (below_ascii defs conforms a d En H) as (j & Hj & _).
+    apply as_ascii_inv in Hj. subst d. exists j. split; [reflexivity |].
+    head_inv H. now apply N.leb_le.
+  Qed.
+
+  Lemma below_utf8_at (a : N) (d : ty) :
+    is_never d = false -> sub d (TUtf8 (SLit a)) = true ->
+    exists j, d = TUtf8 (SLit j) /\ (j <= a)%N.
+  Proof.
+    intros En H. destruct (below_utf8 defs conforms a d En H) as (j & Hj & _).
+    apply as_utf8_inv in Hj. subst d. exists j. split; [reflexivity |].
+    head_inv H. now apply N.leb_le.
+  Qed.
+
+  Lemma below_list_at (a : N) (u d : ty) :
+    is_never d = false -> sub d (TList (SLit a) u) = true ->
+    exists j e, d = TList (SLit j) e /\ (j <= a)%N /\ sub e u = true.
+  Proof.
+    intros En H. destruct (below_list defs conforms a u d En H) as ([j e] & Hp & He).
+    apply as_list_inv in Hp. cbn in Hp, He. subst d. exists j, e.
+    split; [reflexivity | split; [| exact He]].
+    head_inv H. apply andb_true_iff in H as [H _]. now apply N.leb_le.
+  Qed.
+
+  Lemma below_optional_at (u d : ty) :
+    is_never d = false -> sub d (TOptional u) = true ->
+    exists e, d = TOptional e /\ sub e u = true.
+  Proof.
+    intros En H. destruct (below_optional defs conforms u d En H) as (e & He & Hs).
+    apply as_optional_inv in He. eauto.
+  Qed.
+
+  Lemma below_response_at (u1 u2 d : ty) :
+    is_never d = false -> sub d (TResponse u1 u2) = true ->
+    exists e1 e2, d = TResponse e1 e2 /\ sub e1 u1 = true /\ sub e2 u2 = true.
+  Proof.
+    intros En H. destruct (below_response defs conforms u1 u2 d En H) as ([e1 e2] & He & H1 & H2).
+    apply as_response_inv in He. cbn in *. eauto.
+  Qed.
+
+  Lemma below_tuple_at (us : list (string * ty)) (d : ty) :
+    is_never d = false -> sub d (TTuple us) = true ->
+    exists gs, d = TTuple gs /\ fields_forall2b sub gs us = true.
+  Proof.
+    intros En H. destruct (below_tuple defs conforms us d En H) as (gs & Hg & Hf).
+    apply as_tuple_inv in Hg. eauto.
+  Qed.
+End LeastValue.
