@@ -131,6 +131,25 @@ Inductive elab_error :=
    C18). *)
 | ECycle (x : string).
 
+Section ElabErrorClasses.
+Local Open Scope string_scope.
+
+(** The class of an elaboration error, as a compile-error vector names
+    it (2.4.6). *)
+Definition elab_error_class (e : elab_error) : string :=
+  match e with
+  | ETraitInType _ => "trait-name-as-type"
+  | ESizeNotStatic _ => "non-static-size"
+  | EUnknownTrait _ => "undefined-trait"
+  | EDuplicateField _ => "duplicate-field"
+  | ETraitVariable _ | EAliasVariable _ => "misplaced-type-variable"
+  | ETraitResult _ => "trait-result-not-response"
+  | EDuplicateTraitFunction _ => "duplicate-trait-function"
+  | ECycle _ => "definition-cycle"
+  end.
+
+End ElabErrorClasses.
+
 (** A value, or at least one error. *)
 Inductive elab (A : Type) :=
 | Ok (a : A)

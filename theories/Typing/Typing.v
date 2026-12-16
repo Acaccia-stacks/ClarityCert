@@ -508,6 +508,69 @@ Proof. vm_compute. reflexivity. Qed.
 
 End ContextExamples.
 
+(** ** Type errors
+
+    A rule that rejects its operands reports the static errors it finds,
+    each of a compile-error class (2.4.6), and the contract's errors
+    form a set (5.4): a fault that breaks two rules reports both. A
+    rule that cannot apply because an operand could not be typed
+    reports no error of its own: the error is the operand's (5.4). *)
+
+Inductive type_error :=
+(* [undefined-name]: a name that names nothing in scope (2.5.1). *)
+| TUndefinedName (x : string)
+(* [not-a-function]: the head of an application names something other
+   than a function (2.5.5). *)
+| TNotAFunction (f : string)
+(* [type-mismatch]: an operand whose type is not one its position
+   admits (2.3.2), such as an operand of [get] or [merge] that is not a
+   tuple (2.5.7). *)
+| TTypeMismatch
+(* [no-such-field]: [(get f e)] where the tuple type of [e] has no
+   field [f] (2.5.7). *)
+| TNoSuchField (f : string)
+(* [incompatible-types]: types that must have a lub and do not, such as
+   the elements of a [list] (2.3.2, 2.5.6). *)
+| TIncompatibleTypes
+(* [duplicate-field]: two fields named [x] in one tuple constructor
+   (2.5.6, C15). *)
+| TDuplicateField (x : string)
+(* [arity-mismatch]: no candidate of [f] takes the call's number of
+   arguments (2.6.2, 2.6.5). *)
+| TArityMismatch (f : string)
+(* [no-matching-candidate]: no candidate of [f] admits the call
+   (2.6.2). *)
+| TNoMatchingCandidate (f : string)
+(* [ambiguous-call]: more than one candidate of [f] admits the call
+   (2.6.2). *)
+| TAmbiguousCall (f : string).
+
+Section ErrorClasses.
+Local Open Scope string_scope.
+
+(** The class of a type error, as a compile-error vector names it
+    (2.4.6). *)
+Definition type_error_class (e : type_error) : string :=
+  match e with
+  | TUndefinedName _ => "undefined-name"
+  | TNotAFunction _ => "not-a-function"
+  | TTypeMismatch => "type-mismatch"
+  | TNoSuchField _ => "no-such-field"
+  | TIncompatibleTypes => "incompatible-types"
+  | TDuplicateField _ => "duplicate-field"
+  | TArityMismatch _ => "arity-mismatch"
+  | TNoMatchingCandidate _ => "no-matching-candidate"
+  | TAmbiguousCall _ => "ambiguous-call"
+  end.
+
+End ErrorClasses.
+
+(** A type, or the errors that prevent one; with no error, the
+    operand's error prevents it. *)
+Inductive typed :=
+| Typed (t : ty)
+| Untyped (es : list type_error).
+
 (** ** The rules of the base forms
 
     The type of each base form, from the types of its operands. Typing
@@ -558,27 +621,34 @@ Section BaseRules.
   Variable defs : trait_defs.
   Variable conforms : contract_id -> trait_id -> bool.
 
-  (** [(list e1 ... en)], with [ei : ti]. *)
-  Definition list_type (ts : list ty) : option ty :=
-    option_map (TList (SLit (N.of_nat (length ts)))) (join_list defs conforms ts).
+  (** [(list e1 ... en)], with [ei : ti]: [incompatible-types] when
+      they have no lub. *)
+  Definition list_type (ts : list ty) : typed :=
+    match join_list defs conforms ts with
+    | Some u => Typed (TList (SLit (N.of_nat (length ts))) u)
+    | None => Untyped [TIncompatibleTypes]
+    end.
 End BaseRules.
 
-(** A tuple with the fields [fs], each with its operand's type. *)
-Definition tuple_type (fs : list (string * ty)) : option ty :=
+(** A tuple with the fields [fs], each with its operand's type:
+    [duplicate-field] for each repeated name. *)
+Definition tuple_type (fs : list (string * ty)) : typed :=
   match duplicates (map fst fs) with
-  | [] => Some (TTuple (sort_fields fs))
-  | _ :: _ => None
+  | [] => Typed (TTuple (sort_fields fs))
+  | xs => Untyped (map TDuplicateField xs)
   end.
 
-(** [(get f e)], with [e : t]. *)
-Definition get_type (f : string) (t : ty) : option ty :=
+(** [(get f e)], with [e : t]: [type-mismatch] when [t] is not a tuple
+    type, [never] included (2.3.3), and [no-such-field] when it has no
+    field [f]. *)
+Definition get_type (f : string) (t : ty) : typed :=
   match t with
   | TTuple fs =>
       match find (fun g => String.eqb (fst g) f) fs with
-      | Some (_, u) => Some u
-      | None => None
+      | Some (_, u) => Typed u
+      | None => Untyped [TNoSuchField f]
       end
-  | _ => None
+  | _ => Untyped [TTypeMismatch]
   end.
 
 (** The fields of [fs1] that [fs2] does not have, then those of
@@ -586,15 +656,16 @@ Definition get_type (f : string) (t : ty) : option ty :=
 Definition merge_fields (fs1 fs2 : list (string * ty)) : list (string * ty) :=
   filter (fun g => negb (existsb (String.eqb (fst g)) (map fst fs2))) fs1 ++ fs2.
 
-(** [(merge e1 e2)], with [e1 : t1] and [e2 : t2]. *)
-Definition merge_type (t1 t2 : ty) : option ty :=
+(** [(merge e1 e2)], with [e1 : t1] and [e2 : t2]: [type-mismatch] when
+    an operand is not a tuple type. *)
+Definition merge_type (t1 t2 : ty) : typed :=
   match t1, t2 with
-  | TTuple fs1, TTuple fs2 => Some (TTuple (sort_fields (merge_fields fs1 fs2)))
-  | _, _ => None
+  | TTuple fs1, TTuple fs2 => Typed (TTuple (sort_fields (merge_fields fs1 fs2)))
+  | _, _ => Untyped [TTypeMismatch]
   end.
 
 Lemma tuple_type_sorted (fs fs' : list (string * ty)) :
-  tuple_type fs = Some (TTuple fs') -> fields_sorted fs' = true.
+  tuple_type fs = Typed (TTuple fs') -> fields_sorted fs' = true.
 Proof.
   unfold tuple_type. destruct (duplicates (map fst fs)) eqn:E; [| discriminate].
   intros [= <-]. apply sort_fields_sorted, duplicates_nil, E.
@@ -613,7 +684,7 @@ Qed.
 
 Lemma merge_type_sorted (fs1 fs2 fs : list (string * ty)) :
   fields_sorted fs1 = true -> fields_sorted fs2 = true ->
-  merge_type (TTuple fs1) (TTuple fs2) = Some (TTuple fs) -> fields_sorted fs = true.
+  merge_type (TTuple fs1) (TTuple fs2) = Typed (TTuple fs) -> fields_sorted fs = true.
 Proof.
   intros H1 H2 [= <-]. apply sort_fields_sorted. unfold merge_fields. rewrite map_app.
   apply NoDup_app.
@@ -637,27 +708,33 @@ Example literal_type_examples :
 Proof. split; reflexivity. Qed.
 
 (** [(list 1 2)] is a [(list 2 int)], [(list)] a [(list 0 never)], and
-    [(list 1 u2)] has no lub: a type error. *)
+    [(list 1 u2)] is [incompatible-types]. *)
 Example list_type_examples :
-  list_type (fun _ => None) (fun _ _ => false) [TInt; TInt] = Some (TList (SLit 2) TInt)
-  /\ list_type (fun _ => None) (fun _ _ => false) [] = Some (TList (SLit 0) TNever)
-  /\ list_type (fun _ => None) (fun _ _ => false) [TInt; TUInt] = None.
+  list_type (fun _ => None) (fun _ _ => false) [TInt; TInt] = Typed (TList (SLit 2) TInt)
+  /\ list_type (fun _ => None) (fun _ _ => false) [] = Typed (TList (SLit 0) TNever)
+  /\ list_type (fun _ => None) (fun _ _ => false) [TInt; TUInt]
+     = Untyped [TIncompatibleTypes].
 Proof. vm_compute. split; [| split]; reflexivity. Qed.
 
-(** [{ b: 1, a: u2 }] is [{ a: uint, b: int }]; [{ a: 1, a: 2 }] repeats
-    a name. *)
+(** [{ b: 1, a: u2 }] is [{ a: uint, b: int }]; [{ a: 1, a: 2 }] is
+    [duplicate-field]. *)
 Example tuple_type_examples :
-  tuple_type [("b", TInt); ("a", TUInt)] = Some (TTuple [("a", TUInt); ("b", TInt)])
-  /\ tuple_type [("a", TInt); ("a", TInt)] = None.
+  tuple_type [("b", TInt); ("a", TUInt)] = Typed (TTuple [("a", TUInt); ("b", TInt)])
+  /\ tuple_type [("a", TInt); ("a", TInt)] = Untyped [TDuplicateField "a"].
 Proof. vm_compute. split; reflexivity. Qed.
 
 (** [(merge { a: 1, b: 2 } { b: u3, c: true })] is
-    [{ a: int, b: uint, c: bool }], and [(get b ...)] of it a [uint]. *)
+    [{ a: int, b: uint, c: bool }], and [(get b ...)] of it a [uint];
+    [(get d ...)] of it is [no-such-field], and [(get a (panic))]
+    [type-mismatch]. *)
 Example merge_get_examples :
   merge_type (TTuple [("a", TInt); ("b", TInt)]) (TTuple [("b", TUInt); ("c", TBool)])
-  = Some (TTuple [("a", TInt); ("b", TUInt); ("c", TBool)])
-  /\ get_type "b" (TTuple [("a", TInt); ("b", TUInt); ("c", TBool)]) = Some TUInt.
-Proof. vm_compute. split; reflexivity. Qed.
+  = Typed (TTuple [("a", TInt); ("b", TUInt); ("c", TBool)])
+  /\ get_type "b" (TTuple [("a", TInt); ("b", TUInt); ("c", TBool)]) = Typed TUInt
+  /\ get_type "d" (TTuple [("a", TInt); ("b", TUInt); ("c", TBool)])
+     = Untyped [TNoSuchField "d"]
+  /\ get_type "a" TNever = Untyped [TTypeMismatch].
+Proof. vm_compute. repeat split; reflexivity. Qed.
 
 End BaseExamples.
 
@@ -686,11 +763,25 @@ End BaseExamples.
       [S[0]] included (2.3.3);
     - a contract function's is inferred from its instance's body
       (2.6.4), a parameter here, [def_result], which typing the
-      contract's definitions provides.
+      contract's definitions provides. An error in the instance's body
+      is reported at the call (2.6.2), so [def_result] gives those
+      errors.
     A function argument's instance is a function's, named at [k]
     parameters, so it has no rest arguments of its own beyond the one
     that fills its rest parameter; [instance_result] is its result as
-    well, and resolution reads it. *)
+    well, and resolution reads it.
+
+    The errors of a call:
+    - [undefined-name] when [f] names nothing, and [not-a-function]
+      when it names something other than a function;
+    - when no candidate admits the call, [no-matching-candidate], and
+      also [arity-mismatch] when no candidate takes its number of
+      arguments: [(+ n)] breaks both rules (5.4);
+    - [ambiguous-call] when several admit it;
+    - the errors of the instance's body, for a contract function.
+    A primitive's stated result is defined at the instance resolution
+    picks, since resolution binds each of its variables; until that is
+    proved, an undefined one gives no error of its own. *)
 
 (** The value a name denotes as a reference or function argument, or
     [None] when it is a value. *)
@@ -732,32 +823,47 @@ Section CallRule.
   Variable defs : trait_defs.
   Variable conforms : contract_id -> trait_id -> bool.
   Variable serialized_size : ty -> N.
-  Variable def_result : signature -> subst -> option ty.
+  Variable def_result : signature -> subst -> typed.
 
   (** The result type of an instance with no rest arguments of its own
       beyond those resolution gave it. *)
   Definition instance_result (s : signature) (sb : subst) : option ty :=
     match sg_result s with
     | RStated t => apply_ty serialized_size sb None t
-    | RInferred _ => def_result s sb
+    | RInferred _ =>
+        match def_result s sb with
+        | Typed t => Some t
+        | Untyped _ => None
+        end
     end.
 
   (** The result type of the instance a call resolves to: with the
       call's rest arguments, for a primitive's size arithmetic. *)
-  Definition call_result (s : signature) (sb : subst) (ra : option rest_args) : option ty :=
+  Definition call_result (s : signature) (sb : subst) (ra : option rest_args) : typed :=
     match sg_result s with
-    | RStated t => apply_ty serialized_size sb (rest_sum ra) t
+    | RStated t =>
+        match apply_ty serialized_size sb (rest_sum ra) t with
+        | Some u => Typed u
+        | None => Untyped []
+        end
     | RInferred _ => def_result s sb
     end.
 
   (** The type of a call of [f] with the arguments [cargs] and the
       spread [spread]. *)
   Definition call_type (ctx : tctx) (f : string) (cargs : list call_arg) (spread : option ty)
-      : option ty :=
-    match resolveb defs conforms serialized_size instance_result (call_candidates ctx f)
-            cargs spread with
-    | Resolved s _ ra sb => call_result s sb ra
-    | _ => None
+      : typed :=
+    match tc_names ctx f, prim_named f with
+    | None, None => Untyped [TUndefinedName f]
+    | Some (EFunction _), _ | None, Some _ =>
+        match resolveb defs conforms serialized_size instance_result (call_candidates ctx f)
+                cargs spread with
+        | Resolved s _ ra sb => call_result s sb ra
+        | NoneAdmits true => Untyped [TArityMismatch f; TNoMatchingCandidate f]
+        | NoneAdmits false => Untyped [TNoMatchingCandidate f]
+        | Ambiguous => Untyped [TAmbiguousCall f]
+        end
+    | Some _, _ => Untyped [TNotAFunction f]
     end.
 End CallRule.
 
@@ -767,46 +873,54 @@ Local Open Scope string_scope.
 #[local] Definition no_defs : trait_defs := fun _ => None.
 #[local] Definition none_conform : contract_id -> trait_id -> bool := fun _ _ => false.
 #[local] Definition no_size : ty -> N := fun _ => 0%N.
-#[local] Definition no_results : signature -> subst -> option ty := fun _ _ => None.
+#[local] Definition no_results : signature -> subst -> typed := fun _ _ => Untyped [].
 
 (** The type of a call in [ctx_x], with no contract function. *)
 #[local] Definition call_in (f : string) (cargs : list call_arg) (spread : option ty) :=
-  call_type no_defs none_conform no_size no_results
-    {| tc_contract := example_contract; tc_names := fun _ => None |} f cargs spread.
+  call_type no_defs none_conform no_size no_results ctx_x f cargs spread.
 
-(** [(+ 1 2)] is an [int]; [(+ 1 u2)] is a type error. *)
+(** [(+ 1 2)] is an [int]; [(+ 1 u2)] is [no-matching-candidate], and
+    [(+ 1)] also [arity-mismatch]. *)
 Example call_add :
-  call_in "+" [CallValue TInt; CallValue TInt] None = Some TInt
-  /\ call_in "+" [CallValue TInt; CallValue TUInt] None = None.
-Proof. vm_compute. split; reflexivity. Qed.
+  call_in "+" [CallValue TInt; CallValue TInt] None = Typed TInt
+  /\ call_in "+" [CallValue TInt; CallValue TUInt] None = Untyped [TNoMatchingCandidate "+"]
+  /\ call_in "+" [CallValue TInt] None
+     = Untyped [TArityMismatch "+"; TNoMatchingCandidate "+"].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** [(+ (panic) (panic))] is [ambiguous-call]; [(f 1)] with no [f] is
+    [undefined-name], and [(x 1)], with [x] an [int] parameter,
+    [not-a-function]. *)
+Example call_errors :
+  call_in "+" [CallValue TNever; CallValue TNever] None = Untyped [TAmbiguousCall "+"]
+  /\ call_in "f" [CallValue TInt] None = Untyped [TUndefinedName "f"]
+  /\ call_in "x" [CallValue TInt] None = Untyped [TNotAFunction "x"].
+Proof. vm_compute. repeat split; reflexivity. Qed.
 
 (** [(concat 0x01 0x0203 0x040506)] is a [(buff 6)]: [N := 1], and the
     rest arguments' bounds, [2 + 3], summed exactly. *)
 Example call_concat :
   call_in "concat" [CallValue (TBuff (SLit 1)); CallValue (TBuff (SLit 2));
                     CallValue (TBuff (SLit 3))] None
-  = Some (TBuff (SLit 6)).
+  = Typed (TBuff (SLit 6)).
 Proof. vm_compute. reflexivity. Qed.
 
 (** [(concat 0x01 xs...)] with [xs : (list 4 (buff 2))] is a
     [(buff 9)]: [1 + 4 × 2]. *)
 Example call_concat_spread :
   call_in "concat" [CallValue (TBuff (SLit 1))] (Some (TList (SLit 4) (TBuff (SLit 2))))
-  = Some (TBuff (SLit 9)).
+  = Typed (TBuff (SLit 9)).
 Proof. vm_compute. reflexivity. Qed.
 
 (** [(map to-int xs)] with [xs : (list 3 uint)]: [to-int] is a function
     argument, named by the primitive's name, and the call is a
     [(list 3 int)]. *)
 Example call_map_to_int :
-  let ctx := {| tc_contract := example_contract; tc_names := fun _ => None |} in
-  match arg_of_name ctx "to-int" with
-  | Some f =>
-      call_type no_defs none_conform no_size no_results ctx "map"
-        [f; CallValue (TList (SLit 3) TUInt)] None
-  | None => None
+  match arg_of_name ctx_x "to-int" with
+  | Some f => call_in "map" [f; CallValue (TList (SLit 3) TUInt)] None
+  | None => Untyped []
   end
-  = Some (TList (SLit 3) TInt).
+  = Typed (TList (SLit 3) TInt).
 Proof. vm_compute. reflexivity. Qed.
 
 End CallExamples.
