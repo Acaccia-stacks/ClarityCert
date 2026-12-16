@@ -315,22 +315,14 @@ Section ResolveSound.
   (** The hypotheses of [leastb_sound] and [leastb_complete]: [conforms]
       is a parameter, which the host provides ([Host.Abi]);
       [inst_resultb] computes [inst_result], and an instance's result
-      depends only on the definition's variables, grows with its
-      substitution, and exists, [≤s]-below, under a substitution
-      [≤s]-below: properties of result type inference (2.6.4), which
-      typing provides. *)
+      depends only on the definition's variables: properties of result
+      type inference (2.6.4), which typing provides. *)
   Hypothesis conforms_sub_trait : forall c x y,
     conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
   Hypothesis inst_result_spec : forall g sb rt,
     inst_result g sb rt <-> inst_resultb g sb = Some rt.
   Hypothesis inst_result_local : forall g sb1 sb2,
     same_on sb1 sb2 (fixed_vars g ++ used_vars g) -> inst_resultb g sb1 = inst_resultb g sb2.
-  Hypothesis inst_result_mono : forall g sb1 sb2 r1 r2,
-    vars_below sb1 sb2 (fixed_vars g ++ used_vars g) ->
-    inst_result g sb1 r1 -> inst_result g sb2 r2 -> subwb r1 r2 = true.
-  Hypothesis inst_result_s : forall g sb1 sb2 r2,
-    (forall v, In v (fixed_vars g ++ used_vars g) -> var_below_s sb1 sb2 v) ->
-    inst_result g sb2 r2 -> exists r1, inst_result g sb1 r1 /\ subsb r1 r2 = true.
 
   Local Abbreviation admittingb := (admitting defs conforms serialized_size inst_resultb).
   Local Abbreviation admits_w := (admits_with defs conforms serialized_size inst_result).
@@ -352,7 +344,7 @@ Section ResolveSound.
     split; [exact Hs0 |]. exists fixed. split; [now apply split_callb_spec |].
     split; [exact Hch |].
     apply (leastb_sound defs conforms serialized_size inst_result inst_resultb conforms_sub_trait
-             inst_result_spec inst_result_local inst_result_mono s0 args0 ra0 c0 Hsimple Hk);
+             inst_result_spec inst_result_local s0 args0 ra0 c0 Hsimple Hk);
       [| exact El].
     intros g Hg. destruct (chosen_function fixed args0 g Hch Hg) as (gs & Hgs & Hgin).
     exact (proj1 (Hf gs g (split_callb_incl s0 cargs spread fixed ra0 Es _ Hgs) Hgin)).
@@ -370,7 +362,7 @@ Section ResolveSound.
     intros Hc Hf Hs (fixed & Hsplit & Hch & Hl). apply split_callb_spec in Hsplit.
     destruct (Hc s Hs) as [Hsimple Hk].
     destruct (leastb_complete defs conforms serialized_size inst_result inst_resultb
-                conforms_sub_trait inst_result_spec inst_result_local inst_result_s
+                conforms_sub_trait inst_result_spec inst_result_local
                 s args ra sb Hsimple Hk) as (c & E & Hsame); [| exact Hl |].
     { intros g Hg. destruct (chosen_function fixed args g Hch Hg) as (gs & Hgs & Hgin).
       exact (Hf gs g (split_callb_incl s cargs spread fixed ra Hsplit _ Hgs) Hgin). }
@@ -537,12 +529,6 @@ Section ResolveComplete.
     inst_result g sb rt <-> inst_resultb g sb = Some rt.
   Hypothesis inst_result_local : forall g sb1 sb2,
     same_on sb1 sb2 (fixed_vars g ++ used_vars g) -> inst_resultb g sb1 = inst_resultb g sb2.
-  Hypothesis inst_result_mono : forall g sb1 sb2 r1 r2,
-    vars_below sb1 sb2 (fixed_vars g ++ used_vars g) ->
-    inst_result g sb1 r1 -> inst_result g sb2 r2 -> subwb r1 r2 = true.
-  Hypothesis inst_result_s : forall g sb1 sb2 r2,
-    (forall v, In v (fixed_vars g ++ used_vars g) -> var_below_s sb1 sb2 v) ->
-    inst_result g sb2 r2 -> exists r1, inst_result g sb1 r1 /\ subsb r1 r2 = true.
 
   (** Every outcome the relation gives agrees with the computed one. *)
   Corollary resolveb_complete (cands : list signature) (cargs : list call_arg)
@@ -555,8 +541,7 @@ Section ResolveComplete.
     exact (resolves_agree defs conforms serialized_size inst_result inst_resultb conforms_sub_trait
              inst_result_spec inst_result_local cands cargs spread _ _ Hc Hf H
              (resolveb_sound defs conforms serialized_size inst_result inst_resultb conforms_sub_trait
-                inst_result_spec inst_result_local inst_result_mono inst_result_s
-                cands cargs spread Hc Hf)).
+                inst_result_spec inst_result_local cands cargs spread Hc Hf)).
   Qed.
 End ResolveComplete.
 

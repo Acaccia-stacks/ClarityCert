@@ -552,27 +552,22 @@ Section LeastValueBelow.
       apply (join_least_w defs conforms l t Hj). apply Forall_forall. intros u Hu.
       apply Hl' in Hu. destruct (Hlow _ _ Hu) as (u' & E & Hle).
       rewrite E2 in E. injection E as <-. exact Hle.
-    - (* A size variable: at most the candidate's, which is at most
-         [σ2]'s. *)
-      specialize (Has1 _ Hv). specialize (Has2 _ Hv). cbn in Has1, Has2.
-      destruct (sb_sizes sb1 n) as [k1 |] eqn:E1; [| contradiction].
+    - (* A size variable: the largest of lower bounds each at most
+         [σ2]'s size. *)
+      assert (Hnfs : ~ size_fixed g n).
+      { intros [HP | [HR | HE]].
+        - destruct (Forall2_combine_left _ _ _ _ Hp1 HP) as (b & Hin & Ho).
+          destruct (Hvalues b (in_combine_r _ _ _ _ Hin)) as (t & ->). inversion Ho.
+        - destruct (ref_vars_param g _ HR) as (r & Hr).
+          exact (value_inst_no_ref defs conforms serialized_size sb1 g args1 ra1 r Hinst1 Hr).
+        - destruct (event_only_param g _ HE) as (r & Hr).
+          exact (value_inst_no_ref defs conforms serialized_size sb1 g args1 ra1 r Hinst1 Hr). }
+      destruct (Hsizes n Hv Hnfs) as (k1 & E1 & _ & Hk1).
+      specialize (Has2 _ Hv). cbn in Has2.
       destruct (sb_sizes sb2 n) as [k2 |] eqn:E2; [| contradiction].
-      exists k1, k2. split; [reflexivity | split; [reflexivity |]].
-      pose proof (value_cand_complete defs conforms serialized_size conforms_sub_trait
-                    g args1 ra1 sb1 Hsimple Hl) as Hc.
-      apply (check_value_inst_spec defs conforms serialized_size conforms_sub_trait) in Hc.
-      assert (Hna : size_arg g args1 n = None).
-      { destruct (size_arg g args1 n) as [k |] eqn:Ea; [| reflexivity].
-        apply size_arg_In in Ea. destruct (Hvalues _ (in_combine_r _ _ _ _ Ea)) as (t & E).
-        discriminate E. }
-      assert (Hcand : sb_sizes (value_cand defs conforms g args1 ra1) n
-                      = Some (max_bound (sizes_at n (value_comps g args1 ra1)))).
-      { unfold value_cand. cbn [sb_sizes]. now rewrite Hna. }
-      pose proof (Hsizes n k1 E1 Hv _ _ Hc Hcand) as Hk1.
-      enough (max_bound (sizes_at n (value_comps g args1 ra1)) <= k2)%N by lia.
-      apply max_bound_le, Forall_forall. intros j Hj.
-      apply sizes_at_spec, value_comps_spec in Hj.
-      destruct (Hlow _ _ Hj) as (m & Em & Hle). rewrite E2 in Em. injection Em as <-.
+      exists k1, k2. split; [exact E1 | split; [reflexivity |]].
+      destruct Hk1 as [-> | Hk1]; [lia |].
+      destruct (Hlow _ _ Hk1) as (m & Em & Hle). rewrite E2 in Em. injection Em as <-.
       exact Hle.
     - (* A kind variable: the join of kinds each below [σ2]'s kind. *)
       destruct (Hkinds s Hv) as (k & K1 & Hj).
@@ -958,7 +953,9 @@ End JointBelow.
       references ([not_event_only]).
     - Any other type variable is the join of its value lower bounds, each
       below the instantiation's type.
-    - A size variable has the smallest size of any instantiation.
+    - A size variable a size argument or a reference fixes has the same
+      size in both ([fixed_size_spec]); any other is the largest of its
+      value lower bounds, each at most the instantiation's size.
     - A kind variable is the join of its lower bounds, which come from
       the value arguments only when no kind variable occurs in a function
       parameter's result type; and it is not fixed by a reference when
@@ -967,7 +964,8 @@ End JointBelow.
       contract has no kind variables (3.3).
     So the least instantiation gives each result variable no argument or
     reference fixes a type [≤w]-below what any instantiation gives it
-    ([least_results_below]). *)
+    ([least_results_below]). Both theorems are stated in
+    [Typing.LeastDecide], after [fixed_size_spec]. *)
 
 (** What [positions] gives is at variables of the type. *)
 Lemma size_positions_vars (n : sig_size) (k : N) (v : sig_var) (c : comp) :
@@ -1144,16 +1142,9 @@ Section LeastBelow.
   Variable serialized_size : ty -> N.
   Variable inst_result : signature -> subst -> ty -> Prop.
 
-  (** The hypotheses of [joint_least_below]: see there. *)
+  (** The hypothesis of [value_lower_inst]: see there. *)
   Hypothesis conforms_sub_trait : forall c x y,
     conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
-
-  (** As in [JointBelow]: result types grow with their substitution, a
-      property of result type inference (2.6.4) for functions of the
-      contract. *)
-  Hypothesis inst_result_mono : forall g sb1 sb2 r1 r2,
-    vars_below sb1 sb2 (fixed_vars g ++ used_vars g) ->
-    inst_result g sb1 r1 -> inst_result g sb2 r2 -> subwb r1 r2 = true.
 
   Local Abbreviation app sb t := (apply_ty serialized_size sb None t).
 
@@ -1250,7 +1241,7 @@ Section LeastBelow.
       apply (join_least_w defs conforms l t Hj). apply Forall_forall. intros u Hu.
       apply Hl in Hu. destruct (Hlow _ _ Hu) as (u'' & U'' & Hle).
       rewrite U' in U''. injection U'' as <-. exact Hle.
-    - (* A size variable: the smallest of any instantiation. *)
+    - (* A size variable: at most the instantiation's, by the premise. *)
       specialize (Has _ Hvars). specialize (Has' _ Hvars). cbn in Has, Has'.
       destruct (sb_sizes sb n) as [k1 |] eqn:E1; [| contradiction].
       destruct (sb_sizes sb' n) as [k2 |] eqn:E2; [| contradiction].
@@ -1291,48 +1282,4 @@ Section LeastBelow.
     specialize (Hk _ (proj2 (in_app_iff _ _ _) (or_intror Hin'))). discriminate.
   Qed.
 
-  (** The least instantiation is below every instantiation on the
-      variables of function parameters' types the joint fixpoint does
-      not compute. *)
-  Theorem least_other_below (sb sb' : subst) (s : signature) (args : list arg)
-      (ra : option rest_args) :
-    simple_params s = true -> no_kind_in_refs s = true ->
-    least defs conforms serialized_size inst_result sb s args ra ->
-    is_instantiation defs conforms serialized_size inst_result sb' s args ra ->
-    other_below sb sb' s.
-  Proof.
-    intros Hs Hk ((Hinst & Htypes & Hsizes & Hkinds) & _) Hinst'.
-    apply (other_below_of sb sb' s args ra Hs Hk Hinst); [| | | exact Hinst'].
-    - intros x Hx Hnf Hnr. destruct (Htypes x Hx Hnf) as (t & Ht & [[Hr _] | [_ Hj]]);
-        [contradiction | now exists t].
-    - intros n k k' Hn _ E E'. exact (Hsizes n k E Hn sb' k' Hinst' E').
-    - intros v Hv Hnr. destruct (Hkinds v Hv Hnr) as (k & K & Hj). exists k. split; [exact K |].
-      refine (kind_join_of_iff defs conforms _ _ _ _ k _ _ Hj); intros w;
-        (split; [intros [H | H]; [exact H | destruct (fun_lower_no_kind sb s args v _ Hk H)]
-                | now left]).
-  Qed.
-
-  (** The least instantiation gives each result variable no argument or
-      reference fixes a type [≤w]-below what any instantiation gives
-      it. *)
-  Corollary least_results_below (sb sb' : subst) (s : signature) (args : list arg)
-      (ra : option rest_args) (x : string) :
-    simple_params s = true -> no_kind_in_refs s = true ->
-    (forall qs r g, In (PReference (RFunction qs r), AFunction g) (combine (sg_params s) args) ->
-                    simple_params g = true) ->
-    least defs conforms serialized_size inst_result sb s args ra ->
-    is_instantiation defs conforms serialized_size inst_result sb' s args ra ->
-    In x (result_vars s) -> ~ type_fixed s x ->
-    exists t u', sb_types sb x = Some t /\ sb_types sb' x = Some u' /\ subwb t u' = true.
-  Proof.
-    intros Hs Hk Hfs Hl Hinst' Hx Hnf.
-    pose proof (least_other_below sb sb' s args ra Hs Hk Hl Hinst') as Ho.
-    destruct Hl as ((_ & Htypes & _) & _).
-    destruct (Htypes x (result_var_var s x Hx) Hnf) as (t & Ht & [[_ Hj] | [Hn _]]);
-      [| contradiction].
-    destruct (joint_least_below defs conforms serialized_size inst_result conforms_sub_trait
-                inst_result_mono sb sb' s args ra x t Hs Hfs Ho Hinst' Hj Hx Hnf)
-      as (u' & U' & Hle).
-    exists t, u'. auto.
-  Qed.
 End LeastBelow.

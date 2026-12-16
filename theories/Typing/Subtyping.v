@@ -443,6 +443,17 @@ Definition drop_never (ts : list ty) : list ty :=
 
 Definition max_bound (ns : list N) : N := fold_right N.max 0%N ns.
 
+(** The largest of a list is [0], for an empty list, or one of its
+    members. *)
+Lemma max_bound_cases (l : list N) : max_bound l = 0%N \/ In (max_bound l) l.
+Proof.
+  induction l as [| a l IH]; [now left |].
+  change (max_bound (a :: l)) with (N.max a (max_bound l)).
+  destruct (N.max_spec a (max_bound l)) as [[_ ->] | [_ ->]].
+  - destruct IH as [-> | IH]; [now left | right; now right].
+  - right. now left.
+Qed.
+
 Definition principal_like (t : ty) : bool :=
   match t with
   | TPrincipal | TContract _ | TTrait _ => true

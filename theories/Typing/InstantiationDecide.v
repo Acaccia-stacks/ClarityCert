@@ -1352,16 +1352,16 @@ Section LeastValue.
         exists t. split; [reflexivity |].
         refine (proj1 (join_list_spec defs conforms conforms_sub_trait _ _ t _) Ej).
         intros u. rewrite types_at_spec. apply value_comps_spec.
-    - (* A size: at most any instantiation's. *)
-      intros n k Hk Hn sb' k' Hinst' Hk'. unfold value_cand in Hk. cbn [sb_sizes] in Hk.
+    - (* A size variable no argument fixes: the largest of its lower
+         bounds. *)
+      intros n _ Hnf. unfold value_cand. cbn [sb_sizes].
       destruct (size_arg s args n) as [k0 |] eqn:Ea.
-      + injection Hk as <-. apply size_arg_In in Ea. destruct Hinst' as (_ & Hp & _).
-        pose proof (Forall2_combine _ _ _ _ _ Hp Ea) as Ho.
-        inversion Ho as [| n' k'' Hs |]; subst. rewrite Hs in Hk'. injection Hk' as ->. lia.
-      + injection Hk as <-. apply max_bound_le, Forall_forall. intros j Hj.
-        apply sizes_at_spec, value_comps_spec in Hj.
-        destruct (value_lower_size sb' s args ra n j Hinst' Hj) as (m & Hm & Hle).
-        rewrite Hk' in Hm. injection Hm as <-. exact Hle.
+      + exfalso. apply Hnf. left. apply size_arg_In in Ea. exact (in_combine_l _ _ _ _ Ea).
+      + eexists. split; [reflexivity |]. split.
+        * intros j Hj. apply max_bound_ge, sizes_at_spec, value_comps_spec, Hj.
+        * destruct (max_bound_cases (sizes_at n (value_comps s args ra))) as [-> | Hin];
+            [now left | right].
+          apply sizes_at_spec, value_comps_spec in Hin. exact Hin.
     - (* A kind variable: the join of its kinds and element bounds. *)
       intros v Hv _. specialize (Has _ Hv). unfold value_cand in Has |- *.
       cbn [assigned sb_kinds] in Has |- *.
@@ -1603,8 +1603,8 @@ End LeastValueExamples.
     ([least_value_unique]):
     - a type or kind variable is the join of the same lower bounds, and
       a set has one join ([join_of_unique], [kind_join_of_unique]);
-    - a size variable is at most the other's, since each is minimal and
-      each is an instantiation;
+    - a size variable is the largest of the same lower bounds, and a set
+      has one largest member ([max_of_unique]);
     - a variable a type argument fixes is that argument in both, and no
       variable is fixed by a reference, since a value instantiation has
       none.
@@ -1657,6 +1657,15 @@ Section Unique.
     congruence.
   Qed.
 
+  (** A set of sizes has at most one largest member, [0] when empty. *)
+  Lemma max_of_unique (L : N -> Prop) (k1 k2 : N) : max_of L k1 -> max_of L k2 -> k1 = k2.
+  Proof.
+    intros [Le1 [Z1 | L1]] [Le2 [Z2 | L2]]; [lia | | | ].
+    - specialize (Le1 k2 L2). lia.
+    - specialize (Le2 k1 L1). lia.
+    - specialize (Le1 k2 L2). specialize (Le2 k1 L1). lia.
+  Qed.
+
   Theorem least_value_unique (sb1 sb2 : subst) (g : signature) (args : list arg)
       (ra : option rest_args) :
     least_value defs conforms serialized_size sb1 g args ra ->
@@ -1690,13 +1699,19 @@ Section Unique.
           - destruct (event_only_param g _ HE) as (r & Hr). exact (Hnoref r Hr). }
         destruct (Ht1 x Hv Hnf) as (t1 & T1 & J1), (Ht2 x Hv Hnf) as (t2 & T2 & J2).
         rewrite T1, T2. f_equal. exact (join_of_unique _ t1 t2 J1 J2).
-    - (* A size variable: each minimal, each an instantiation. *)
-      specialize (Has1 _ Hv). specialize (Has2 _ Hv). cbn in Has1, Has2.
-      destruct (sb_sizes sb1 n) as [k1 |] eqn:K1; [| contradiction].
-      destruct (sb_sizes sb2 n) as [k2 |] eqn:K2; [| contradiction].
-      f_equal. apply N.le_antisymm.
-      + exact (Hs1 n k1 K1 Hv sb2 k2 Hinst2 K2).
-      + exact (Hs2 n k2 K2 Hv sb1 k1 Hinst1 K1).
+    - (* A size variable: the size argument in both, or the largest of
+         the same lower bounds. *)
+      destruct (in_dec sig_param_eq_dec (PSize n) (sg_params g)) as [HP | HP].
+      + destruct (Forall2_combine_left _ _ _ _ Hp1 HP) as (b & Hin & Ho1).
+        pose proof (Forall2_combine _ _ _ _ _ Hp2 Hin) as Ho2.
+        inversion Ho1 as [| ? k1 K1 |]; subst. inversion Ho2 as [| ? k2 K2 |]; subst.
+        cbn. now rewrite K1, K2.
+      + assert (Hnf : ~ size_fixed g n).
+        { intros [HP' | [HR | HE]]; [contradiction | |].
+          - destruct (ref_vars_param g _ HR) as (r & Hr). exact (Hnoref r Hr).
+          - destruct (event_only_param g _ HE) as (r & Hr). exact (Hnoref r Hr). }
+        destruct (Hs1 n Hv Hnf) as (k1 & K1 & M1), (Hs2 n Hv Hnf) as (k2 & K2 & M2).
+        cbn. rewrite K1, K2. f_equal. exact (max_of_unique _ k1 k2 M1 M2).
     - (* A kind variable: the join of the same lower bounds. *)
       assert (Hnr : ~ In (VKind s) (ref_vars g)).
       { intros HR. destruct (ref_vars_param g _ HR) as (r & Hr). exact (Hnoref r Hr). }

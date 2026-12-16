@@ -545,6 +545,17 @@ Section LeastValue.
     In (PType x) (sg_params s) \/ In (VType x) (ref_vars s)
     \/ event_only s (VType x) = true.
 
+  (** A size variable is fixed by a size argument or by a reference: it
+      occurs in a [(var T)], [(map K V)] or [(non-fungible-token T)]
+      reference, or only in event references. *)
+  Definition size_fixed (s : signature) (n : string) : Prop :=
+    In (PSize n) (sg_params s) \/ In (VSize n) (ref_vars s)
+    \/ event_only s (VSize n) = true.
+
+  (** [k] is the largest of the sizes [L] holds of, or [0] if none. *)
+  Definition max_of (L : N -> Prop) (k : N) : Prop :=
+    (forall j, L j -> (j <= k)%N) /\ (k = 0%N \/ L k).
+
   (** [k] is the least kind above the kinds [L] holds of, whose element
       type is above the types [E] holds of, read through the join:
       - kinds that are all list kinds: the list kind of the join of
@@ -579,18 +590,19 @@ Section LeastValue.
        | _, _ => False
        end.
 
-  (** A least instantiation, given what each type variable not fixed by
-      an argument must be ([type_ok]), and the lower bounds of each kind
-      variable ([kind_lower]) and of its element type ([elem_lower]).
-      Sizes are least the same way in both layers. *)
+  (** A least instantiation, given what each type variable and each size
+      variable not fixed by an argument must be ([type_ok], [size_ok]),
+      and the lower bounds of each kind variable ([kind_lower]) and of its
+      element type ([elem_lower]). *)
   Definition least_with (inst : subst -> Prop) (type_ok : string -> ty -> Prop)
+      (size_ok : string -> N -> Prop)
       (kind_lower : string -> seq_kind -> Prop) (elem_lower : string -> ty -> Prop)
       (s : signature) (sb : subst) : Prop :=
     inst sb
     /\ (forall x, In (VType x) (fixed_vars s ++ used_vars s) -> ~ type_fixed s x ->
                   exists t, sb_types sb x = Some t /\ type_ok x t)
-    /\ (forall n k, sb_sizes sb n = Some k -> In (VSize n) (fixed_vars s ++ used_vars s) ->
-                    forall sb' k', inst sb' -> sb_sizes sb' n = Some k' -> (k <= k')%N)
+    /\ (forall n, In (VSize n) (fixed_vars s ++ used_vars s) -> ~ size_fixed s n ->
+                  exists k, sb_sizes sb n = Some k /\ size_ok n k)
     /\ (forall v, In (VKind v) (fixed_vars s ++ used_vars s) -> ~ In (VKind v) (ref_vars s) ->
                   exists k, sb_kinds sb v = Some k
                             /\ kind_join_of (kind_lower v) (elem_lower v) k).
@@ -600,6 +612,7 @@ Section LeastValue.
       (ra : option rest_args) : Prop :=
     least_with (fun sb' => is_value_instantiation defs conforms serialized_size sb' s args ra)
       (fun x t => join_of (fun u => value_lower s args ra (VType x) (CTy u)) t)
+      (fun n k => max_of (fun j => value_lower s args ra (VSize n) (CSize j)) k)
       (fun v k => value_lower s args ra (VKind v) (CKind k))
       (fun v u => value_lower s args ra (VKind v) (CElem u)) s sb.
 End LeastValue.
@@ -743,7 +756,7 @@ Proof.
       * split; [constructor | split; [| split; [exact I | constructor]]].
         constructor; [econstructor; [reflexivity | apply ST_refl] | constructor].
       * intros x Hx. cbn in Hx. contradiction.
-      * intros n k Hk. discriminate.
+      * intros n Hn. cbn in Hn. contradiction.
       * intros v Hv. cbn in Hv. contradiction.
     + constructor; [left; econstructor; [reflexivity | apply ST_refl] | constructor].
   - exact I.
@@ -772,7 +785,14 @@ End RefExamples.
       the lower bound [int]. The result type of a function argument's
       instance also gives lower bounds, at the variable's positions in
       the reference's result type [R] ([fun_lower]);
-    - a size variable has the smallest value of any instantiation;
+    - a size variable is the largest of its lower bounds, the sizes the
+      arguments' types have at its positions, or [0] when it has none
+      ([max_of]): the smallest size each argument allows. This is
+      "smallest size values" computed as a type variable's lub is, from
+      the arguments alone: whether the instance body of a function
+      argument type-checks at a size does not enter, since a type error
+      there is an error at the call (2.6.2), not a reason to try a larger
+      size;
     - a kind variable is the join of its lower bounds ([kind_join_of]):
       the kinds the arguments, and function arguments' results, have at
       its [S[N]] positions, and the types they have at its [elem(S)]
@@ -892,17 +912,6 @@ Section Least.
                        | _ => []
                        end) (sg_params s).
 
-  (** A size variable is fixed by a size argument or by a reference: it
-      occurs in a [(var T)], [(map K V)] or [(non-fungible-token T)]
-      reference, or only in event references. *)
-  Definition size_fixed (s : signature) (n : string) : Prop :=
-    In (PSize n) (sg_params s) \/ In (VSize n) (ref_vars s)
-    \/ event_only s (VSize n) = true.
-
-  (** [k] is the largest of the sizes [L] holds of, or [0] if none. *)
-  Definition max_of (L : N -> Prop) (k : N) : Prop :=
-    (forall j, L j -> (j <= k)%N) /\ (k = 0%N \/ L k).
-
   (** [σ] with the result variables of [s] at the types [g] gives, and
       the size variables of its function results at the sizes [z]
       gives. *)
@@ -979,11 +988,10 @@ Section Least.
       (ra : option rest_args) (n : string) (k : N) : Prop :=
     exists h hz, joint_fix sb s args ra h hz /\ hz n = k.
 
-  (** A least instantiation: types, kinds and sizes least as [least_with]
-      says, the result variables at the fixpoint, and the size variables
-      of function results that nothing fixes at the fixpoint too. Such a
-      size is then both the smallest of any instantiation and the
-      fixpoint's; the fixpoint is what the step limit counts. *)
+  (** A least instantiation: the result variables at the fixpoint, each
+      other type variable at the join of its lower bounds, each other
+      size variable at the largest of them, and the kinds as
+      [least_with] says. *)
   Definition least (sb : subst) (s : signature) (args : list arg)
       (ra : option rest_args) : Prop :=
     least_with defs conforms
@@ -992,13 +1000,15 @@ Section Least.
          (In x (result_vars s) /\ joint_least sb s args ra x t)
          \/ (~ In x (result_vars s)
              /\ join_of defs conforms (fun u => value_lower s args ra (VType x) (CTy u)) t))
+      (fun n k =>
+         (In n (size_result_vars s) /\ joint_size sb s args ra n k)
+         \/ (~ In n (size_result_vars s)
+             /\ max_of (fun j => value_lower s args ra (VSize n) (CSize j)) k))
       (fun v k => value_lower s args ra (VKind v) (CKind k)
                   \/ fun_lower sb s args (VKind v) (CKind k))
       (fun v u => value_lower s args ra (VKind v) (CElem u)
                   \/ fun_lower sb s args (VKind v) (CElem u))
-      s sb
-    /\ (forall n, In n (size_result_vars s) -> ~ size_fixed s n ->
-                  exists k, sb_sizes sb n = Some k /\ joint_size sb s args ra n k).
+      s sb.
 
   Definition admits (s : signature) (args : list arg) (ra : option rest_args) : Prop :=
     exists sb, least sb s args ra.
@@ -1018,15 +1028,13 @@ Proof. discriminate. Qed.
 #[local] Definition sha256_sig : signature := fixed_sig [SgBuff (SzVar "N")] (SgBuff (SzLit 32)).
 
 (** [(sha256 0x0102)]: [((buff N)) -> (buff 32)] with [N := 2], the
-    smallest size that admits [(buff 2)]. *)
+    size of the argument, its only lower bound. *)
 Example sha256_least defs :
   least defs none_conform no_size prim_result
     {| sb_types := fun _ => None; sb_sizes := only_size [("N", 2%N)];
        sb_kinds := fun _ => None |}
     sha256_sig [AValue (TBuff (SLit 2))] None.
 Proof.
-  (* No function parameter, so no size variable of a function result. *)
-  split; [| intros n Hn; cbn in Hn; contradiction].
   split; [| split; [| split]].
   - split; [split; [| split; [| split]] |].
     + repeat constructor; cbn; discriminate.
@@ -1036,18 +1044,19 @@ Proof.
     + repeat constructor.
   - (* No type variable. *)
     intros x Hx. cbn in Hx. destruct Hx as [Hx | []]. discriminate.
-  - (* Any instantiation gives [N] at least 2: [(buff 2)] is below
-       [(buff N)]. *)
-    intros n k Hk Hn sb' k' [[_ [Hp _]] _] Hk'.
-    cbn in Hn. destruct Hn as [Hn | []]. injection Hn as <-.
-    cbn in Hk. injection Hk as <-.
-    inversion Hp as [| ? ? ? ? [Hv | Hr] _]; subst; [| contradiction].
-    inversion Hv as [t a u Ha Hs | |]; subst.
-    cbn in Ha. rewrite Hk' in Ha. injection Ha as <-.
-    apply (subtypeb_complete defs none_conform (none_conform_sub defs)) in Hs.
-    cbn [subtypeb] in Hs. apply orb_true_iff in Hs as [Hs | Hs].
-    + apply ty_eqb_true in Hs. injection Hs as <-. lia.
-    + apply N.leb_le in Hs. lia.
+  - (* [N] is the size of [(buff 2)] at its position, its only lower
+       bound; there is no function parameter, so it is no result
+       variable. *)
+    intros n Hn _. cbn in Hn. destruct Hn as [Hn | []]. injection Hn as <-.
+    exists 2%N. split; [reflexivity |]. right. split; [cbn; intros [] |].
+    assert (Hlow : forall j, value_lower sha256_sig [AValue (TBuff (SLit 2))] None
+                               (VSize "N") (CSize j) <-> j = 2%N).
+    { intros j. split.
+      - intros [(t & a & Hin & Hp) | []]. cbn in Hin. destruct Hin as [[= <- <-] | []].
+        cbn in Hp. destruct Hp as [[= <-] | []]. reflexivity.
+      - intros ->. left. exists (SgBuff (SzVar "N")), (TBuff (SLit 2)).
+        split; [now left | now left]. }
+    split; [intros j Hj; apply Hlow in Hj; lia | right; now apply Hlow].
   - (* No kind variable. *)
     intros v Hv. cbn in Hv. destruct Hv as [Hv | []]. discriminate.
 Qed.
@@ -1060,7 +1069,7 @@ Qed.
 Example len_panic_not_admitted defs conforms :
   ~ admits defs conforms no_size prim_result len_sig [AValue TNever] None.
 Proof.
-  intros [sb ((_ & _ & _ & Hkinds) & _)].
+  intros [sb (_ & _ & _ & Hkinds)].
   assert (HS : In (VKind "S") (fixed_vars len_sig ++ used_vars len_sig)) by (cbn; auto).
   destruct (Hkinds "S" HS ltac:(cbn; tauto)) as (k & _ & l & le & Hl & Hle & Hk).
   (* A lower bound, of the kind or of its element type, would come from
@@ -1091,7 +1100,6 @@ Example len_buffers_least defs :
        sb_kinds := fun s => if String.eqb s "S" then Some (KList (TBuff (SLit 2))) else None |}
     len_sig [AValue (TList (SLit 2) (TBuff (SLit 2)))] None.
 Proof.
-  split; [| intros n Hn; cbn in Hn; contradiction].
   split; [| split; [| split]].
   - split; [split; [| split; [| split]] |].
     + repeat constructor; cbn; discriminate.
@@ -1101,20 +1109,18 @@ Proof.
     + repeat constructor.
   - (* No type variable. *)
     intros x Hx. cbn in Hx. destruct Hx as [Hx | [Hx | []]]; discriminate.
-  - (* Any instantiation gives [N] at least 2: the argument is a list of
-       bound 2, and only a list kind admits it. *)
-    intros n k Hk Hn sb' k' [[_ [Hp _]] _] Hk'.
-    cbn in Hn. destruct Hn as [Hn | [Hn | []]]; [discriminate |]. injection Hn as <-.
-    cbn in Hk. injection Hk as <-.
-    inversion Hp as [| ? ? ? ? [Hv | Hr] _]; subst; [| contradiction].
-    inversion Hv as [t a u Ha Hs | |]; subst.
-    cbn in Ha. rewrite Hk' in Ha.
-    destruct (sb_kinds sb' "S") as [kind |]; [| discriminate]. injection Ha as <-.
-    apply (subtypeb_complete defs none_conform (none_conform_sub defs)) in Hs.
-    destruct kind; cbn [seq_ty subtypeb] in Hs; try discriminate.
-    apply orb_true_iff in Hs as [Hs | Hs].
-    + apply ty_eqb_true in Hs. injection Hs as <- _. lia.
-    + apply andb_true_iff in Hs as [Hs _]. apply N.leb_le in Hs. lia.
+  - (* [N] is the bound of the argument, a list of bound 2, its only
+       lower bound. *)
+    intros n Hn _. cbn in Hn. destruct Hn as [Hn | [Hn | []]]; [discriminate |].
+    injection Hn as <-. exists 2%N. split; [reflexivity |]. right. split; [cbn; intros [] |].
+    assert (Hlow : forall j, value_lower len_sig [AValue (TList (SLit 2) (TBuff (SLit 2)))] None
+                               (VSize "N") (CSize j) <-> j = 2%N).
+    { intros j. split.
+      - intros [(t & a & Hin & Hp) | []]. cbn in Hin. destruct Hin as [[= <- <-] | []].
+        cbn in Hp. destruct Hp as [Hp | [[= <-] | []]]; [discriminate | reflexivity].
+      - intros ->. left. exists (SgSeq "S" (SzVar "N")), (TList (SLit 2) (TBuff (SLit 2))).
+        split; [now left | right; now left]. }
+    split; [intros j Hj; apply Hlow in Hj; lia | right; now apply Hlow].
   - (* [S]: the argument's kind is its one lower bound. *)
     intros v Hv _. cbn in Hv. destruct Hv as [Hv | [Hv | []]]; [| discriminate].
     injection Hv as <-. exists (KList (TBuff (SLit 2))). split; [reflexivity |].
@@ -1154,7 +1160,6 @@ Example var_get_least defs conforms :
        sb_sizes := fun _ => None; sb_kinds := fun _ => None |}
     var_get_sig [ARef (RVar TInt)] None.
 Proof.
-  split; [| intros n Hn; cbn in Hn; contradiction].
   split; [| split; [| split]].
   - split; [split; [| split; [| split]] |].
     + repeat constructor; cbn; discriminate.
@@ -1167,7 +1172,8 @@ Proof.
     assert (x = "T") as -> by (cbn in Hx; repeat (destruct Hx as [Hx | Hx]; [now injection Hx |]);
                                 contradiction).
     right. left. cbn. now left.
-  - intros n k Hk. discriminate.
+  - intros n Hn _. exfalso. cbn in Hn.
+    repeat (destruct Hn as [Hn | Hn]; [discriminate |]). contradiction.
   - intros v Hv. cbn in Hv. repeat (destruct Hv as [Hv | Hv]; [discriminate |]). contradiction.
 Qed.
 
@@ -1194,7 +1200,6 @@ Example pick_equivalent_least :
        sb_sizes := fun _ => None; sb_kinds := fun _ => None |}
     pick_sig [AValue (tr "a"); AValue (tr "b")] None.
 Proof.
-  split; [| intros n Hn; cbn in Hn; contradiction].
   split; [| split; [| split]].
   - split; [split; [| split; [| split]] |].
     + repeat constructor; cbn; discriminate.
@@ -1222,7 +1227,8 @@ Proof.
     + right. split; [discriminate |].
       apply (join_spec ab_defs none_conform (none_conform_sub ab_defs)).
       vm_compute. reflexivity.
-  - intros n k Hk. discriminate.
+  - intros n Hn _. exfalso. cbn in Hn.
+    repeat (destruct Hn as [Hn | Hn]; [discriminate |]). contradiction.
   - intros v Hv. cbn in Hv. repeat (destruct Hv as [Hv | Hv]; [discriminate |]). contradiction.
 Qed.
 
@@ -1573,7 +1579,6 @@ Proof.
   intros Ha Hb [-> | ->].
   (* The same proof for both members: no variable, and each argument
      below the member's type. *)
-  all: split; [| intros n Hn; cbn in Hn; contradiction].
   all: split; [| split; [| split]];
     [ split; [split; [| split; [| split]] |];
       [ cbn; constructor
@@ -1583,7 +1588,7 @@ Proof.
       | constructor
       | repeat constructor ]
     | intros x Hx; cbn in Hx; contradiction
-    | intros n k Hk; discriminate
+    | intros n Hn; cbn in Hn; contradiction
     | intros v Hv; cbn in Hv; contradiction ].
 Qed.
 
@@ -1598,7 +1603,7 @@ Qed.
                  (sg_params s) args
             /\ rest_ok defs none_conform no_size sb (sg_rest s) ra.
 Proof.
-  intros Hs (fixed & Hsplit & Hch & (((_ & Hp & Hr & _) & _) & _) & _).
+  intros Hs (fixed & Hsplit & Hch & ((_ & Hp & Hr & _) & _) & _).
   destruct Hs as [<- | [<- | []]];
     [exists TInt; split; [now left |] | exists TUInt; split; [now right |]];
     exists fixed; auto.
