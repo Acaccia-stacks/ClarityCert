@@ -13,6 +13,8 @@ From ClarityCert Require Import
   Syntax.Types
   Syntax.Ast
   Host.Abi
+  Syntax.Principals
+  Typing.Elaborate
   Typing.Subtyping
   Typing.Instantiation
   Typing.InstantiationDecide
@@ -398,8 +400,12 @@ Inductive entry :=
 | EEvent (t : ty)
 | EFunction (gs : list signature).
 
-(** The names in scope. *)
-Record tctx := { tc_names : string -> option entry }.
+(** The contract being typed, which a relative contract literal [.c]
+    is read against (2.2), and the names in scope. *)
+Record tctx := {
+  tc_contract : contract_id;
+  tc_names : string -> option entry;
+}.
 
 (** The type of the value [x] denotes, if it denotes a value. *)
 Definition value_type (ctx : tctx) (x : string) : option ty :=
@@ -413,7 +419,9 @@ Definition value_type (ctx : tctx) (x : string) : option ty :=
 Definition bind (ctx : tctx) (x : string) (e : entry) : option tctx :=
   match tc_names ctx x with
   | Some _ => None
-  | None => Some {| tc_names := fun y => if String.eqb y x then Some e else tc_names ctx y |}
+  | None =>
+      Some {| tc_contract := tc_contract ctx;
+              tc_names := fun y => if String.eqb y x then Some e else tc_names ctx y |}
   end.
 
 (** Binding fails exactly when the name is in scope. *)
@@ -481,9 +489,10 @@ Definition call_candidates (ctx : tctx) (f : string) : list signature :=
 Section ContextExamples.
 Local Open Scope string_scope.
 
-(** A context with the parameter [x : int]. *)
+(** A context of [example_contract] with the parameter [x : int]. *)
 #[local] Definition ctx_x : tctx :=
-  {| tc_names := fun y => if String.eqb y "x" then Some (EValue TInt) else None |}.
+  {| tc_contract := example_contract;
+     tc_names := fun y => if String.eqb y "x" then Some (EValue TInt) else None |}.
 
 (** [(let ((y u1)) ...)] in it binds [y]; [(let ((x u1)) ...)] would
     shadow [x], a static error (2.5.2). *)
@@ -498,3 +507,156 @@ Example call_candidates_map : call_candidates ctx_x "map" = seq_sigs SqMap.
 Proof. vm_compute. reflexivity. Qed.
 
 End ContextExamples.
+
+(** ** The rules of the base forms
+
+    The type of each base form, from the types of its operands. Typing
+    an expression ([type_expr], a later section) types the operands,
+    then applies the form's rule, so each rule here is one case of it.
+    - A literal (2.2): the spec states the type of [none] only,
+      [(optional never)]. Every other literal has the least type that
+      holds its value, by the table of 2.3.1: [int], [uint], [bool],
+      [principal] for a standard principal, the contract-literal type
+      of the contract a contract literal names (relative to the
+      contract being typed, 2.2), and for a buffer or a string the
+      sequence type of its length, in bytes, or in code points for
+      [string-utf8].
+    - [(some e)], [(ok e)], [(err e)] (2.5.6): the side no value
+      reaches is [never].
+    - [(list e1 ... en)] (2.5.6): [(list n lub(T1, ..., Tn))], and
+      [(list 0 never)] for [(list)]; no lub is a type error.
+    - A tuple (2.5.6): the field names MUST be distinct; the tuple type
+      lists its fields sorted by name, as every tuple type does
+      ([Syntax.Types]).
+    - [(get f e)] (2.5.7): [e] has a tuple type with a field [f], and
+      [(get f e)] has that field's type.
+    - [(merge e1 e2)] (2.5.7): both have tuple types, and the result has
+      the fields of both, with [e2]'s type for a field of both.
+    Each rule gives a sorted tuple type when its operands have them
+    ([tuple_type_sorted], [merge_type_sorted]). *)
+
+(** The type of a literal in a contract deployed by [deployer]. *)
+Definition literal_type (deployer : standard_principal) (l : literal) : ty :=
+  match l with
+  | LInt _ => TInt
+  | LUInt _ => TUInt
+  | LBool _ => TBool
+  | LBuff bs => TBuff (SLit (N.of_nat (length bs)))
+  | LAscii s => TAscii (SLit (N.of_nat (length s)))
+  | LUtf8 s => TUtf8 (SLit (N.of_nat (length s)))
+  | LPrincipal _ => TPrincipal
+  | LContract c => TContract (resolve_contract deployer c)
+  | LNone => TOptional TNever
+  end.
+
+(** [(some e)], [(ok e)] and [(err e)], with [e : t]. *)
+Definition some_type (t : ty) : ty := TOptional t.
+Definition ok_type (t : ty) : ty := TResponse t TNever.
+Definition err_type (t : ty) : ty := TResponse TNever t.
+
+Section BaseRules.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+
+  (** [(list e1 ... en)], with [ei : ti]. *)
+  Definition list_type (ts : list ty) : option ty :=
+    option_map (TList (SLit (N.of_nat (length ts)))) (join_list defs conforms ts).
+End BaseRules.
+
+(** A tuple with the fields [fs], each with its operand's type. *)
+Definition tuple_type (fs : list (string * ty)) : option ty :=
+  match duplicates (map fst fs) with
+  | [] => Some (TTuple (sort_fields fs))
+  | _ :: _ => None
+  end.
+
+(** [(get f e)], with [e : t]. *)
+Definition get_type (f : string) (t : ty) : option ty :=
+  match t with
+  | TTuple fs =>
+      match find (fun g => String.eqb (fst g) f) fs with
+      | Some (_, u) => Some u
+      | None => None
+      end
+  | _ => None
+  end.
+
+(** The fields of [fs1] that [fs2] does not have, then those of
+    [fs2]. *)
+Definition merge_fields (fs1 fs2 : list (string * ty)) : list (string * ty) :=
+  filter (fun g => negb (existsb (String.eqb (fst g)) (map fst fs2))) fs1 ++ fs2.
+
+(** [(merge e1 e2)], with [e1 : t1] and [e2 : t2]. *)
+Definition merge_type (t1 t2 : ty) : option ty :=
+  match t1, t2 with
+  | TTuple fs1, TTuple fs2 => Some (TTuple (sort_fields (merge_fields fs1 fs2)))
+  | _, _ => None
+  end.
+
+Lemma tuple_type_sorted (fs fs' : list (string * ty)) :
+  tuple_type fs = Some (TTuple fs') -> fields_sorted fs' = true.
+Proof.
+  unfold tuple_type. destruct (duplicates (map fst fs)) eqn:E; [| discriminate].
+  intros [= <-]. apply sort_fields_sorted, duplicates_nil, E.
+Qed.
+
+(** Filtering keeps names distinct. *)
+Lemma nodup_fst_filter (p : string * ty -> bool) (fs : list (string * ty)) :
+  NoDup (map fst fs) -> NoDup (map fst (filter p fs)).
+Proof.
+  induction fs as [| g fs IH]; intros H; [constructor |]. cbn in H |- *.
+  inversion H as [| ? ? Hg Hfs]; subst. destruct (p g); cbn; [| now apply IH].
+  constructor; [| now apply IH]. intros Hin. apply Hg.
+  apply in_map_iff in Hin as (h & <- & Hh). apply filter_In in Hh as [Hh _].
+  now apply in_map.
+Qed.
+
+Lemma merge_type_sorted (fs1 fs2 fs : list (string * ty)) :
+  fields_sorted fs1 = true -> fields_sorted fs2 = true ->
+  merge_type (TTuple fs1) (TTuple fs2) = Some (TTuple fs) -> fields_sorted fs = true.
+Proof.
+  intros H1 H2 [= <-]. apply sort_fields_sorted. unfold merge_fields. rewrite map_app.
+  apply NoDup_app.
+  - apply nodup_fst_filter, fields_sorted_nodup, H1.
+  - apply fields_sorted_nodup, H2.
+  - (* A name kept from [fs1] is not one of [fs2]'s. *)
+    intros x Hx Hx2. apply in_map_iff in Hx as (g & <- & Hg).
+    apply filter_In in Hg as [_ Hg]. apply negb_true_iff in Hg.
+    assert (existsb (String.eqb (fst g)) (map fst fs2) = true)
+      by (apply existsb_exists; exists (fst g); split; [exact Hx2 | apply String.eqb_refl]).
+    congruence.
+Qed.
+
+Section BaseExamples.
+Local Open Scope string_scope.
+
+(** [0x0102] is a [(buff 2)], and [none] an [(optional never)]. *)
+Example literal_type_examples :
+  literal_type example_principal (LBuff [Byte.x01; Byte.x02]) = TBuff (SLit 2)
+  /\ literal_type example_principal LNone = TOptional TNever.
+Proof. split; reflexivity. Qed.
+
+(** [(list 1 2)] is a [(list 2 int)], [(list)] a [(list 0 never)], and
+    [(list 1 u2)] has no lub: a type error. *)
+Example list_type_examples :
+  list_type (fun _ => None) (fun _ _ => false) [TInt; TInt] = Some (TList (SLit 2) TInt)
+  /\ list_type (fun _ => None) (fun _ _ => false) [] = Some (TList (SLit 0) TNever)
+  /\ list_type (fun _ => None) (fun _ _ => false) [TInt; TUInt] = None.
+Proof. vm_compute. split; [| split]; reflexivity. Qed.
+
+(** [{ b: 1, a: u2 }] is [{ a: uint, b: int }]; [{ a: 1, a: 2 }] repeats
+    a name. *)
+Example tuple_type_examples :
+  tuple_type [("b", TInt); ("a", TUInt)] = Some (TTuple [("a", TUInt); ("b", TInt)])
+  /\ tuple_type [("a", TInt); ("a", TInt)] = None.
+Proof. vm_compute. split; reflexivity. Qed.
+
+(** [(merge { a: 1, b: 2 } { b: u3, c: true })] is
+    [{ a: int, b: uint, c: bool }], and [(get b ...)] of it a [uint]. *)
+Example merge_get_examples :
+  merge_type (TTuple [("a", TInt); ("b", TInt)]) (TTuple [("b", TUInt); ("c", TBool)])
+  = Some (TTuple [("a", TInt); ("b", TUInt); ("c", TBool)])
+  /\ get_type "b" (TTuple [("a", TInt); ("b", TUInt); ("c", TBool)]) = Some TUInt.
+Proof. vm_compute. split; reflexivity. Qed.
+
+End BaseExamples.
