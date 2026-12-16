@@ -560,6 +560,45 @@ Section ResolveComplete.
   Qed.
 End ResolveComplete.
 
+(** ** The premises, for primitives
+
+    The premises of resolution hold of every primitive: its signatures
+    are the candidates of a call of it ([prim_cands_ok]), and they are
+    the definitions a function argument naming it gives
+    ([prim_fun_args_ok]), as [int-to-ascii] in
+    [(map int-to-ascii xs)]: those that can be named at the function
+    parameter's number of parameters, some of its signatures (2.6.2).
+    Each is checked over every primitive ([prim_sigs_simple_params],
+    [prim_sigs_no_kind_in_refs], [prim_sigs_no_elem_values]). *)
+
+(** A boolean check over every primitive holds of each of its
+    signatures. *)
+Lemma prim_sigs_check (f : signature -> bool) (p : prim) (s : signature) :
+  forallb (fun p => forallb f (prim_sigs p)) all_prims = true ->
+  In s (prim_sigs p) -> f s = true.
+Proof.
+  intros H Hs. rewrite forallb_forall in H. specialize (H p (all_prims_complete p)).
+  rewrite forallb_forall in H. exact (H s Hs).
+Qed.
+
+Lemma prim_cands_ok (p : prim) : cands_ok (prim_sigs p).
+Proof.
+  intros s Hs. split.
+  - exact (prim_sigs_check simple_params p s prim_sigs_simple_params Hs).
+  - exact (prim_sigs_check no_kind_in_refs p s prim_sigs_no_kind_in_refs Hs).
+Qed.
+
+(** A call whose function arguments each name a primitive, by some of
+    its signatures. *)
+Lemma prim_fun_args_ok (cargs : list call_arg) :
+  (forall gs, In (CallFunction gs) cargs -> exists q, incl gs (prim_sigs q)) ->
+  fun_args_ok cargs.
+Proof.
+  intros H gs g Hgs Hg. destruct (H gs Hgs) as (q & Hq). specialize (Hq g Hg). split.
+  - exact (prim_sigs_check simple_params q g prim_sigs_simple_params Hq).
+  - exact (prim_sigs_check no_elem_values q g prim_sigs_no_elem_values Hq).
+Qed.
+
 Section ResolveExamples.
 Local Open Scope string_scope.
 
