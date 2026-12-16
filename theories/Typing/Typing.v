@@ -357,3 +357,144 @@ Example def_sig_named :
 Proof. discriminate. Qed.
 
 End DefSigExamples.
+
+(** ** The typing context
+
+    An expression is typed in an instance body, with the instance's
+    substitution applied (2.6.2): every type in the context is a type
+    of the instance, not of the generic definition. A bare name denotes
+    one thing at each point, since nothing is shadowed (2.5.2), so the
+    context maps each name in scope to one entry ([entry]):
+    - a value: a [let]- or [match]-bound variable, a value or rest
+      parameter, or a constant (2.5.1);
+    - a data variable, a map, a token or an event, by its declared
+      types: a definition of the contract, or a reference parameter of
+      the instance, which denotes the definition its argument names
+      (2.3.7);
+    - a function, by the signatures of its definitions: a function of
+      the contract, or a function reference parameter of the instance,
+      which denotes the one definition its argument was resolved to
+      (2.6.2).
+    Only values are values: the other entries may be named only in
+    application or reference-argument position (2.5.1). Binding a name
+    that is in scope is a static error ([bind]); a primitive's name is
+    reserved (2.2), so it is never in the context, and a call names a
+    primitive's signatures when it names no function of the context
+    ([call_candidates]).
+
+    A call's type depends on the result of the callee's instance, which
+    is typed from its own body (2.6.4). The definition graph is acyclic
+    (2.4.3), so that is a well-founded recursion over it, and the
+    judgments take the results of instances as a parameter,
+    [inst_result], as instantiation does. *)
+
+(** What a name in scope denotes. *)
+Inductive entry :=
+| EValue (t : ty)
+| EDataVar (t : ty)
+| EMap (k v : ty)
+| EFungibleToken
+| ENonFungibleToken (t : ty)
+| EEvent (t : ty)
+| EFunction (gs : list signature).
+
+(** The names in scope. *)
+Record tctx := { tc_names : string -> option entry }.
+
+(** The type of the value [x] denotes, if it denotes a value. *)
+Definition value_type (ctx : tctx) (x : string) : option ty :=
+  match tc_names ctx x with
+  | Some (EValue t) => Some t
+  | _ => None
+  end.
+
+(** [ctx] with [x] bound to [e], or [None] when [x] is in scope: no
+    shadowing (2.5.2). *)
+Definition bind (ctx : tctx) (x : string) (e : entry) : option tctx :=
+  match tc_names ctx x with
+  | Some _ => None
+  | None => Some {| tc_names := fun y => if String.eqb y x then Some e else tc_names ctx y |}
+  end.
+
+(** Binding fails exactly when the name is in scope. *)
+Lemma bind_none (ctx : tctx) (x : string) (e : entry) :
+  bind ctx x e = None <-> tc_names ctx x <> None.
+Proof.
+  unfold bind. destruct (tc_names ctx x); split; intros H; try discriminate; try reflexivity.
+  now destruct H.
+Qed.
+
+(** A binding adds the name, and changes no other. *)
+Lemma bind_names (ctx ctx' : tctx) (x : string) (e : entry) :
+  bind ctx x e = Some ctx' ->
+  tc_names ctx x = None
+  /\ tc_names ctx' x = Some e /\ forall y, y <> x -> tc_names ctx' y = tc_names ctx y.
+Proof.
+  unfold bind. destruct (tc_names ctx x) as [e' |] eqn:E; [discriminate |].
+  intros [= <-]. cbn. rewrite String.eqb_refl.
+  split; [reflexivity | split; [reflexivity |]].
+  intros y Hy. apply String.eqb_neq in Hy. now rewrite Hy.
+Qed.
+
+(** The primitive named [x], if one is. *)
+Definition prim_named (x : string) : option prim :=
+  find (fun p => String.eqb (prim_name p) x) all_prims.
+
+(** Two members of a list with distinct images are equal when their
+    images are. *)
+Lemma NoDup_map_eq {A B : Type} (f : A -> B) (l : list A) (a b : A) :
+  NoDup (map f l) -> In a l -> In b l -> f a = f b -> a = b.
+Proof.
+  induction l as [| c l IH]; [intros _ [] |]. cbn. intros Hn Ha Hb E.
+  inversion Hn as [| ? ? Hc Hl]; subst.
+  destruct Ha as [<- | Ha], Hb as [<- | Hb]; [reflexivity | | | exact (IH Hl Ha Hb E)];
+    exfalso; apply Hc; [rewrite E | rewrite <- E]; now apply in_map.
+Qed.
+
+Lemma prim_named_spec (x : string) (p : prim) : prim_named x = Some p <-> prim_name p = x.
+Proof.
+  split.
+  - intros H. apply find_some in H as [_ H]. now apply String.eqb_eq.
+  - intros <-. unfold prim_named.
+    destruct (find (fun q => String.eqb (prim_name q) (prim_name p)) all_prims) as [q |] eqn:E.
+    + apply find_some in E as [Hq Eq]. apply String.eqb_eq in Eq. f_equal.
+      exact (NoDup_map_eq prim_name all_prims q p prim_names_distinct Hq
+               (all_prims_complete p) Eq).
+    + pose proof (find_none _ _ E p (all_prims_complete p)) as H. cbn in H.
+      now rewrite String.eqb_refl in H.
+Qed.
+
+(** The candidates of a call of [f] (2.6.2): the definitions of the
+    function [f] names in the context, or the signatures of the
+    primitive named [f]. *)
+Definition call_candidates (ctx : tctx) (f : string) : list signature :=
+  match tc_names ctx f with
+  | Some (EFunction gs) => gs
+  | Some _ => []
+  | None =>
+      match prim_named f with
+      | Some p => prim_sigs p
+      | None => []
+      end
+  end.
+
+Section ContextExamples.
+Local Open Scope string_scope.
+
+(** A context with the parameter [x : int]. *)
+#[local] Definition ctx_x : tctx :=
+  {| tc_names := fun y => if String.eqb y "x" then Some (EValue TInt) else None |}.
+
+(** [(let ((y u1)) ...)] in it binds [y]; [(let ((x u1)) ...)] would
+    shadow [x], a static error (2.5.2). *)
+Example bind_examples :
+  option_map (fun ctx => value_type ctx "y") (bind ctx_x "y" (EValue TUInt))
+  = Some (Some TUInt)
+  /\ bind ctx_x "x" (EValue TUInt) = None.
+Proof. split; reflexivity. Qed.
+
+(** [(map f xs)] names the primitive [map]. *)
+Example call_candidates_map : call_candidates ctx_x "map" = seq_sigs SqMap.
+Proof. vm_compute. reflexivity. Qed.
+
+End ContextExamples.
