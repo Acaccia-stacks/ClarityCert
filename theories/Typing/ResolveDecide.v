@@ -417,6 +417,149 @@ Section ResolveSound.
   Qed.
 End ResolveSound.
 
+(** ** The relation gives one outcome
+
+    Two outcomes of [resolves] for the same call agree ([outcome_agree],
+    [resolves_agree]):
+    - the call resolves to one candidate with one choice of definitions,
+      since each outcome says every pair that admits the call is its
+      own; the rest arguments are the candidate's one split of the call
+      ([split_call_unique]), and the instantiations agree on the
+      candidate's variables, both being least ([least_unique]);
+    - the arity flag of [NoneAdmits] is computed from the candidates;
+    - an outcome that a pair admits the call, or two, excludes one that
+      none does, and two pairs exclude one.
+    The instantiation is determined only on the candidate's variables:
+    a substitution says nothing of the others. With soundness, every
+    outcome the relation gives agrees with the computed one
+    ([resolveb_complete]). This needs only the hypotheses of
+    [least_unique]. *)
+
+(** Two outcomes agree: the same candidate, arguments and rest
+    arguments, with instantiations that agree on the candidate's
+    variables; the same error. *)
+Definition outcome_agree (o1 o2 : outcome) : Prop :=
+  match o1, o2 with
+  | Resolved s1 args1 ra1 sb1, Resolved s2 args2 ra2 sb2 =>
+      s1 = s2 /\ args1 = args2 /\ ra1 = ra2 /\ same_on sb1 sb2 (fixed_vars s1 ++ used_vars s1)
+  | NoneAdmits b1, NoneAdmits b2 => b1 = b2
+  | Ambiguous, Ambiguous => True
+  | _, _ => False
+  end.
+
+(** A candidate splits a call one way. *)
+Lemma split_call_unique (s : signature) (cargs : list call_arg) (spread : option ty)
+    (fixed1 fixed2 : list call_arg) (ra1 ra2 : option rest_args) :
+  split_call s cargs spread fixed1 ra1 -> split_call s cargs spread fixed2 ra2 ->
+  fixed1 = fixed2 /\ ra1 = ra2.
+Proof.
+  intros H1 H2. apply split_callb_spec in H1, H2. rewrite H1 in H2.
+  injection H2 as -> ->. split; reflexivity.
+Qed.
+
+(** The definitions chosen for a call's function arguments meet
+    [fun_args_ok]'s premises. *)
+Lemma chosen_ok (s : signature) (cargs : list call_arg) (spread : option ty)
+    (fixed : list call_arg) (ra : option rest_args) (args : list arg) :
+  fun_args_ok cargs -> split_call s cargs spread fixed ra -> Forall2 choose fixed args ->
+  forall g, In (AFunction g) args -> simple_params g = true /\ no_elem_values g = true.
+Proof.
+  intros Hf Hsplit Hch g Hg. apply split_callb_spec in Hsplit.
+  destruct (chosen_function fixed args g Hch Hg) as (gs & Hgs & Hgin).
+  exact (Hf gs g (split_callb_incl s cargs spread fixed ra Hsplit _ Hgs) Hgin).
+Qed.
+
+Section ResolveUnique.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable inst_result : signature -> subst -> ty -> Prop.
+  Variable inst_resultb : signature -> subst -> option ty.
+
+  (** The hypotheses of [least_unique]: [conforms] is a parameter, which
+      the host provides ([Host.Abi]); [inst_resultb] computes
+      [inst_result], and an instance's result depends only on the
+      definition's variables: properties of result type inference
+      (2.6.4), which typing provides. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+  Hypothesis inst_result_spec : forall g sb rt,
+    inst_result g sb rt <-> inst_resultb g sb = Some rt.
+  Hypothesis inst_result_local : forall g sb1 sb2,
+    same_on sb1 sb2 (fixed_vars g ++ used_vars g) -> inst_resultb g sb1 = inst_resultb g sb2.
+
+  Theorem resolves_agree (cands : list signature) (cargs : list call_arg) (spread : option ty)
+      (o1 o2 : outcome) :
+    cands_ok cands -> fun_args_ok cargs ->
+    resolves defs conforms serialized_size inst_result cands cargs spread o1 ->
+    resolves defs conforms serialized_size inst_result cands cargs spread o2 ->
+    outcome_agree o1 o2.
+  Proof.
+    intros Hc Hf H1 H2.
+    destruct H1 as [s1 a1 r1 sb1 Hs1 Ha1 Hu1 | Hn1 | sA aA rA sbA sB aB rB sbB HsA HaA HsB HaB Hne];
+      destruct H2 as [s2 a2 r2 sb2 Hs2 Ha2 Hu2 | Hn2 | sC aC rC sbC sD aD rD sbD HsC HaC HsD HaD Hne'];
+      cbn [outcome_agree].
+    - (* Both resolve: to the same pair, which splits the call one way,
+         at instantiations that are both least. *)
+      destruct (Hu1 s2 a2 r2 sb2 Hs2 Ha2) as [-> ->].
+      destruct Ha1 as (f1 & Sp1 & Ch1 & L1), Ha2 as (f2 & Sp2 & Ch2 & L2).
+      destruct (split_call_unique s1 cargs spread f1 f2 r1 r2 Sp1 Sp2) as [<- <-].
+      split; [reflexivity | split; [reflexivity | split; [reflexivity |]]].
+      destruct (Hc s1 Hs1) as [Hsimple Hk].
+      apply (least_unique defs conforms serialized_size inst_result inst_resultb conforms_sub_trait
+               inst_result_spec inst_result_local s1 a1 r1 sb1 sb2 Hsimple Hk); [| exact L1 | exact L2].
+      intros g Hg. exact (proj1 (chosen_ok s1 cargs spread f1 r1 a1 Hf Sp1 Ch1 g Hg)).
+    - exact (Hn2 s1 a1 r1 sb1 Hs1 Ha1).
+    - (* Two pairs admit the call, and each is the one it resolves to. *)
+      apply Hne'. destruct (Hu1 _ _ _ _ HsC HaC) as [-> ->].
+      destruct (Hu1 _ _ _ _ HsD HaD) as [-> ->]. reflexivity.
+    - exact (Hn1 s2 a2 r2 sb2 Hs2 Ha2).
+    - reflexivity.
+    - exact (Hn1 sC aC rC sbC HsC HaC).
+    - apply Hne. destruct (Hu2 _ _ _ _ HsA HaA) as [-> ->].
+      destruct (Hu2 _ _ _ _ HsB HaB) as [-> ->]. reflexivity.
+    - exact (Hn2 sA aA rA sbA HsA HaA).
+    - exact I.
+  Qed.
+End ResolveUnique.
+
+Section ResolveComplete.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable inst_result : signature -> subst -> ty -> Prop.
+  Variable inst_resultb : signature -> subst -> option ty.
+
+  (** The hypotheses of [resolveb_sound], for the reasons given there. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+  Hypothesis inst_result_spec : forall g sb rt,
+    inst_result g sb rt <-> inst_resultb g sb = Some rt.
+  Hypothesis inst_result_local : forall g sb1 sb2,
+    same_on sb1 sb2 (fixed_vars g ++ used_vars g) -> inst_resultb g sb1 = inst_resultb g sb2.
+  Hypothesis inst_result_mono : forall g sb1 sb2 r1 r2,
+    vars_below sb1 sb2 (fixed_vars g ++ used_vars g) ->
+    inst_result g sb1 r1 -> inst_result g sb2 r2 -> subwb r1 r2 = true.
+  Hypothesis inst_result_s : forall g sb1 sb2 r2,
+    (forall v, In v (fixed_vars g ++ used_vars g) -> var_below_s sb1 sb2 v) ->
+    inst_result g sb2 r2 -> exists r1, inst_result g sb1 r1 /\ subsb r1 r2 = true.
+
+  (** Every outcome the relation gives agrees with the computed one. *)
+  Corollary resolveb_complete (cands : list signature) (cargs : list call_arg)
+      (spread : option ty) (o : outcome) :
+    cands_ok cands -> fun_args_ok cargs ->
+    resolves defs conforms serialized_size inst_result cands cargs spread o ->
+    outcome_agree o (resolveb defs conforms serialized_size inst_resultb cands cargs spread).
+  Proof.
+    intros Hc Hf H.
+    exact (resolves_agree defs conforms serialized_size inst_result inst_resultb conforms_sub_trait
+             inst_result_spec inst_result_local cands cargs spread _ _ Hc Hf H
+             (resolveb_sound defs conforms serialized_size inst_result inst_resultb conforms_sub_trait
+                inst_result_spec inst_result_local inst_result_mono inst_result_s
+                cands cargs spread Hc Hf)).
+  Qed.
+End ResolveComplete.
+
 Section ResolveExamples.
 Local Open Scope string_scope.
 
