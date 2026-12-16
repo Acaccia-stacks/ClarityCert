@@ -12,8 +12,12 @@ From ClarityCert Require Import
   Common.Base
   Syntax.Principals
   Syntax.Types
+  Typing.Subtyping
   Primitives.Signatures
   Typing.Instantiation
+  Typing.InstantiationDecide
+  Typing.LeastFixpoint
+  Typing.LeastSizes
   Typing.LeastDecide.
 
 (** ** Splitting the call, and choosing the definitions
@@ -238,6 +242,180 @@ Section Resolve.
         if forallb (same_choice s args) rest then Resolved s args ra c else Ambiguous
     end.
 End Resolve.
+
+(** ** The computed outcome is one the relation gives
+
+    [admitting] lists exactly the pairs that admit the call: each pair
+    it lists admits it with the instantiation found ([admitting_sound],
+    by [leastb_sound]), and each pair that admits it is listed, with an
+    instantiation that agrees on the candidate's variables
+    ([admitting_complete], by [leastb_complete]). So the outcome
+    [resolveb] reads off the list is one [resolves] gives
+    ([resolveb_sound]): an empty list means no pair admits the call, and
+    a pair different from the first means two do. Both directions are
+    needed even for soundness: [Resolved] and [NoneAdmits] each say
+    something of every pair, listed or not.
+
+    The premises are those of [leastb]: each candidate's parameters are
+    simple and its references bind no kind variable ([cands_ok]), and so
+    are the parameters of each definition a function argument names,
+    which have no element type values ([fun_args_ok]). *)
+
+(** A candidate's fixed arguments are among the call's. *)
+Lemma split_callb_incl (s : signature) (cargs : list call_arg) (spread : option ty)
+    (fixed : list call_arg) (ra : option rest_args) :
+  split_callb s cargs spread = Some (fixed, ra) -> incl fixed cargs.
+Proof.
+  unfold split_callb. destruct (sg_rest s) as [r |], spread as [t |]; cbv zeta;
+    try (intros H; discriminate H); try (intros [= <- _]; apply incl_refl).
+  destruct (Nat.ltb _ _); [| intros H; discriminate H].
+  destruct (rest_values _); [| intros H; discriminate H].
+  intros [= <- _] c Hc. rewrite <- (firstn_skipn (length (sg_params s)) cargs).
+  apply in_app_iff. now left.
+Qed.
+
+(** A definition chosen for a function argument is one the call gives
+    for it. *)
+Lemma chosen_function (cs : list call_arg) (args : list arg) (g : signature) :
+  Forall2 choose cs args -> In (AFunction g) args ->
+  exists gs, In (CallFunction gs) cs /\ In g gs.
+Proof.
+  induction 1 as [| c a cs args Hc _ IH]; [intros [] |]. intros [-> | Hin].
+  - inversion Hc as [| | | | gs g' Hg]; subst. exists gs. split; [now left | exact Hg].
+  - destruct (IH Hin) as (gs & Hgs & Hg). exists gs. split; [now right | exact Hg].
+Qed.
+
+(** A [false] in [forallb] is some element's. *)
+Lemma forallb_false_In {A : Type} (f : A -> bool) (l : list A) :
+  forallb f l = false -> exists x, In x l /\ f x = false.
+Proof.
+  induction l as [| x l IH]; [discriminate |]. cbn. destruct (f x) eqn:Ex; cbn.
+  - intros H. destruct (IH H) as (y & Hy & Ey). exists y. split; [now right | exact Ey].
+  - intros _. exists x. split; [now left | exact Ex].
+Qed.
+
+(** Each candidate's parameters are simple, and its references bind no
+    kind variable. *)
+Definition cands_ok (cands : list signature) : Prop :=
+  forall s, In s cands -> simple_params s = true /\ no_kind_in_refs s = true.
+
+(** Each definition a function argument names has simple parameters and
+    no element type values. *)
+Definition fun_args_ok (cargs : list call_arg) : Prop :=
+  forall gs g, In (CallFunction gs) cargs -> In g gs ->
+               simple_params g = true /\ no_elem_values g = true.
+
+Section ResolveSound.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable inst_result : signature -> subst -> ty -> Prop.
+  Variable inst_resultb : signature -> subst -> option ty.
+
+  (** The hypotheses of [leastb_sound] and [leastb_complete]: [conforms]
+      is a parameter, which the host provides ([Host.Abi]);
+      [inst_resultb] computes [inst_result], and an instance's result
+      depends only on the definition's variables, grows with its
+      substitution, and exists, [≤s]-below, under a substitution
+      [≤s]-below: properties of result type inference (2.6.4), which
+      typing provides. *)
+  Hypothesis conforms_sub_trait : forall c x y,
+    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
+  Hypothesis inst_result_spec : forall g sb rt,
+    inst_result g sb rt <-> inst_resultb g sb = Some rt.
+  Hypothesis inst_result_local : forall g sb1 sb2,
+    same_on sb1 sb2 (fixed_vars g ++ used_vars g) -> inst_resultb g sb1 = inst_resultb g sb2.
+  Hypothesis inst_result_mono : forall g sb1 sb2 r1 r2,
+    vars_below sb1 sb2 (fixed_vars g ++ used_vars g) ->
+    inst_result g sb1 r1 -> inst_result g sb2 r2 -> subwb r1 r2 = true.
+  Hypothesis inst_result_s : forall g sb1 sb2 r2,
+    (forall v, In v (fixed_vars g ++ used_vars g) -> var_below_s sb1 sb2 v) ->
+    inst_result g sb2 r2 -> exists r1, inst_result g sb1 r1 /\ subsb r1 r2 = true.
+
+  Local Abbreviation admittingb := (admitting defs conforms serialized_size inst_resultb).
+  Local Abbreviation admits_w := (admits_with defs conforms serialized_size inst_result).
+
+  (** A listed pair admits the call, with the instantiation found. *)
+  Lemma admitting_sound (cands : list signature) (cargs : list call_arg) (spread : option ty)
+      (s : signature) (args : list arg) (ra : option rest_args) (c : subst) :
+    cands_ok cands -> fun_args_ok cargs ->
+    In (s, args, ra, c) (admittingb cands cargs spread) ->
+    In s cands /\ admits_w s cargs spread args ra c.
+  Proof.
+    intros Hc Hf Hin. unfold admitting in Hin. apply in_flat_map in Hin as (s0 & Hs0 & Hin).
+    destruct (split_callb s0 cargs spread) as [[fixed ra0] |] eqn:Es; [| contradiction].
+    apply in_flat_map in Hin as (args0 & Hch & Hin).
+    destruct (leastb defs conforms serialized_size inst_resultb s0 args0 ra0) as [c0 |] eqn:El;
+      [| contradiction].
+    destruct Hin as [[= <- <- <- <-] | []].
+    apply choices_spec in Hch. destruct (Hc s0 Hs0) as [Hsimple Hk].
+    split; [exact Hs0 |]. exists fixed. split; [now apply split_callb_spec |].
+    split; [exact Hch |].
+    apply (leastb_sound defs conforms serialized_size inst_result inst_resultb conforms_sub_trait
+             inst_result_spec inst_result_local inst_result_mono s0 args0 ra0 c0 Hsimple Hk);
+      [| exact El].
+    intros g Hg. destruct (chosen_function fixed args0 g Hch Hg) as (gs & Hgs & Hgin).
+    exact (proj1 (Hf gs g (split_callb_incl s0 cargs spread fixed ra0 Es _ Hgs) Hgin)).
+  Qed.
+
+  (** A pair that admits the call is listed, with an instantiation that
+      agrees with the pair's on the candidate's variables. *)
+  Lemma admitting_complete (cands : list signature) (cargs : list call_arg) (spread : option ty)
+      (s : signature) (args : list arg) (ra : option rest_args) (sb : subst) :
+    cands_ok cands -> fun_args_ok cargs ->
+    In s cands -> admits_w s cargs spread args ra sb ->
+    exists c, In (s, args, ra, c) (admittingb cands cargs spread)
+              /\ same_on c sb (fixed_vars s ++ used_vars s).
+  Proof.
+    intros Hc Hf Hs (fixed & Hsplit & Hch & Hl). apply split_callb_spec in Hsplit.
+    destruct (Hc s Hs) as [Hsimple Hk].
+    destruct (leastb_complete defs conforms serialized_size inst_result inst_resultb
+                conforms_sub_trait inst_result_spec inst_result_local inst_result_s
+                s args ra sb Hsimple Hk) as (c & E & Hsame); [| exact Hl |].
+    { intros g Hg. destruct (chosen_function fixed args g Hch Hg) as (gs & Hgs & Hgin).
+      exact (Hf gs g (split_callb_incl s cargs spread fixed ra Hsplit _ Hgs) Hgin). }
+    exists c. split; [| exact Hsame].
+    unfold admitting. apply in_flat_map. exists s. split; [exact Hs |]. rewrite Hsplit.
+    apply in_flat_map. exists args. split; [now apply choices_spec |]. rewrite E. now left.
+  Qed.
+
+  (** The computed outcome is one the relation gives. *)
+  Theorem resolveb_sound (cands : list signature) (cargs : list call_arg) (spread : option ty) :
+    cands_ok cands -> fun_args_ok cargs ->
+    resolves defs conforms serialized_size inst_result cands cargs spread
+      (resolveb defs conforms serialized_size inst_resultb cands cargs spread).
+  Proof.
+    intros Hc Hf. unfold resolveb.
+    destruct (admittingb cands cargs spread) as [| [[[s args] ra] c] rest] eqn:E.
+    - (* No pair is listed, so none admits the call. *)
+      apply R_none. intros s args ra sb Hs Hadm.
+      destruct (admitting_complete cands cargs spread s args ra sb Hc Hf Hs Hadm) as (c & Hin & _).
+      rewrite E in Hin. exact Hin.
+    - destruct (admitting_sound cands cargs spread s args ra c Hc Hf) as [Hs Hadm];
+        [rewrite E; now left |].
+      destruct (forallb (same_choice s args) rest) eqn:Ef.
+      + (* Every listed pair is the first, so every pair that admits the
+           call is. *)
+        apply R_resolved; [exact Hs | exact Hadm |].
+        intros s' args' ra' sb' Hs' Hadm'.
+        destruct (admitting_complete cands cargs spread s' args' ra' sb' Hc Hf Hs' Hadm')
+          as (c' & Hin & _).
+        rewrite E in Hin. destruct Hin as [Heq | Hin].
+        * injection Heq as -> -> _ _. split; reflexivity.
+        * rewrite forallb_forall in Ef. specialize (Ef _ Hin). unfold same_choice in Ef.
+          destruct (signature_eq_dec s s') as [-> |]; [| discriminate Ef].
+          destruct (list_eq_dec arg_eq_dec args args') as [-> |]; [| discriminate Ef].
+          split; reflexivity.
+      + (* A listed pair differs from the first: two admit the call. *)
+        destruct (forallb_false_In _ _ Ef) as ([[[s' args'] ra'] c'] & Hin & Ep).
+        destruct (admitting_sound cands cargs spread s' args' ra' c' Hc Hf) as [Hs' Hadm'];
+          [rewrite E; now right |].
+        apply (R_ambiguous _ _ _ _ _ _ _ s args ra c s' args' ra' c' Hs Hadm Hs' Hadm').
+        intros Heq. injection Heq as <- <-. unfold same_choice in Ep.
+        destruct (signature_eq_dec s s) as [_ | Hne]; [| now apply Hne].
+        destruct (list_eq_dec arg_eq_dec args args) as [_ | Hne]; [discriminate Ep | now apply Hne].
+  Qed.
+End ResolveSound.
 
 Section ResolveExamples.
 Local Open Scope string_scope.
