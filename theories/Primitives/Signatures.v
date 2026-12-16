@@ -238,6 +238,144 @@ Local Open Scope string_scope.
 
 End SignatureExamples.
 
+(** ** Decidable equality
+
+    Overload resolution tells two candidates apart, and two definitions
+    of a function argument (2.6.2), so equality on signatures is
+    decidable. As for [ty], [decide equality] has no induction
+    hypothesis for the field types of a tuple, and here sizes and types
+    are mutually inductive: equality on them is first a pair of boolean
+    functions, [sig_ty_eqb] and [sig_size_eqb], proved correct with
+    [sig_ty_size_ind], and [sig_ty_eq_dec] is built from them. *)
+
+(** Two sizes, and two types, are the same term, compared constructor by
+    constructor; a tuple's fields in order, name and type. *)
+Fixpoint sig_size_eqb (a b : sig_size) : bool :=
+  match a, b with
+  | SzLit n, SzLit m => N.eqb n m
+  | SzVar x, SzVar y => String.eqb x y
+  | SzAdd a1 a2, SzAdd b1 b2 | SzMul a1 a2, SzMul b1 b2 =>
+      sig_size_eqb a1 b1 && sig_size_eqb a2 b2
+  | SzSerialized t, SzSerialized u => sig_ty_eqb t u
+  | SzRestSum, SzRestSum => true
+  | _, _ => false
+  end
+
+with sig_ty_eqb (s t : sig_ty) : bool :=
+  match s, t with
+  | SgInt, SgInt | SgUInt, SgUInt | SgBool, SgBool
+  | SgPrincipal, SgPrincipal | SgNever, SgNever => true
+  | SgBuff n, SgBuff m | SgAscii n, SgAscii m | SgUtf8 n, SgUtf8 m => sig_size_eqb n m
+  | SgList n u, SgList m v => sig_size_eqb n m && sig_ty_eqb u v
+  | SgOptional u, SgOptional v => sig_ty_eqb u v
+  | SgResponse u e, SgResponse v f => sig_ty_eqb u v && sig_ty_eqb e f
+  | SgTuple fs, SgTuple gs =>
+      (fix fields_eqb (fs gs : list (string * sig_ty)) : bool :=
+         match fs, gs with
+         | [], [] => true
+         | (x, u) :: fs', (y, v) :: gs' =>
+             String.eqb x y && sig_ty_eqb u v && fields_eqb fs' gs'
+         | _, _ => false
+         end) fs gs
+  | SgVar x, SgVar y => String.eqb x y
+  | SgSeq x n, SgSeq y m => String.eqb x y && sig_size_eqb n m
+  | SgElem x, SgElem y => String.eqb x y
+  | SgTrait x, SgTrait y => if trait_id_eq_dec x y then true else false
+  | _, _ => false
+  end.
+
+Lemma sig_ty_eqb_true (s t : sig_ty) : sig_ty_eqb s t = true -> s = t.
+Proof.
+  revert s t.
+  apply (sig_ty_size_ind (fun s => forall t, sig_ty_eqb s t = true -> s = t)
+                         (fun a => forall b, sig_size_eqb a b = true -> a = b)).
+  (* The components first, up to the term compared with. *)
+  all: repeat lazymatch goal with
+         | |- forall t : sig_ty, sig_ty_eqb _ t = true -> _ => fail
+         | |- forall b : sig_size, sig_size_eqb _ b = true -> _ => fail
+         | |- _ => intro
+         end.
+  (* Then split it; mismatched constructors give [false = true], and
+     each component is equal, by its test or the induction hypothesis. *)
+  all: intros [] Heq; cbn in Heq; try discriminate Heq;
+    repeat match goal with
+      | H : _ && _ = true |- _ => apply andb_prop in H as [? ?]
+      | H : (if ?d then _ else false) = true |- _ => destruct d; [| discriminate H]
+      | H : String.eqb _ _ = true |- _ => apply String.eqb_eq in H
+      | H : N.eqb _ _ = true |- _ => apply N.eqb_eq in H
+      | IH : forall t, sig_ty_eqb ?u t = true -> ?u = t,
+        H : sig_ty_eqb ?u _ = true |- _ => apply IH in H
+      | IH : forall b, sig_size_eqb ?a b = true -> ?a = b,
+        H : sig_size_eqb ?a _ = true |- _ => apply IH in H
+      end;
+    subst; try reflexivity.
+  (* Tuples are left: walk both field lists together, with the induction
+     hypothesis for each field type from [Forall]. *)
+  match goal with
+  | H : Forall _ ?fs |- SgTuple ?fs = SgTuple ?gs =>
+      revert gs Heq; induction H as [| [x u] fs Hu _ IH]
+  end;
+    intros [| [y v] gs] Heq; cbn in *; try discriminate; [reflexivity |].
+  apply andb_prop in Heq as [Heq Hgs]. apply andb_prop in Heq as [Hx Huv].
+  apply String.eqb_eq in Hx as ->. apply Hu in Huv as ->.
+  specialize (IH gs Hgs). congruence.
+Qed.
+
+Lemma sig_ty_eqb_refl (t : sig_ty) : sig_ty_eqb t t = true.
+Proof.
+  revert t.
+  apply (sig_ty_size_ind (fun t => sig_ty_eqb t t = true) (fun a => sig_size_eqb a a = true));
+    cbv beta; intros; cbn;
+    (* A decision on two equal traits: its [right] case is a
+       contradiction. *)
+    repeat match goal with
+      | |- context [if ?d then _ else false] => destruct d; [| congruence]
+      end;
+    (* Equal names and numerals compare [true]; a component does by
+       induction. *)
+    rewrite ?String.eqb_refl, ?N.eqb_refl;
+    repeat match goal with H : ?b = true |- context [?b] => rewrite H end;
+    try reflexivity.
+  (* Tuples: walk the field list, with the induction hypothesis for each
+     field type from [Forall]. *)
+  match goal with H : Forall _ _ |- _ => induction H as [| [x u] fs Hu _ IH] end;
+    cbn in *; [reflexivity |].
+  now rewrite String.eqb_refl, Hu, IH.
+Qed.
+
+Lemma sig_ty_eqb_eq (s t : sig_ty) : sig_ty_eqb s t = true <-> s = t.
+Proof. split; [apply sig_ty_eqb_true | intros ->; apply sig_ty_eqb_refl]. Qed.
+
+Lemma sig_ty_eq_dec (s t : sig_ty) : {s = t} + {s <> t}.
+Proof.
+  destruct (sig_ty_eqb s t) eqn:E; [left | right].
+  - now apply sig_ty_eqb_eq.
+  - intros H. apply sig_ty_eqb_eq in H. congruence.
+Defined.
+
+Lemma sig_param_eq_dec (p q : sig_param) : {p = q} + {p <> q}.
+Proof.
+  decide equality;
+    solve [apply sig_ty_eq_dec | apply (ref_kind_eq_dec sig_ty_eq_dec) | apply string_dec].
+Defined.
+
+Lemma sig_cond_eq_dec (c d : sig_cond) : {c = d} + {c <> d}.
+Proof. decide equality; solve [apply string_dec | apply N.eq_dec]. Defined.
+
+Lemma signature_eq_dec (s t : signature) : {s = t} + {s <> t}.
+Proof.
+  decide equality;
+    solve [ apply (list_eq_dec sig_param_eq_dec) | apply (list_eq_dec sig_cond_eq_dec)
+          | apply sig_ty_eq_dec | decide equality; apply sig_ty_eq_dec ].
+Defined.
+
+(** [map]'s signature is itself, and not [concat]'s: the decision
+    computes. *)
+Example signature_eq_dec_computes :
+  (if signature_eq_dec ex_map ex_map then 1 else 2) = 1
+  /\ (if signature_eq_dec ex_map ex_concat then 1 else 2) = 2.
+Proof. split; reflexivity. Qed.
+
 (** ** The primitives
 
     The 71 primitives of chapter 3, one inductive per section (3.1 to
