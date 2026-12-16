@@ -371,10 +371,8 @@ End Monotone.
       gives the variable ([value_lower_below]), and the join is least
       under [≤w] ([join_least_w]);
     - a kind variable is the join of its kinds, the same way;
-    - a size variable is at most the candidate's size, the largest of its
-      lower bounds, since the candidate is an instantiation at the
-      smaller arguments ([value_cand_complete]); and each of those lower
-      bounds is at most the larger instantiation's size.
+    - a size variable is the largest of its lower bounds, each at most
+      the larger instantiation's size.
     The arguments are compared position by position: value arguments
     under [≤w] ([args_below]), and the rest arguments or the spread the
     same way ([rest_below]). *)
@@ -518,12 +516,12 @@ Section LeastValueBelow.
 
   Theorem least_value_below (g : signature) (args1 args2 : list arg)
       (ra1 ra2 : option rest_args) (sb1 sb2 : subst) :
-    simple_params g = true -> args_below args1 args2 -> rest_below ra1 ra2 ->
+    args_below args1 args2 -> rest_below ra1 ra2 ->
     least_value defs conforms serialized_size sb1 g args1 ra1 ->
     is_value_instantiation defs conforms serialized_size sb2 g args2 ra2 ->
     vars_below sb1 sb2 (fixed_vars g ++ used_vars g).
   Proof.
-    intros Hsimple Hargs Hra Hl Hinst2.
+    intros Hargs Hra Hl Hinst2.
     pose proof Hl as (Hinst1 & Htypes & Hsizes & Hkinds).
     pose proof Hinst1 as (Has1 & Hp1 & _). pose proof Hinst2 as (Has2 & _).
     rewrite Forall_forall in Has1, Has2.
@@ -608,7 +606,8 @@ End LeastValueBelow.
       ([least_value_below]), and so is its result ([inst_result_mono]),
       which is below [R[σ']] ([fun_lower_below]).
     That [σ] is below every instantiation on the other variables, when
-    it is the least instantiation, is the next section's. *)
+    it is the least instantiation, is proved in [Typing.LeastDecide]
+    ([least_other_below]). *)
 
 (** The types of a function parameter are parameter types. *)
 Lemma function_param_tys (s : signature) (qs : list sig_ty) (r q : sig_ty) :
@@ -801,15 +800,13 @@ Section JointBelow.
   Lemma fun_lower_below (sb sb' : subst) (s : signature) (args : list arg)
       (ra : option rest_args) (g : string -> ty) (z : string -> N) :
     simple_params s = true ->
-    (forall qs r gd, In (PReference (RFunction qs r), AFunction gd) (combine (sg_params s) args) ->
-                     simple_params gd = true) ->
     other_below sb sb' s -> results_below sb sb' s g z ->
     is_instantiation defs conforms serialized_size inst_result sb' s args ra ->
     forall v c, fun_lower defs conforms serialized_size inst_result (with_results sb s g z)
                   s args v c ->
     comp_below sb' v c.
   Proof.
-    intros Hs Hfs Ho Hg ((_ & Hp' & _) & _) v c
+    intros Hs Ho Hg ((_ & Hp' & _) & _) v c
       (qs & r & gd & Hin & qs1 & fixed1 & ra1 & sb1 & rt1 & Hq1 & Hn1 & Hl1 & Hrt1 & Hpos).
     pose proof (in_combine_l _ _ _ _ Hin) as Hparam.
     destruct (Forall2_combine _ _ _ _ _ Hp' Hin) as [Ho' | Ho']; [inversion Ho' |].
@@ -827,7 +824,7 @@ Section JointBelow.
                 (proj1 Hl1) (proj1 Hinst2)) as [Hargs Hra].
     (* Its least instantiation, then its result, below. *)
     pose proof (least_value_below defs conforms serialized_size conforms_sub_trait
-                  gd _ _ ra1 ra2 sb1 sb2 (Hfs qs r gd Hin) Hargs Hra Hl1 (proj1 Hinst2))
+                  gd _ _ ra1 ra2 sb1 sb2 Hargs Hra Hl1 (proj1 Hinst2))
       as Hvb.
     pose proof (inst_result_mono gd sb1 sb2 rt1 rt2 Hvb Hrt1 Hrt2) as Hrt.
     pose proof (subwb_trans rt1 rt2 r2 Hrt (subtype_w _ _ Hsub)) as Hle.
@@ -837,14 +834,12 @@ Section JointBelow.
   Theorem joint_fix_below (sb sb' : subst) (s : signature) (args : list arg)
       (ra : option rest_args) (h : string -> ty) (hz : string -> N) :
     simple_params s = true ->
-    (forall qs r g, In (PReference (RFunction qs r), AFunction g) (combine (sg_params s) args) ->
-                    simple_params g = true) ->
     other_below sb sb' s ->
     is_instantiation defs conforms serialized_size inst_result sb' s args ra ->
     joint_fix defs conforms serialized_size inst_result sb s args ra h hz ->
     results_below sb sb' s h hz.
   Proof.
-    intros Hs Hfs Ho Hinst (g0 & z0 & n & [Hstart Hstartz] & _ & Hchain).
+    intros Hs Ho Hinst (g0 & z0 & n & [Hstart Hstartz] & _ & Hchain).
     pose proof Hinst as ((Has' & _) & _). rewrite Forall_forall in Has'.
     pose proof (value_lower_inst sb' s args ra Hinst) as Hlow.
     (* [σ'] gives every result variable a type, and every size variable
@@ -883,7 +878,7 @@ Section JointBelow.
                       joint_step defs conforms serialized_size inst_result sb s args g z g' z' ->
                       results_below sb sb' s g' z').
     { intros g z g' z' Hg [Hst Hstz].
-      pose proof (fun_lower_below sb sb' s args ra g z Hs Hfs Ho Hg Hinst) as Hfun.
+      pose proof (fun_lower_below sb sb' s args ra g z Hs Ho Hg Hinst) as Hfun.
       destruct Hg as [Hgt Hgz]. split.
       - intros y Hy. destruct (Hst y Hy) as [[Hf Heq] | [Hnf' (l & Hl & Hj)]].
         + left. split; [exact Hf |]. rewrite Heq.
@@ -924,16 +919,14 @@ Section JointBelow.
   Corollary joint_least_below (sb sb' : subst) (s : signature) (args : list arg)
       (ra : option rest_args) (x : string) (t : ty) :
     simple_params s = true ->
-    (forall qs r g, In (PReference (RFunction qs r), AFunction g) (combine (sg_params s) args) ->
-                    simple_params g = true) ->
     other_below sb sb' s ->
     is_instantiation defs conforms serialized_size inst_result sb' s args ra ->
     joint_least defs conforms serialized_size inst_result sb s args ra x t ->
     In x (result_vars s) -> ~ type_fixed s x ->
     exists u', sb_types sb' x = Some u' /\ subwb t u' = true.
   Proof.
-    intros Hs Hfs Ho Hinst (h & hz & Hfix & <-) Hx Hnf.
-    destruct (joint_fix_below sb sb' s args ra h hz Hs Hfs Ho Hinst Hfix) as [Ht _].
+    intros Hs Ho Hinst (h & hz & Hfix & <-) Hx Hnf.
+    destruct (joint_fix_below sb sb' s args ra h hz Hs Ho Hinst Hfix) as [Ht _].
     destruct (Ht x Hx) as [[Hf _] | [_ R]]; [contradiction | exact R].
   Qed.
 End JointBelow.

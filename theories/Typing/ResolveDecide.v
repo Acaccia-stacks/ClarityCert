@@ -17,7 +17,6 @@ From ClarityCert Require Import
   Typing.Instantiation
   Typing.InstantiationDecide
   Typing.LeastFixpoint
-  Typing.LeastSizes
   Typing.LeastDecide.
 
 (** ** Splitting the call, and choosing the definitions
@@ -258,8 +257,8 @@ End Resolve.
 
     The premises are those of [leastb]: each candidate's parameters are
     simple and its references bind no kind variable ([cands_ok]), and so
-    are the parameters of each definition a function argument names,
-    which have no element type values ([fun_args_ok]). *)
+    are the parameters of each definition a function argument names
+    ([fun_args_ok]). *)
 
 (** A candidate's fixed arguments are among the call's. *)
 Lemma split_callb_incl (s : signature) (cargs : list call_arg) (spread : option ty)
@@ -299,11 +298,9 @@ Qed.
 Definition cands_ok (cands : list signature) : Prop :=
   forall s, In s cands -> simple_params s = true /\ no_kind_in_refs s = true.
 
-(** Each definition a function argument names has simple parameters and
-    no element type values. *)
+(** Each definition a function argument names has simple parameters. *)
 Definition fun_args_ok (cargs : list call_arg) : Prop :=
-  forall gs g, In (CallFunction gs) cargs -> In g gs ->
-               simple_params g = true /\ no_elem_values g = true.
+  forall gs g, In (CallFunction gs) cargs -> In g gs -> simple_params g = true.
 
 Section ResolveSound.
   Variable defs : trait_defs.
@@ -347,7 +344,7 @@ Section ResolveSound.
              inst_result_spec inst_result_local s0 args0 ra0 c0 Hsimple Hk);
       [| exact El].
     intros g Hg. destruct (chosen_function fixed args0 g Hch Hg) as (gs & Hgs & Hgin).
-    exact (proj1 (Hf gs g (split_callb_incl s0 cargs spread fixed ra0 Es _ Hgs) Hgin)).
+    exact (Hf gs g (split_callb_incl s0 cargs spread fixed ra0 Es _ Hgs) Hgin).
   Qed.
 
   (** A pair that admits the call is listed, with an instantiation that
@@ -454,7 +451,7 @@ Qed.
 Lemma chosen_ok (s : signature) (cargs : list call_arg) (spread : option ty)
     (fixed : list call_arg) (ra : option rest_args) (args : list arg) :
   fun_args_ok cargs -> split_call s cargs spread fixed ra -> Forall2 choose fixed args ->
-  forall g, In (AFunction g) args -> simple_params g = true /\ no_elem_values g = true.
+  forall g, In (AFunction g) args -> simple_params g = true.
 Proof.
   intros Hf Hsplit Hch g Hg. apply split_callb_spec in Hsplit.
   destruct (chosen_function fixed args g Hch Hg) as (gs & Hgs & Hgin).
@@ -500,7 +497,7 @@ Section ResolveUnique.
       destruct (Hc s1 Hs1) as [Hsimple Hk].
       apply (least_unique defs conforms serialized_size inst_result inst_resultb conforms_sub_trait
                inst_result_spec inst_result_local s1 a1 r1 sb1 sb2 Hsimple Hk); [| exact L1 | exact L2].
-      intros g Hg. exact (proj1 (chosen_ok s1 cargs spread f1 r1 a1 Hf Sp1 Ch1 g Hg)).
+      intros g Hg. exact (chosen_ok s1 cargs spread f1 r1 a1 Hf Sp1 Ch1 g Hg).
     - exact (Hn2 s1 a1 r1 sb1 Hs1 Ha1).
     - (* Two pairs admit the call, and each is the one it resolves to. *)
       apply Hne'. destruct (Hu1 _ _ _ _ HsC HaC) as [-> ->].
@@ -554,7 +551,7 @@ End ResolveComplete.
     [(map int-to-ascii xs)]: those that can be named at the function
     parameter's number of parameters, some of its signatures (2.6.2).
     Each is checked over every primitive ([prim_sigs_simple_params],
-    [prim_sigs_no_kind_in_refs], [prim_sigs_no_elem_values]). *)
+    [prim_sigs_no_kind_in_refs]). *)
 
 (** A boolean check over every primitive holds of each of its
     signatures. *)
@@ -579,9 +576,8 @@ Lemma prim_fun_args_ok (cargs : list call_arg) :
   (forall gs, In (CallFunction gs) cargs -> exists q, incl gs (prim_sigs q)) ->
   fun_args_ok cargs.
 Proof.
-  intros H gs g Hgs Hg. destruct (H gs Hgs) as (q & Hq). specialize (Hq g Hg). split.
-  - exact (prim_sigs_check simple_params q g prim_sigs_simple_params Hq).
-  - exact (prim_sigs_check no_elem_values q g prim_sigs_no_elem_values Hq).
+  intros H gs g Hgs Hg. destruct (H gs Hgs) as (q & Hq). specialize (Hq g Hg).
+  exact (prim_sigs_check simple_params q g prim_sigs_simple_params Hq).
 Qed.
 
 Section ResolveExamples.

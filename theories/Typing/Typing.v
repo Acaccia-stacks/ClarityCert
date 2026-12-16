@@ -19,7 +19,6 @@ From ClarityCert Require Import
   Typing.Instantiation
   Typing.InstantiationDecide
   Typing.LeastFixpoint
-  Typing.LeastSizes
   Typing.ResolveDecide
   Typing.Macros
   Primitives.Signatures.
@@ -44,9 +43,8 @@ From ClarityCert Require Import
     A contract function has no sequence kind variable (3.3) and no size
     arithmetic, so its signature meets the premises of the decision
     procedures ([def_sig_premises]): simple parameters
-    ([simple_params]), no kind variable in a reference
-    ([no_kind_in_refs]), and no element type in a value parameter
-    ([no_elem_values]). *)
+    ([simple_params]) and no kind variable in a reference
+    ([no_kind_in_refs]). *)
 
 (** A size: a numeral or a size variable. *)
 Definition sig_of_size (n : size) : sig_size :=
@@ -151,9 +149,9 @@ Definition def_sig (f : string) (params : list (param_kind ty)) (rest : option t
   end.
 
 (** A signature type a contract function can have: its sizes numerals
-    or variables, no [elem(S)], and no sequence kind variable. *)
+    or variables, and no sequence kind variable. *)
 Definition plain (u : sig_ty) : Prop :=
-  simple_ty u = true /\ elem_free u = true /\ forall x, ~ In (VKind x) (ty_vars u).
+  simple_ty u = true /\ forall x, ~ In (VKind x) (ty_vars u).
 
 Lemma sig_of_size_plain (n : size) :
   simple_size (sig_of_size n) = true /\ forall x, ~ In (VKind x) (size_vars (sig_of_size n)).
@@ -166,24 +164,23 @@ Lemma sig_of_ty_plain (t : ty) (u : sig_ty) : sig_of_ty t = Some u -> plain u.
 Proof.
   revert t u. apply (ty_ind (fun t => forall u, sig_of_ty t = Some u -> plain u)).
   (* No component. *)
-  1-5: intros u [= <-]; split; [reflexivity | split; [reflexivity | intros x []]].
+  1-5: intros u [= <-]; split; [reflexivity | intros x []].
   (* Buffers and strings: as their size. *)
-  1-3: intros n u [= <-]; destruct (sig_of_size_plain n) as [Hs Hk];
-       split; [exact Hs | split; [reflexivity | exact Hk]].
+  1-3: intros n u [= <-]; exact (sig_of_size_plain n).
   - (* Lists: the bound and the element type. *)
     intros n t IH u H. cbn in H. destruct (sig_of_ty t) as [a |] eqn:E; [| discriminate].
-    injection H as <-. destruct (IH a eq_refl) as (Hs & He & Hk).
+    injection H as <-. destruct (IH a eq_refl) as (Hs & Hk).
     destruct (sig_of_size_plain n) as [Hsn Hkn].
-    split; [cbn; now rewrite Hsn, Hs | split; [exact He |]].
+    split; [cbn; now rewrite Hsn, Hs |].
     intros x Hx. rewrite ty_vars_list in Hx. apply in_app_iff in Hx as [Hx | Hx];
       [exact (Hkn x Hx) | exact (Hk x Hx)].
   - intros t IH u H. cbn in H. destruct (sig_of_ty t) as [a |] eqn:E; [| discriminate].
     injection H as <-. exact (IH a eq_refl).
   - intros t e IHt IHe u H. cbn in H.
     destruct (sig_of_ty t) as [a |] eqn:Et, (sig_of_ty e) as [b |] eqn:Ee; try discriminate.
-    injection H as <-. destruct (IHt a eq_refl) as (Hs1 & He1 & Hk1).
-    destruct (IHe b eq_refl) as (Hs2 & He2 & Hk2).
-    split; [cbn; now rewrite Hs1, Hs2 | split; [cbn; now rewrite He1, He2 |]].
+    injection H as <-. destruct (IHt a eq_refl) as (Hs1 & Hk1).
+    destruct (IHe b eq_refl) as (Hs2 & Hk2).
+    split; [cbn; now rewrite Hs1, Hs2 |].
     intros x Hx. rewrite ty_vars_response in Hx. apply in_app_iff in Hx as [Hx | Hx];
       [exact (Hk1 x Hx) | exact (Hk2 x Hx)].
   - (* Tuples: field by field, with the induction hypothesis for each
@@ -198,9 +195,9 @@ Proof.
                      | _, _ => None
                      end
                  end) fields) as [fs |] eqn:E; [| discriminate].
-    injection H as <-. unfold plain. rewrite simple_ty_tuple, elem_free_tuple, ty_vars_tuple.
+    injection H as <-. unfold plain. rewrite simple_ty_tuple, ty_vars_tuple.
     revert fs E. induction IH as [| [x t] fields Ht _ IHf]; intros fs E.
-    + injection E as <-. split; [reflexivity | split; [reflexivity | intros y []]].
+    + injection E as <-. split; [reflexivity | intros y []].
     + cbn [snd] in Ht. destruct (sig_of_ty t) as [a |] eqn:Et; [| discriminate].
       destruct ((fix go (fs : list (string * ty)) : option (list (string * sig_ty)) :=
                    match fs with
@@ -211,14 +208,14 @@ Proof.
                        | _, _ => None
                        end
                    end) fields) as [l |] eqn:El; [| discriminate].
-      injection E as <-. destruct (Ht a eq_refl) as (Hs & He & Hk).
-      destruct (IHf l eq_refl) as (Hsl & Hel & Hkl).
-      split; [cbn; now rewrite Hs, Hsl | split; [cbn; now rewrite He, Hel |]].
+      injection E as <-. destruct (Ht a eq_refl) as (Hs & Hk).
+      destruct (IHf l eq_refl) as (Hsl & Hkl).
+      split; [cbn; now rewrite Hs, Hsl |].
       intros y Hy. cbn [fields_vars] in Hy. apply in_app_iff in Hy as [Hy | Hy];
         [exact (Hk y Hy) | exact (Hkl y Hy)].
-  - intros x u [= <-]. split; [reflexivity | split; [reflexivity | intros y []]].
+  - intros x u [= <-]. split; [reflexivity | intros y []].
   - intros c u H. discriminate H.
-  - intros x u [= <-]. split; [reflexivity | split; [reflexivity |]].
+  - intros x u [= <-]. split; [reflexivity |].
     intros y [H | []]. discriminate H.
 Qed.
 
@@ -250,7 +247,7 @@ Qed.
 Theorem def_sig_premises (f : string) (params : list (param_kind ty)) (rest : option ty)
     (s : signature) :
   def_sig f params rest = Some s ->
-  simple_params s = true /\ no_kind_in_refs s = true /\ no_elem_values s = true.
+  simple_params s = true /\ no_kind_in_refs s = true.
 Proof.
   unfold def_sig. intros H.
   destruct (all_some sig_of_param params) as [ps |] eqn:Ep; [| discriminate].
@@ -284,7 +281,7 @@ Proof.
       + destruct Hu as [<- | []]. exact Hu'.
       + exact (Hr' u Hu).
     - destruct r as [t |]; [| destruct Hu]. destruct Hu as [<- | []]. now apply Hr. }
-  split; [| split].
+  split.
   - unfold simple_params. apply forallb_forall. intros u Hu. exact (proj1 (Hp u Hu)).
   - (* A kind variable would be in the type of a reference. *)
     unfold no_kind_in_refs. apply forallb_forall. intros v Hv.
@@ -294,23 +291,15 @@ Proof.
       destruct (Hq q Hqin) as [(u & -> & _) | (r' & -> & Hr')];
       try (cbn in Hv; contradiction).
     + destruct r' as [t | k w | | t | t | qs res]; cbn in Hv; try contradiction.
-      * exact (proj2 (proj2 (Hr' t (or_introl eq_refl))) x Hv).
+      * exact (proj2 (Hr' t (or_introl eq_refl)) x Hv).
       * apply in_app_iff in Hv as [Hv | Hv].
-        -- exact (proj2 (proj2 (Hr' k (or_introl eq_refl))) x Hv).
-        -- exact (proj2 (proj2 (Hr' w (or_intror (or_introl eq_refl)))) x Hv).
-      * exact (proj2 (proj2 (Hr' t (or_introl eq_refl))) x Hv).
+        -- exact (proj2 (Hr' k (or_introl eq_refl)) x Hv).
+        -- exact (proj2 (Hr' w (or_intror (or_introl eq_refl))) x Hv).
+      * exact (proj2 (Hr' t (or_introl eq_refl)) x Hv).
     + destruct r' as [| | | | | qs res]; cbn in Hv; try contradiction.
       assert (Hres : In res (ref_kind_tys (RFunction qs res)))
         by (cbn; apply in_app_iff; right; now left).
-      exact (proj2 (proj2 (Hr' res Hres)) x Hv).
-  - (* A value parameter's type is plain. *)
-    unfold no_elem_values. apply forallb_forall. intros u Hu.
-    unfold value_tys in Hu. cbn [sg_params sg_rest] in Hu. apply in_app_iff in Hu as [Hu | Hu].
-    + apply in_flat_map in Hu as (q & Hqin & Hu).
-      destruct (Hq q Hqin) as [(u' & -> & Hu') | (r' & -> & _)]; cbn in Hu; [| contradiction].
-      destruct Hu as [<- | []]. exact (proj1 (proj2 Hu')).
-    + destruct r as [t |]; [| destruct Hu]. destruct Hu as [<- | []].
-      exact (proj1 (proj2 (Hr t eq_refl))).
+      exact (proj2 (Hr' res Hres) x Hv).
 Qed.
 
 (** The candidates of a call of a contract function are its
@@ -320,7 +309,7 @@ Lemma def_cands_ok (cands : list signature) :
   cands_ok cands.
 Proof.
   intros H s Hs. destruct (H s Hs) as (f & params & rest & E).
-  destruct (def_sig_premises f params rest s E) as (Hsimple & Hk & _). split; assumption.
+  exact (def_sig_premises f params rest s E).
 Qed.
 
 (** A function argument names a primitive, by some of its signatures, or
@@ -336,7 +325,7 @@ Proof.
   - refine (prim_fun_args_ok [CallFunction gs] _ gs g (or_introl eq_refl) Hg).
     intros gs' [[= <-] | []]. exact Hp.
   - destruct (Hd g Hg) as (f & params & rest & E).
-    destruct (def_sig_premises f params rest g E) as (Hsimple & _ & He). split; assumption.
+    exact (proj1 (def_sig_premises f params rest g E)).
 Qed.
 
 Section DefSigExamples.
