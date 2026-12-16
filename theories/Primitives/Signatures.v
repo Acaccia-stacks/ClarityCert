@@ -185,14 +185,33 @@ Inductive sig_cond :=
 | CStorable (t : string)
 | CSizeAtMost (n : string) (bound : N).
 
+(** Where a signature's result comes from:
+    - a primitive's result type is stated, in chapter 3 ([RStated]);
+    - a contract function's is inferred from the body of each instance
+      (2.6.4): the instance is typed with the substitution applied, so
+      the function has no result type of its own, only results, one per
+      instance ([RInferred]). It names the function, and with the
+      parameters, the definition: definitions of one name are told
+      apart by their parameters, which do not overlap (2.6.2). *)
+Inductive sig_result :=
+| RStated (t : sig_ty)
+| RInferred (f : string).
+
 (** A signature: fixed parameters, an optional rest parameter (written
-    [T...], 2.6.5), the result type, and the conditions. *)
+    [T...], 2.6.5), the result, and the conditions. *)
 Record signature := {
   sg_params : list sig_param;
   sg_rest : option sig_ty;
-  sg_result : sig_ty;
+  sg_result : sig_result;
   sg_conds : list sig_cond;
 }.
+
+(** The result type a signature states, if it states one. *)
+Definition stated_result (s : signature) : option sig_ty :=
+  match sg_result s with
+  | RStated t => Some t
+  | RInferred _ => None
+  end.
 
 (** Rows of chapter 3, written in this language:
     - [+] at [int], [(int int...) -> int] (3.1);
@@ -208,33 +227,33 @@ Local Open Scope string_scope.
 
 #[local] Definition ex_add_int : signature :=
   {| sg_params := [PValue SgInt]; sg_rest := Some SgInt;
-     sg_result := SgInt; sg_conds := [] |}.
+     sg_result := RStated SgInt; sg_conds := [] |}.
 
 #[local] Definition ex_concat : signature :=
   {| sg_params := [PValue (SgSeq "S" (SzVar "N"))];
      sg_rest := Some (SgSeq "S" (SzVar "M"));
-     sg_result := SgSeq "S" (SzAdd (SzVar "N") SzRestSum);
+     sg_result := RStated (SgSeq "S" (SzAdd (SzVar "N") SzRestSum));
      sg_conds := [] |}.
 
 #[local] Definition ex_map : signature :=
   {| sg_params := [PReference (RFunction [SgElem "S"] (SgVar "U"));
                    PValue (SgSeq "S" (SzVar "N"))];
      sg_rest := None;
-     sg_result := SgList (SzVar "N") (SgVar "U");
+     sg_result := RStated (SgList (SzVar "N") (SgVar "U"));
      sg_conds := [] |}.
 
 #[local] Definition ex_uint_to_buff_be : signature :=
   {| sg_params := [PValue SgUInt; PSize "W"]; sg_rest := None;
-     sg_result := SgBuff (SzVar "W"); sg_conds := [CSizeAtMost "W" 16] |}.
+     sg_result := RStated (SgBuff (SzVar "W")); sg_conds := [CSizeAtMost "W" 16] |}.
 
 #[local] Definition ex_to_consensus_buff : signature :=
   {| sg_params := [PValue (SgVar "T")]; sg_rest := None;
-     sg_result := SgBuff (SzSerialized (SgVar "T"));
+     sg_result := RStated (SgBuff (SzSerialized (SgVar "T")));
      sg_conds := [CStorable "T"] |}.
 
 #[local] Definition ex_emit : signature :=
   {| sg_params := [PReference (REvent (SgVar "T")); PValue (SgVar "T")];
-     sg_rest := None; sg_result := SgBool; sg_conds := [] |}.
+     sg_rest := None; sg_result := RStated SgBool; sg_conds := [] |}.
 
 End SignatureExamples.
 
@@ -362,11 +381,14 @@ Defined.
 Lemma sig_cond_eq_dec (c d : sig_cond) : {c = d} + {c <> d}.
 Proof. decide equality; solve [apply string_dec | apply N.eq_dec]. Defined.
 
+Lemma sig_result_eq_dec (r q : sig_result) : {r = q} + {r <> q}.
+Proof. decide equality; solve [apply sig_ty_eq_dec | apply string_dec]. Defined.
+
 Lemma signature_eq_dec (s t : signature) : {s = t} + {s <> t}.
 Proof.
   decide equality;
     solve [ apply (list_eq_dec sig_param_eq_dec) | apply (list_eq_dec sig_cond_eq_dec)
-          | apply sig_ty_eq_dec | decide equality; apply sig_ty_eq_dec ].
+          | apply sig_result_eq_dec | decide equality; apply sig_ty_eq_dec ].
 Defined.
 
 (** [map]'s signature is itself, and not [concat]'s: the decision
@@ -642,11 +664,11 @@ Proof. apply distinctb_NoDup. vm_compute. reflexivity. Qed.
 
 Definition fixed_sig (params : list sig_ty) (result : sig_ty) : signature :=
   {| sg_params := map PValue params; sg_rest := None;
-     sg_result := result; sg_conds := [] |}.
+     sg_result := RStated result; sg_conds := [] |}.
 
 Definition rest_sig (params : list sig_ty) (rest result : sig_ty) : signature :=
   {| sg_params := map PValue params; sg_rest := Some rest;
-     sg_result := result; sg_conds := [] |}.
+     sg_result := RStated result; sg_conds := [] |}.
 
 Definition family (f : sig_ty -> signature) (ts : list sig_ty) : list signature :=
   map f ts.
@@ -682,9 +704,9 @@ Definition arith_sigs (p : arith_prim) : list signature :=
 Example arith_sigs_examples :
   arith_sigs ArAdd =
     [ {| sg_params := [PValue SgInt]; sg_rest := Some SgInt;
-         sg_result := SgInt; sg_conds := [] |};
+         sg_result := RStated SgInt; sg_conds := [] |};
       {| sg_params := [PValue SgUInt]; sg_rest := Some SgUInt;
-         sg_result := SgUInt; sg_conds := [] |} ]
+         sg_result := RStated SgUInt; sg_conds := [] |} ]
   /\ In (fixed_sig [SgInt; SgUInt] SgInt) (arith_sigs ArBitShiftRight)
   /\ arith_sigs ArToInt = [fixed_sig [SgUInt] SgInt].
 Proof. repeat split; simpl; auto. Qed.
@@ -763,28 +785,28 @@ Definition seq_sigs (p : seq_prim) : list signature :=
   (* [(S[N] size) -> (optional S[M])] *)
   | SqAsMaxLen =>
       [{| sg_params := [PValue (seq (SzVar "N")); PSize "M"]; sg_rest := None;
-          sg_result := SgOptional (seq (SzVar "M")); sg_conds := [] |}]
+          sg_result := RStated (SgOptional (seq (SzVar "M"))); sg_conds := [] |}]
   (* [((function (elem(S)) U) S[N]) -> (list N U)] *)
   | SqMap =>
       [{| sg_params := [PReference (RFunction [elem] (SgVar "U"));
                         PValue (seq (SzVar "N"))];
-          sg_rest := None; sg_result := SgList (SzVar "N") (SgVar "U");
+          sg_rest := None; sg_result := RStated (SgList (SzVar "N") (SgVar "U"));
           sg_conds := [] |}]
   (* [((function (elem(S)) bool) S[N]) -> S[N]] *)
   | SqFilter =>
       [{| sg_params := [PReference (RFunction [elem] SgBool);
                         PValue (seq (SzVar "N"))];
-          sg_rest := None; sg_result := seq (SzVar "N"); sg_conds := [] |}]
+          sg_rest := None; sg_result := RStated (seq (SzVar "N")); sg_conds := [] |}]
   (* [((function (A elem(S)) A) A S[N]) -> A] *)
   | SqFoldLeft =>
       [{| sg_params := [PReference (RFunction [SgVar "A"; elem] (SgVar "A"));
                         PValue (SgVar "A"); PValue (seq (SzVar "N"))];
-          sg_rest := None; sg_result := SgVar "A"; sg_conds := [] |}]
+          sg_rest := None; sg_result := RStated (SgVar "A"); sg_conds := [] |}]
   (* [((function (elem(S) A) A) S[N] A) -> A] *)
   | SqFoldRight =>
       [{| sg_params := [PReference (RFunction [elem; SgVar "A"] (SgVar "A"));
                         PValue (seq (SzVar "N")); PValue (SgVar "A")];
-          sg_rest := None; sg_result := SgVar "A"; sg_conds := [] |}]
+          sg_rest := None; sg_result := RStated (SgVar "A"); sg_conds := [] |}]
   end.
 
 End SeqSigs.
@@ -817,7 +839,7 @@ Local Open Scope string_scope.
     [W] at most 16. *)
 Definition to_buff_sig (i : sig_ty) : signature :=
   {| sg_params := [PValue i; PSize "W"]; sg_rest := None;
-     sg_result := SgBuff (SzVar "W"); sg_conds := [CSizeAtMost "W" 16] |}.
+     sg_result := RStated (SgBuff (SzVar "W")); sg_conds := [CSizeAtMost "W" 16] |}.
 
 Definition bitcoin_tx_output : sig_ty :=
   SgTuple [("amount", SgUInt); ("script", SgBuff (SzLit 1024));
@@ -833,12 +855,12 @@ Definition conv_sigs (p : conv_prim) : list signature :=
   (* [(T) -> (buff serialized-size(T))], [T] storable *)
   | CvToConsensusBuff =>
       [{| sg_params := [PValue (SgVar "T")]; sg_rest := None;
-          sg_result := SgBuff (SzSerialized (SgVar "T"));
+          sg_result := RStated (SgBuff (SzSerialized (SgVar "T")));
           sg_conds := [CStorable "T"] |}]
   (* [(type (buff N)) -> (optional T)], [T] storable *)
   | CvFromConsensusBuff =>
       [{| sg_params := [PType "T"; PValue (SgBuff (SzVar "N"))]; sg_rest := None;
-          sg_result := SgOptional (SgVar "T"); sg_conds := [CStorable "T"] |}]
+          sg_result := RStated (SgOptional (SgVar "T")); sg_conds := [CStorable "T"] |}]
   (* [((buff N) uint) -> (response { amount: uint, script: (buff 1024),
      txid: (buff 32) } uint)] *)
   | CvGetBitcoinTxOutput =>
@@ -915,9 +937,10 @@ End CryptoSigs.
 (** The digest lengths: 20 for [ripemd160], 32 for [sha256],
     [sha512/256] and [keccak256], 64 for [sha512]. *)
 Example crypto_sigs_examples :
-  map (fun p => map sg_result (crypto_sigs p))
+  map (fun p => map stated_result (crypto_sigs p))
       [CrRipemd160; CrSha256; CrSha512; CrSha512_256; CrKeccak256]
-  = [[buff 20]; [buff 32]; [buff 64]; [buff 32]; [buff 32]].
+  = [[Some (buff 20)]; [Some (buff 32)]; [Some (buff 64)]; [Some (buff 32)];
+     [Some (buff 32)]].
 Proof. reflexivity. Qed.
 
 (** ** 3.7 Contract storage
@@ -935,7 +958,7 @@ Local Open Scope string_scope.
 Definition ref_sig (r : ref_kind sig_ty) (params : list sig_ty) (result : sig_ty)
     : signature :=
   {| sg_params := PReference r :: map PValue params; sg_rest := None;
-     sg_result := result; sg_conds := [] |}.
+     sg_result := RStated result; sg_conds := [] |}.
 
 Definition var_ref : ref_kind sig_ty := RVar (SgVar "T").
 Definition map_ref : ref_kind sig_ty := RMap (SgVar "K") (SgVar "V").
@@ -1163,7 +1186,13 @@ Definition param_tys (s : signature) : list sig_ty :=
                      end) (sg_params s)
   ++ match sg_rest s with Some t => [t] | None => [] end.
 
-Definition sig_tys (s : signature) : list sig_ty := sg_result s :: param_tys s.
+(** The types a signature states: its result type, if stated, and its
+    parameter types. *)
+Definition sig_tys (s : signature) : list sig_ty :=
+  match stated_result s with
+  | Some t => t :: param_tys s
+  | None => param_tys s
+  end.
 
 (** *** Sorted tuples *)
 
@@ -1252,8 +1281,16 @@ Definition fixed_vars (s : signature) : list sig_var :=
                         | _ => []
                         end) (sg_params s).
 
+(** The variables of the result type a signature states, if it states
+    one. *)
+Definition stated_vars (s : signature) : list sig_var :=
+  match stated_result s with
+  | Some t => ty_vars t
+  | None => []
+  end.
+
 Definition used_vars (s : signature) : list sig_var :=
-  ty_vars (sg_result s)
+  stated_vars s
   ++ flat_map (fun c => match c with
                         | CStorable t => [VType t]
                         | CSizeAtMost n _ => [VSize n]

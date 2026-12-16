@@ -608,7 +608,7 @@ Local Open Scope string_scope.
 
 (** A primitive's result: its result type under the substitution. *)
 #[local] Definition prim_resultb (g : signature) (sb : subst) : option ty :=
-  apply_ty no_size sb None (sg_result g).
+  match stated_result g with Some t => apply_ty no_size sb None t | None => None end.
 
 (** A function [f] defined at [int] and at [uint], each returning its
     argument's type. *)

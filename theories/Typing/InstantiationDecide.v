@@ -1994,12 +1994,12 @@ Local Open Scope string_scope.
 
 (** A primitive's result: its result type under the substitution. *)
 #[local] Definition prim_resultb (g : signature) (sb : subst) : option ty :=
-  apply_ty no_size sb None (sg_result g).
+  match stated_result g with Some t => apply_ty no_size sb None t | None => None end.
 
 #[local] Definition map_sig : signature :=
   {| sg_params := [PReference (RFunction [SgElem "S"] (SgVar "U"));
                    PValue (SgSeq "S" (SzVar "N"))];
-     sg_rest := None; sg_result := SgList (SzVar "N") (SgVar "U"); sg_conds := [] |}.
+     sg_rest := None; sg_result := RStated (SgList (SzVar "N") (SgVar "U")); sg_conds := [] |}.
 
 #[local] Definition to_int_sig : signature := fixed_sig [SgUInt] SgInt.
 

@@ -1276,7 +1276,7 @@ Proof. reflexivity. Qed.
 
 #[local] Definition note_sig : signature :=
   {| sg_params := [PReference (REvent (SgVar "X"))]; sg_rest := None;
-     sg_result := SgBool; sg_conds := [] |}.
+     sg_result := RStated SgBool; sg_conds := [] |}.
 
 (** [(note logged)] with [(define-private (note (e (event X))) true)]
     and [(define-event logged (buff 8))]: [X] occurs only in the event
@@ -1300,12 +1300,12 @@ Proof. vm_compute. split; reflexivity. Qed.
 
 (** A primitive's result: its result type under the substitution. *)
 #[local] Definition prim_resultb (g : signature) (sb : subst) : option ty :=
-  apply_ty no_size sb None (sg_result g).
+  match stated_result g with Some t => apply_ty no_size sb None t | None => None end.
 
 #[local] Definition map_sig : signature :=
   {| sg_params := [PReference (RFunction [SgElem "S"] (SgVar "U"));
                    PValue (SgSeq "S" (SzVar "N"))];
-     sg_rest := None; sg_result := SgList (SzVar "N") (SgVar "U"); sg_conds := [] |}.
+     sg_rest := None; sg_result := RStated (SgList (SzVar "N") (SgVar "U")); sg_conds := [] |}.
 
 (** [(map to-int xs)] with [xs : (list 3 uint)], [S := (list _ uint)]:
     [to-int] named at [(uint)] returns [int], a lower bound for [U]. *)
@@ -1320,7 +1320,7 @@ Proof. vm_compute. reflexivity. Qed.
 #[local] Definition fold_left_sig : signature :=
   {| sg_params := [PReference (RFunction [SgVar "A"; SgElem "S"] (SgVar "A"));
                    PValue (SgVar "A"); PValue (SgSeq "S" (SzVar "N"))];
-     sg_rest := None; sg_result := SgVar "A"; sg_conds := [] |}.
+     sg_rest := None; sg_result := RStated (SgVar "A"); sg_conds := [] |}.
 
 (** The signature is that of chapter 3. *)
 Example joint_sigs : seq_sigs SqFoldLeft = [fold_left_sig].
@@ -1772,13 +1772,16 @@ Local Open Scope string_scope.
 Example lower_sizes_inst_example :
   let s := {| sg_params := [PReference (RFunction [SgBuff (SzVar "N")] SgBool);
                             PValue (SgBuff (SzVar "N"))];
-              sg_rest := None; sg_result := SgBool; sg_conds := [] |} in
+              sg_rest := None; sg_result := RStated SgBool; sg_conds := [] |} in
   let f := fixed_sig [SgBuff (SzLit 8)] SgBool in
   let sb := {| sb_types := fun _ => None;
                sb_sizes := fun n => if String.eqb n "N" then Some 5%N else None;
                sb_kinds := fun _ => None |} in
   let check sb := check_inst (fun _ => None) (fun _ _ => false) (fun _ => 0%N)
-                    (fun g sb => apply_ty (fun _ => 0%N) sb None (sg_result g))
+                    (fun g sb => match stated_result g with
+                                 | Some t => apply_ty (fun _ => 0%N) sb None t
+                                 | None => None
+                                 end)
                     sb s [AFunction f; AValue (TBuff (SLit 2))] None in
   check sb = true
   /\ check (lower_sizes sb (String.eqb "N") (fun _ => 2%N)) = true
@@ -2513,7 +2516,7 @@ Proof. vm_compute. reflexivity. Qed.
 Example leastb_apply_buf :
   let s := {| sg_params := [PReference (RFunction [SgBuff (SzVar "N")] SgBool);
                             PValue (SgBuff (SzVar "N"))];
-              sg_rest := None; sg_result := SgBool; sg_conds := [] |} in
+              sg_rest := None; sg_result := RStated SgBool; sg_conds := [] |} in
   option_map (fun sb => sb_sizes sb "N")
     (leastb no_defs none_conform no_size prim_resultb s
        [AFunction (fixed_sig [SgBuff (SzLit 8)] SgBool); AValue (TBuff (SLit 2))] None)
@@ -2526,7 +2529,7 @@ Proof. vm_compute. reflexivity. Qed.
     type argument, so the fixpoint is reached at once, and [T := int]. *)
 Example leastb_all_fixed :
   let s := {| sg_params := [PType "T"; PReference (RFunction [SgVar "T"] (SgVar "T"))];
-              sg_rest := None; sg_result := SgVar "T"; sg_conds := [] |} in
+              sg_rest := None; sg_result := RStated (SgVar "T"); sg_conds := [] |} in
   option_map (fun sb => sb_types sb "T")
     (leastb no_defs none_conform no_size prim_resultb s
        [AType TInt; AFunction (fixed_sig [SgInt] SgInt)] None)

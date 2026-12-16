@@ -175,9 +175,9 @@ Local Open Scope string_scope.
     [S[N + M1 + ... + Mk]] becomes [(buff 7)], with [2 + (2 + 3)], the
     rest arguments' bounds summed exactly. *)
 Example apply_concat_result :
-  map (fun s => apply_ty no_size concat_sigma (Some 5%N) (sg_result s))
+  map (fun s => option_map (apply_ty no_size concat_sigma (Some 5%N)) (stated_result s))
       (seq_sigs SqConcat)
-  = [Some (TBuff (SLit 7))].
+  = [Some (Some (TBuff (SLit 7)))].
 Proof. vm_compute. reflexivity. Qed.
 
 (** [(concat 0x0102 0x0304 0x050607)], the rest parameter:
@@ -190,8 +190,8 @@ Proof. vm_compute. reflexivity. Qed.
 
 (** [(map f xs)], the result: [(list N U)] becomes [(list 4 bool)]. *)
 Example apply_map_result :
-  map (fun s => apply_ty no_size map_sigma None (sg_result s)) (seq_sigs SqMap)
-  = [Some (TList (SLit 4) TBool)].
+  map (fun s => option_map (apply_ty no_size map_sigma None) (stated_result s)) (seq_sigs SqMap)
+  = [Some (Some (TList (SLit 4) TBool))].
 Proof. vm_compute. reflexivity. Qed.
 
 (** [(map f xs)], the function parameter: [(function (elem(S)) U)]
@@ -665,14 +665,17 @@ Local Open Scope string_scope.
 
 (** A primitive's result under a substitution, for the examples. *)
 #[local] Definition prim_result (g : signature) (sb : subst) (r : ty) : Prop :=
-  apply_ty no_size sb None (sg_result g) = Some r.
+  match stated_result g with
+  | Some t => apply_ty no_size sb None t = Some r
+  | None => False
+  end.
 
 (** [(define-private (note (e (event X))) true)], called as [(note logged)]
     with [(define-event logged (buff 8))]: [X] occurs only in the event
     reference, so it takes the declared type, [X := (buff 8)]. *)
 #[local] Definition note_sig : signature :=
   {| sg_params := [PReference (REvent (SgVar "X"))]; sg_rest := None;
-     sg_result := SgBool; sg_conds := [] |}.
+     sg_result := RStated SgBool; sg_conds := [] |}.
 
 #[local] Definition with_x (u : ty) : subst :=
   {| sb_types := fun x => if String.eqb x "X" then Some u else None;
@@ -709,7 +712,7 @@ Qed.
 #[local] Definition map_sig : signature :=
   {| sg_params := [PReference (RFunction [SgElem "S"] (SgVar "U"));
                    PValue (SgSeq "S" (SzVar "N"))];
-     sg_rest := None; sg_result := SgList (SzVar "N") (SgVar "U"); sg_conds := [] |}.
+     sg_rest := None; sg_result := RStated (SgList (SzVar "N") (SgVar "U")); sg_conds := [] |}.
 
 #[local] Definition to_int_sig : signature := fixed_sig [SgUInt] SgInt.
 
@@ -1277,7 +1280,7 @@ Local Open Scope string_scope.
 #[local] Definition fold_left_sig : signature :=
   {| sg_params := [PReference (RFunction [SgVar "A"; SgElem "S"] (SgVar "A"));
                    PValue (SgVar "A"); PValue (SgSeq "S" (SzVar "N"))];
-     sg_rest := None; sg_result := SgVar "A"; sg_conds := [] |}.
+     sg_rest := None; sg_result := RStated (SgVar "A"); sg_conds := [] |}.
 
 (** [+] at [int], [(int int...) -> int]. *)
 #[local] Definition add_int_sig : signature := rest_sig [SgInt] SgInt SgInt.
@@ -1360,7 +1363,7 @@ Qed.
     its result. *)
 #[local] Definition on_none_sig : signature :=
   {| sg_params := [PReference (RFunction [SgOptional (SgVar "T")] (SgOptional (SgVar "T")))];
-     sg_rest := None; sg_result := SgOptional (SgVar "T"); sg_conds := [] |}.
+     sg_rest := None; sg_result := RStated (SgOptional (SgVar "T")); sg_conds := [] |}.
 
 (** [(define-private (keep (x (optional U))) x)]. *)
 #[local] Definition keep_sig : signature :=
