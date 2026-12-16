@@ -543,7 +543,12 @@ Inductive type_error :=
 | TNoMatchingCandidate (f : string)
 (* [ambiguous-call]: more than one candidate of [f] admits the call
    (2.6.2). *)
-| TAmbiguousCall (f : string).
+| TAmbiguousCall (f : string)
+(* [wrong-match-arms]: a [match] whose scrutinee does not have the type
+   its pair of arms requires, [never] included (2.5.3, C9). *)
+| TWrongMatchArms
+(* [misplaced-return]: [return] outside a function body (2.5.4, C2). *)
+| TMisplacedReturn.
 
 Section ErrorClasses.
 Local Open Scope string_scope.
@@ -561,6 +566,8 @@ Definition type_error_class (e : type_error) : string :=
   | TArityMismatch _ => "arity-mismatch"
   | TNoMatchingCandidate _ => "no-matching-candidate"
   | TAmbiguousCall _ => "ambiguous-call"
+  | TWrongMatchArms => "wrong-match-arms"
+  | TMisplacedReturn => "misplaced-return"
   end.
 
 End ErrorClasses.
@@ -924,3 +931,113 @@ Example call_map_to_int :
 Proof. vm_compute. reflexivity. Qed.
 
 End CallExamples.
+
+(** ** The rules of [match], [and], [or] and [return]
+
+    - [match] (2.5.3): the form fixes the pair of arms, so the scrutinee
+      MUST have the type that pair requires, [(optional T)] for [some]
+      and [none], [(response T E)] for [ok] and [err], [bool] for
+      [true] and [false]. Any other scrutinee type is
+      [wrong-match-arms] (C9): another type of the table, [never],
+      which has no shape to select on (2.3.3), and a type not in the
+      table alike, since the table is what requires a pair. The pattern
+      binds [x : T] or [e : E], read off the scrutinee type where the
+      arms are typed ([type_expr]); as every bound name, it is subject
+      to the value size limit (2.3.1) and may not shadow (C1), both
+      checked there. The [match] has the lub of the arm types, and
+      every arm is typed, reachable or not: one that binds a name of
+      type [never] contributes its type like any other (2.3.3).
+    - [and], [or] (2.5.3): each operand MUST be a [bool], which a
+      [never] operand is by subtyping, and the form is a [bool].
+    - [return] (2.5.4): [(return e)] has type [never], and the type of
+      [e] is one of the types the enclosing function returns (2.6.4),
+      which [type_expr] gathers. Outside a function body it is
+      [misplaced-return] (C2).
+    No rule treats [never] apart: an operand of type [never] is admitted
+    wherever its type is admitted by subtyping (2.3.3), so the rules
+    above and those of the base forms and calls already give
+    [(some (panic)) : (optional never)] and [(+ 1 (return u0)) : int]. *)
+
+(** The three pairs of arms of [match]. *)
+Inductive match_arms := ArmsOptional | ArmsResponse | ArmsBool.
+
+(** The errors of a [match] whose arms are [k] on a scrutinee of type
+    [t]: none when [t] is the type [k] requires. *)
+Definition scrutinee_errors (k : match_arms) (t : ty) : list type_error :=
+  match k, t with
+  | ArmsOptional, TOptional _ | ArmsResponse, TResponse _ _ | ArmsBool, TBool => []
+  | _, _ => [TWrongMatchArms]
+  end.
+
+(** [(return e)], in a function body or not. *)
+Definition return_type (in_function : bool) : typed :=
+  if in_function then Typed TNever else Untyped [TMisplacedReturn].
+
+Section ControlRules.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+
+  (** A [match] whose arms have the types [t1] and [t2]: their lub,
+      [incompatible-types] when there is none. *)
+  Definition arms_type (t1 t2 : ty) : typed :=
+    match join_list defs conforms [t1; t2] with
+    | Some u => Typed u
+    | None => Untyped [TIncompatibleTypes]
+    end.
+
+  (** [(and e1 e2 ...)] or [(or e1 e2 ...)], with [ei : ti]:
+      [type-mismatch] when an operand is not a [bool]. *)
+  Definition bool_operands_type (ts : list ty) : typed :=
+    if forallb (fun t => subtypeb defs conforms t TBool) ts
+    then Typed TBool
+    else Untyped [TTypeMismatch].
+End ControlRules.
+
+Section ControlExamples.
+Local Open Scope string_scope.
+
+(** On [o : (optional uint)], [(match o ((some v) v) (none u0))] has
+    the arms' lub, [uint]; on [r : (response int never)],
+    [(match r ((ok v) v) ((err e) e))] is an [int], [lub(int, never)]. *)
+Example match_examples :
+  scrutinee_errors ArmsOptional (TOptional TUInt) = []
+  /\ arms_type no_defs none_conform TUInt TUInt = Typed TUInt
+  /\ scrutinee_errors ArmsResponse (TResponse TInt TNever) = []
+  /\ arms_type no_defs none_conform TInt TNever = Typed TInt.
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** [(match (panic) ((some v) v) (none u0))], [some]/[none] arms on
+    [r : (response int never)] and [(match 1 (true u1) (false u0))] are
+    [wrong-match-arms]; [(match o ((some v) v) (none 0))] on
+    [o : (optional uint)] is [incompatible-types], and so is
+    [(if (panic) 1 "hello")] (2.3.3), whose [match] has arms [int] and
+    [(string-ascii 5)]. *)
+Example match_errors :
+  scrutinee_errors ArmsOptional TNever = [TWrongMatchArms]
+  /\ scrutinee_errors ArmsOptional (TResponse TInt TNever) = [TWrongMatchArms]
+  /\ scrutinee_errors ArmsBool TInt = [TWrongMatchArms]
+  /\ arms_type no_defs none_conform TUInt TInt = Untyped [TIncompatibleTypes]
+  /\ arms_type no_defs none_conform TInt (TAscii (SLit 5)) = Untyped [TIncompatibleTypes].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** [(and (panic) b)] with [b : bool] is a [bool]; [(or 1 true)] is
+    [type-mismatch]. *)
+Example bool_operands_examples :
+  bool_operands_type no_defs none_conform [TNever; TBool] = Typed TBool
+  /\ bool_operands_type no_defs none_conform [TInt; TBool] = Untyped [TTypeMismatch].
+Proof. vm_compute. split; reflexivity. Qed.
+
+(** [(return u0)] in a function body is a [never]; as a top-level
+    expression, [misplaced-return]. *)
+Example return_examples :
+  return_type true = Typed TNever /\ return_type false = Untyped [TMisplacedReturn].
+Proof. split; reflexivity. Qed.
+
+(** [(some (panic))] is an [(optional never)], and [(+ 1 (return u0))]
+    an [int]: [never] is admitted as an [int] by subtyping. *)
+Example never_operand_examples :
+  some_type TNever = TOptional TNever
+  /\ call_in "+" [CallValue TInt; CallValue TNever] None = Typed TInt.
+Proof. vm_compute. split; reflexivity. Qed.
+
+End ControlExamples.
