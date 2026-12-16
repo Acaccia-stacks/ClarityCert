@@ -105,16 +105,15 @@ Proof. split; reflexivity. Qed.
       with the semantics of the primitives; until that exists, it is a
       field of the context, and elaboration only reads it. *)
 
-(** The errors of elaboration, by the rule of 5.4 they break; a check
-    that 5.4 does not number says so. *)
+(** The errors of elaboration, by the rule of 5.4 they break. *)
 Inductive elab_error :=
 (* A bare trait name in type position (C10). *)
 | ETraitInType (x : string)
 (* A name in a size position that is not a size variable or a static
    [uint] constant (C12). *)
 | ESizeNotStatic (x : string)
-(* A bare trait name that is not a trait of this contract (not numbered
-   in 5.4). *)
+(* A bare trait name that is not a trait of this contract (2.3.1,
+   C19). *)
 | EUnknownTrait (x : string)
 (* Two fields with the same name in one tuple type (C15). *)
 | EDuplicateField (x : string)
@@ -122,14 +121,14 @@ Inductive elab_error :=
    (C6). *)
 | ETraitVariable (f : string)
 (* The result of the trait function [f] is not a [response] type
-   (2.4.1, not numbered in 5.4). *)
+   (2.4.1, C16). *)
 | ETraitResult (f : string)
-(* Two functions named [f] in one trait (not numbered in 5.4). *)
+(* Two functions named [f] in one trait (2.4.1, C17). *)
 | EDuplicateTraitFunction (f : string)
 (* A type or size variable in the alias [x] (2.3.6, C6). *)
 | EAliasVariable (x : string)
-(* The definition [x] is on a cycle of the definition graph (2.4.3, not
-   numbered in 5.4). *)
+(* The definition [x] is on a cycle of the definition graph (2.4.3,
+   C18). *)
 | ECycle (x : string).
 
 (** A value, or at least one error. *)

@@ -78,7 +78,7 @@ is therefore, on a contract the parser accepted:
    limit (2.7.5).
 
 Chapter 5.4 lists the static errors most likely to be looked for in the
-grammar, labelled C1–C15. The labels are only names for the grammar's
+grammar, labelled C1–C19. The labels are only names for the grammar's
 side conditions, not rule identifiers, but they map each check above to
 the place where the grammar stops.
 
@@ -309,9 +309,8 @@ specific to them.
   their errors gathered (`elab_ty`). A conforming compiler may report
   any one of them, so a conformance vector with several errors accepts
   each. Phases still come in order (a parse error is reported before
-  any type checking, T4), but within a phase there is no order. This
-  is the resolution taken for clarity-vision#54, to be proposed to the
-  spec once the static checks are formalized.
+  any type checking, T4), but within a phase there is no order, as
+  5.4 states ("A contract with several errors").
 - **Decisions end with `Defined`.** A decision such as
   `ty_eq_dec : {s = t} + {s <> t}` is a function that later code branches
   on. Ending it with `Qed` would make it opaque, and an
@@ -463,10 +462,14 @@ certificate: the full checker is built and proved anyway, and proving
 that an instantiation is the least one, or that no other overload admits
 a call, would redo most of its work.
 
-Comparing rejections requires the spec to fix which error class is
-reported when a contract has several errors. It does so only in part: a
-parse error is reported before any type checking (5.2, T4), but nothing
-orders two static errors ([findings.md](findings.md)).
+Comparing rejections requires the spec to say which errors may be
+reported when a contract has several. It does (5.4): a parse error is
+reported before any type checking (T4), and otherwise any static error
+the contract has is conforming. So for a rejected contract the Rocq
+checker gives the errors of the first phase that has any, and a front
+end agrees with it when the error it reports is among them.
+The list of error classes is still only illustrated
+([findings.md](findings.md), row 1).
 
 ## Level 3: translation validation
 

@@ -11,7 +11,7 @@
     function call depth limit, enforced statically (2.7.5, 2.8);
     read-only enforcement (2.7.4). A missing version declaration and a
     bound keyword are parse errors, not checked here (chapter 5); the
-    static errors chapter 5.4 lists (C1-C15) are checked here or in
+    static errors chapter 5.4 lists (C1-C19) are checked here or in
     [Typing.Typing]. *)
 
 From ClarityCert Require Import

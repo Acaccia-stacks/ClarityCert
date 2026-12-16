@@ -9,7 +9,7 @@ exact spec revision the formalization is written against.
 
 ## Status
 
-Early work, against spec revision 478bd8f. Every module in `theories/`
+Early work, against spec revision 0231da2. Every module in `theories/`
 exists and builds, but most hold only a header citing the spec sections
 they will cover. Written so far:
 
@@ -97,7 +97,7 @@ chain ABI documents are at the root of `clarity-vision/`.
 | 3.10 Events and control | `Primitives/Control.v` |
 | 4 Standard library, `std/prelude.clar` | `Std/Prelude.v`, `Std/Properties.v` |
 | 5 Grammar, `grammar/clarity.ebnf`: tokens and layout (Part L, T1–T4, W1), lexical checks (LX1–LX7) | `Syntax/Lexical.v` |
-| 5 Grammar: forms (Part S); 5.4 what it leaves to the type checker (C1–C15) | `Syntax/Ast.v`, `Typing/StaticChecks.v`, `Typing/Typing.v` |
+| 5 Grammar: forms (Part S); 5.4 what it leaves to the type checker (C1–C19) | `Syntax/Ast.v`, `Typing/StaticChecks.v`, `Typing/Typing.v` |
 | `08-value-interpretation.md` (chain ABI, value layer) | `Host/Abi.v` (abstract) |
 | `07-chain-abi.md` 2.1–2.2 (contract names, principals) | `Syntax/Lexical.v`, `Syntax/Principals.v` |
 | `07-chain-abi.md` (chain ABI, runtime layer) | `Host/Interface.v` (abstract) |
