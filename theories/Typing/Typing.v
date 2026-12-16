@@ -765,7 +765,14 @@ End BaseExamples.
     A function argument's instance is a function's, named at [k]
     parameters, so it has no rest arguments of its own beyond the one
     that fills its rest parameter; [instance_result] is its result as
-    well, and resolution reads it.
+    well, and resolution reads it. A function argument's instance is
+    its least instantiation at the types the call names it at, decided
+    by the arguments alone (2.6.2): an error in its body is an error at
+    the call, not a reason to reject the candidate. So, for resolution,
+    an instance whose body has a type error has the result [never],
+    which every result type is above, and constrains nothing; its
+    errors are gathered at the instance the call resolves to
+    ([fun_arg_errors]) and reported at the call.
 
     The errors of a call:
     - [undefined-name] when [f] names nothing, and [not-a-function]
@@ -774,7 +781,8 @@ End BaseExamples.
       also [arity-mismatch] when no candidate takes its number of
       arguments: [(+ n)] breaks both rules (5.4);
     - [ambiguous-call] when several admit it;
-    - the errors of the instance's body, for a contract function.
+    - the errors of the instance's body, for a contract function, and of
+      the body of each function argument's instance.
     A primitive's stated result is defined at the instance resolution
     picks, since resolution binds each of its variables; until that is
     proved, an undefined one gives no error of its own. *)
@@ -822,16 +830,45 @@ Section CallRule.
   Variable def_result : signature -> subst -> typed.
 
   (** The result type of an instance with no rest arguments of its own
-      beyond those resolution gave it. *)
+      beyond those resolution gave it: a primitive's stated result, a
+      contract function's inferred one, and [never] when its body has a
+      type error, reported at the call instead. *)
   Definition instance_result (s : signature) (sb : subst) : option ty :=
     match sg_result s with
     | RStated t => apply_ty serialized_size sb None t
     | RInferred _ =>
         match def_result s sb with
         | Typed t => Some t
-        | Untyped _ => None
+        | Untyped _ => Some TNever
         end
     end.
+
+  (** The body errors of the instance a function argument names: [g]
+      named at [Q] under [σ], at its least instantiation. A primitive
+      has no body; a function argument whose instance does not exist is
+      not one resolution admits. *)
+  Definition fun_arg_error (sb : subst) (p : sig_param) (a : arg) : list type_error :=
+    match p, a with
+    | PReference (RFunction qs _), AFunction g =>
+        match sg_result g, apply_tys serialized_size sb qs with
+        | RInferred _, Some qs' =>
+            match named_args g qs' with
+            | Some (fixed, ra) =>
+                match least_valueb defs conforms serialized_size g (map AValue fixed) ra with
+                | Some sb' => match def_result g sb' with Untyped es => es | Typed _ => [] end
+                | None => []
+                end
+            | None => []
+            end
+        | _, _ => []
+        end
+    | _, _ => []
+    end.
+
+  (** The body errors of the instances every function argument of a
+      resolved call names. *)
+  Definition fun_arg_errors (s : signature) (args : list arg) (sb : subst) : list type_error :=
+    flat_map (fun pa => fun_arg_error sb (fst pa) (snd pa)) (combine (sg_params s) args).
 
   (** The result type of the instance a call resolves to: with the
       call's rest arguments, for a primitive's size arithmetic. *)
@@ -845,6 +882,16 @@ Section CallRule.
     | RInferred _ => def_result s sb
     end.
 
+  (** The type of a resolved call, or the errors of its instance's body
+      and of its function arguments' instances' bodies. *)
+  Definition resolved_type (s : signature) (args : list arg) (ra : option rest_args) (sb : subst)
+      : typed :=
+    match call_result s sb ra, fun_arg_errors s args sb with
+    | Typed t, [] => Typed t
+    | Typed _, es => Untyped es
+    | Untyped es, es' => Untyped (es ++ es')
+    end.
+
   (** The type of a call of [f] with the arguments [cargs] and the
       spread [spread]. *)
   Definition call_type (ctx : tctx) (f : string) (cargs : list call_arg) (spread : option ty)
@@ -854,7 +901,7 @@ Section CallRule.
     | Some (EFunction _), _ | None, Some _ =>
         match resolveb defs conforms serialized_size instance_result (call_candidates ctx f)
                 cargs spread with
-        | Resolved s _ ra sb => call_result s sb ra
+        | Resolved s args ra sb => resolved_type s args ra sb
         | NoneAdmits true => Untyped [TArityMismatch f; TNoMatchingCandidate f]
         | NoneAdmits false => Untyped [TNoMatchingCandidate f]
         | Ambiguous => Untyped [TAmbiguousCall f]
@@ -918,6 +965,47 @@ Example call_map_to_int :
   end
   = Typed (TList (SLit 3) TInt).
 Proof. vm_compute. reflexivity. Qed.
+
+(** [(define-private (h (b (buff M))) (begin (as (buff M) 0x0102) true))]:
+    its body type-checks only at [M := 2]. *)
+#[local] Definition h_sig : signature :=
+  {| sg_params := [PValue (SgBuff (SzVar "M"))]; sg_rest := None;
+     sg_result := RInferred "h"; sg_conds := [] |}.
+
+(** [(define-private (app (f (function ((buff N)) bool)) (x (buff N))) (f x))]. *)
+#[local] Definition app_sig : signature :=
+  {| sg_params := [PReference (RFunction [SgBuff (SzVar "N")] SgBool);
+                   PValue (SgBuff (SzVar "N"))];
+     sg_rest := None; sg_result := RInferred "app"; sg_conds := [] |}.
+
+(** What typing the bodies of [h] and [app] gives each instance. *)
+#[local] Definition h_app_results (s : signature) (sb : subst) : typed :=
+  match sg_result s with
+  | RInferred "h" =>
+      match sb_sizes sb "M" with
+      | Some 2%N => Typed TBool
+      | _ => Untyped [TTypeMismatch]
+      end
+  | _ => Typed TBool
+  end.
+
+(** A context with [h] and [app]. *)
+#[local] Definition ctx_h_app : tctx :=
+  {| tc_contract := example_contract;
+     tc_names := fun y => if String.eqb y "h" then Some (EFunction [h_sig])
+                          else if String.eqb y "app" then Some (EFunction [app_sig])
+                          else None |}.
+
+(** [(app h 0x0102)] is a [bool]: [N := 2], and [h] at [(buff 2)]
+    type-checks. [(app h 0x)] is a type error at the call: [N := 0], the
+    largest of its lower bounds, and [h] at [(buff 0)] does not
+    type-check; a larger [N] is not tried. *)
+Example call_fun_arg_body :
+  let call x := call_type no_defs none_conform no_size h_app_results ctx_h_app "app"
+                  [CallFunction [h_sig]; CallValue (TBuff (SLit x))] None in
+  call 2%N = Typed TBool
+  /\ call 0%N = Untyped [TTypeMismatch].
+Proof. vm_compute. split; reflexivity. Qed.
 
 End CallExamples.
 
