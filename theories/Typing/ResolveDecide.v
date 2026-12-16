@@ -10,9 +10,11 @@
 
 From ClarityCert Require Import
   Common.Base
+  Syntax.Principals
   Syntax.Types
   Primitives.Signatures
-  Typing.Instantiation.
+  Typing.Instantiation
+  Typing.LeastDecide.
 
 (** ** Splitting the call, and choosing the definitions
 
@@ -173,3 +175,143 @@ Example choices_map :
 Proof. reflexivity. Qed.
 
 End SplitExamples.
+
+(** ** The outcome, computed
+
+    A pair of a candidate and a choice of definitions admits the call
+    when the candidate splits the call and has a least instantiation for
+    the arguments ([admits_with]). [admitting] lists each such pair, with
+    the split's rest arguments and the instantiation [leastb] finds, and
+    [resolveb] reads the outcome off the list (2.6.2):
+    - no pair: no candidate admits the call, a type error, and an arity
+      mismatch too when no candidate accepts that many arguments
+      ([arity_ok]);
+    - every pair the same candidate with the same arguments: the call
+      resolves to it;
+    - two different pairs: an ambiguity error.
+    The list can hold one pair twice, when a candidate or a definition is
+    given twice, so pairs are compared, not counted. *)
+
+Lemma arg_eq_dec (a b : arg) : {a = b} + {a <> b}.
+Proof.
+  decide equality;
+    solve [ apply ty_eq_dec | apply N.eq_dec | apply (ref_kind_eq_dec ty_eq_dec)
+          | apply signature_eq_dec ].
+Defined.
+
+Section Resolve.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable inst_resultb : signature -> subst -> option ty.
+
+  (** Each candidate of [cands], each choice of definitions for the
+      function arguments, that admits the call: the candidate, the
+      arguments, the rest arguments or spread, and the instantiation. *)
+  Definition admitting (cands : list signature) (cargs : list call_arg) (spread : option ty)
+      : list (signature * list arg * option rest_args * subst) :=
+    flat_map (fun s =>
+                match split_callb s cargs spread with
+                | Some (fixed, ra) =>
+                    flat_map (fun args =>
+                                match leastb defs conforms serialized_size inst_resultb s args ra with
+                                | Some c => [(s, args, ra, c)]
+                                | None => []
+                                end) (choices fixed)
+                | None => []
+                end) cands.
+
+  (** The admitting pair [p] is the candidate [s] with the arguments
+      [args]. *)
+  Definition same_choice (s : signature) (args : list arg)
+      (p : signature * list arg * option rest_args * subst) : bool :=
+    let '(s', args', _, _) := p in
+    if signature_eq_dec s s' then if list_eq_dec arg_eq_dec args args' then true else false
+    else false.
+
+  (** The outcome of resolving the call against [cands]. *)
+  Definition resolveb (cands : list signature) (cargs : list call_arg) (spread : option ty)
+      : outcome :=
+    match admitting cands cargs spread with
+    | [] => NoneAdmits (negb (existsb (fun s => arity_ok s cargs spread) cands))
+    | (s, args, ra, c) :: rest =>
+        if forallb (same_choice s args) rest then Resolved s args ra c else Ambiguous
+    end.
+End Resolve.
+
+Section ResolveExamples.
+Local Open Scope string_scope.
+
+#[local] Definition no_defs : trait_defs := fun _ => None.
+#[local] Definition none_conform : contract_id -> trait_id -> bool := fun _ _ => false.
+#[local] Definition no_size : ty -> N := fun _ => 0%N.
+
+(** A primitive's result: its result type under the substitution. *)
+#[local] Definition prim_resultb (g : signature) (sb : subst) : option ty :=
+  apply_ty no_size sb None (sg_result g).
+
+(** A function [f] defined at [int] and at [uint], each returning its
+    argument's type. *)
+#[local] Definition f_int : signature := fixed_sig [SgInt] SgInt.
+#[local] Definition f_uint : signature := fixed_sig [SgUInt] SgUInt.
+
+(** The definition chosen for [f], and [U], when the call resolves. *)
+#[local] Definition chosen (o : outcome) : option (list arg * option ty) :=
+  match o with
+  | Resolved _ args _ c => Some (firstn 1 args, sb_types c "U")
+  | _ => None
+  end.
+
+(** [(map f xs)] with [xs : (list 3 int)]: [f] is named at [int], which
+    only its [int] definition admits, so the call resolves to it, with
+    [U := int]. *)
+Example resolve_map_int :
+  chosen (resolveb no_defs none_conform no_size prim_resultb (seq_sigs SqMap)
+            [CallFunction [f_int; f_uint]; CallValue (TList (SLit 3) TInt)] None)
+  = Some ([AFunction f_int], Some TInt).
+Proof. vm_compute. reflexivity. Qed.
+
+(** [(map f xs)] with [xs : (list 0 never)]: [f] is named at [never],
+    which both definitions admit: an ambiguity error, as
+    [(map int-to-ascii (list))] is (2.6.2). *)
+Example resolve_map_never :
+  resolveb no_defs none_conform no_size prim_resultb (seq_sigs SqMap)
+    [CallFunction [f_int; f_uint]; CallValue (TList (SLit 0) TNever)] None
+  = Ambiguous.
+Proof. vm_compute. reflexivity. Qed.
+
+(** [(map g xs)] with [g] defined only at [uint] and [xs : (list 3 int)]:
+    no definition admits [int], so no candidate admits the call, a type
+    error; [map] accepts two arguments, so it is not an arity
+    mismatch. *)
+Example resolve_map_none :
+  resolveb no_defs none_conform no_size prim_resultb (seq_sigs SqMap)
+    [CallFunction [f_uint]; CallValue (TList (SLit 3) TInt)] None
+  = NoneAdmits false.
+Proof. vm_compute. reflexivity. Qed.
+
+(** [(+ 1 2)]: the [int] member of [+] admits it, and the [uint] member
+    does not. *)
+Example resolve_add_int :
+  match resolveb no_defs none_conform no_size prim_resultb (arith_sigs ArAdd)
+          [CallValue TInt; CallValue TInt] None with
+  | Resolved s _ _ _ => s = rest_sig [SgInt] SgInt SgInt
+  | _ => False
+  end.
+Proof. vm_compute. reflexivity. Qed.
+
+(** [(+ (panic) (panic))]: both members admit two [never] arguments,
+    an ambiguity error (2.6.2). *)
+Example resolve_add_never :
+  resolveb no_defs none_conform no_size prim_resultb (arith_sigs ArAdd)
+    [CallValue TNever; CallValue TNever] None = Ambiguous.
+Proof. vm_compute. reflexivity. Qed.
+
+(** [(+ 1)]: no member accepts one argument, a type error that is also
+    an arity mismatch. *)
+Example resolve_add_one :
+  resolveb no_defs none_conform no_size prim_resultb (arith_sigs ArAdd)
+    [CallValue TInt] None = NoneAdmits true.
+Proof. vm_compute. reflexivity. Qed.
+
+End ResolveExamples.
