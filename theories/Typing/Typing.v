@@ -660,3 +660,153 @@ Example merge_get_examples :
 Proof. vm_compute. split; reflexivity. Qed.
 
 End BaseExamples.
+
+(** ** The rule of calls
+
+    A call [(f a1 ... an)], perhaps with a spread [e...] last (2.5.5,
+    2.6.5), is resolved against the candidates of [f]
+    ([call_candidates]) by overload resolution, computed ([resolveb],
+    2.6.2); the call has the result type of the instance it resolves to
+    (2.6.2), and resolution's errors are type errors.
+
+    Each argument is taken as the call writes it ([arg_of_name]): a name
+    of a storage definition, a token or an event is a reference argument
+    of its kind and declared types, and a name of a function, of the
+    contract or a primitive, is a function argument with that function's
+    definitions (2.3.7, 2.5.1); every other argument is a value, of the
+    type typing gives it.
+
+    An instance's result type (2.6.2):
+    - a primitive's is its stated result type under the substitution,
+      with its size arithmetic evaluated ([instance_result]). For
+      [concat], whose result bound is [N] plus the bounds of its rest
+      arguments, the sum is the exact one, or [K × M] for a spread of
+      [(list K S[M])] (3.3) ([rest_sum]). A rest argument of type
+      [never] has the bound [0]: [never] is below every sequence type,
+      [S[0]] included (2.3.3);
+    - a contract function's is inferred from its instance's body
+      (2.6.4), a parameter here, [def_result], which typing the
+      contract's definitions provides.
+    A function argument's instance is a function's, named at [k]
+    parameters, so it has no rest arguments of its own beyond the one
+    that fills its rest parameter; [instance_result] is its result as
+    well, and resolution reads it. *)
+
+(** The value a name denotes as a reference or function argument, or
+    [None] when it is a value. *)
+Definition arg_of_name (ctx : tctx) (x : string) : option call_arg :=
+  match tc_names ctx x with
+  | Some (EValue _) => None
+  | Some (EDataVar t) => Some (CallRef (RVar t))
+  | Some (EMap k v) => Some (CallRef (RMap k v))
+  | Some EFungibleToken => Some (CallRef RFungibleToken)
+  | Some (ENonFungibleToken t) => Some (CallRef (RNonFungibleToken t))
+  | Some (EEvent t) => Some (CallRef (REvent t))
+  | Some (EFunction gs) => Some (CallFunction gs)
+  | None => option_map (fun p => CallFunction (prim_sigs p)) (prim_named x)
+  end.
+
+(** The bound of a sequence type of an instance, and [0] for [never]. *)
+Definition seq_bound (t : ty) : option N :=
+  match t with
+  | TNever => Some 0%N
+  | TBuff (SLit n) | TAscii (SLit n) | TUtf8 (SLit n) | TList (SLit n) _ => Some n
+  | _ => None
+  end.
+
+(** The exact sum of the bounds of the rest arguments, or of the
+    elements of a spread. *)
+Definition rest_sum (ra : option rest_args) : option N :=
+  match ra with
+  | Some (RestArgs ts) =>
+      fold_right (fun t acc =>
+                    match seq_bound t, acc with
+                    | Some a, Some b => Some (a + b)%N
+                    | _, _ => None
+                    end) (Some 0%N) ts
+  | Some (RestSpread (TList (SLit k) e)) => option_map (N.mul k) (seq_bound e)
+  | _ => None
+  end.
+
+Section CallRule.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable def_result : signature -> subst -> option ty.
+
+  (** The result type of an instance with no rest arguments of its own
+      beyond those resolution gave it. *)
+  Definition instance_result (s : signature) (sb : subst) : option ty :=
+    match sg_result s with
+    | RStated t => apply_ty serialized_size sb None t
+    | RInferred _ => def_result s sb
+    end.
+
+  (** The result type of the instance a call resolves to: with the
+      call's rest arguments, for a primitive's size arithmetic. *)
+  Definition call_result (s : signature) (sb : subst) (ra : option rest_args) : option ty :=
+    match sg_result s with
+    | RStated t => apply_ty serialized_size sb (rest_sum ra) t
+    | RInferred _ => def_result s sb
+    end.
+
+  (** The type of a call of [f] with the arguments [cargs] and the
+      spread [spread]. *)
+  Definition call_type (ctx : tctx) (f : string) (cargs : list call_arg) (spread : option ty)
+      : option ty :=
+    match resolveb defs conforms serialized_size instance_result (call_candidates ctx f)
+            cargs spread with
+    | Resolved s _ ra sb => call_result s sb ra
+    | _ => None
+    end.
+End CallRule.
+
+Section CallExamples.
+Local Open Scope string_scope.
+
+#[local] Definition no_defs : trait_defs := fun _ => None.
+#[local] Definition none_conform : contract_id -> trait_id -> bool := fun _ _ => false.
+#[local] Definition no_size : ty -> N := fun _ => 0%N.
+#[local] Definition no_results : signature -> subst -> option ty := fun _ _ => None.
+
+(** The type of a call in [ctx_x], with no contract function. *)
+#[local] Definition call_in (f : string) (cargs : list call_arg) (spread : option ty) :=
+  call_type no_defs none_conform no_size no_results
+    {| tc_contract := example_contract; tc_names := fun _ => None |} f cargs spread.
+
+(** [(+ 1 2)] is an [int]; [(+ 1 u2)] is a type error. *)
+Example call_add :
+  call_in "+" [CallValue TInt; CallValue TInt] None = Some TInt
+  /\ call_in "+" [CallValue TInt; CallValue TUInt] None = None.
+Proof. vm_compute. split; reflexivity. Qed.
+
+(** [(concat 0x01 0x0203 0x040506)] is a [(buff 6)]: [N := 1], and the
+    rest arguments' bounds, [2 + 3], summed exactly. *)
+Example call_concat :
+  call_in "concat" [CallValue (TBuff (SLit 1)); CallValue (TBuff (SLit 2));
+                    CallValue (TBuff (SLit 3))] None
+  = Some (TBuff (SLit 6)).
+Proof. vm_compute. reflexivity. Qed.
+
+(** [(concat 0x01 xs...)] with [xs : (list 4 (buff 2))] is a
+    [(buff 9)]: [1 + 4 × 2]. *)
+Example call_concat_spread :
+  call_in "concat" [CallValue (TBuff (SLit 1))] (Some (TList (SLit 4) (TBuff (SLit 2))))
+  = Some (TBuff (SLit 9)).
+Proof. vm_compute. reflexivity. Qed.
+
+(** [(map to-int xs)] with [xs : (list 3 uint)]: [to-int] is a function
+    argument, named by the primitive's name, and the call is a
+    [(list 3 int)]. *)
+Example call_map_to_int :
+  let ctx := {| tc_contract := example_contract; tc_names := fun _ => None |} in
+  match arg_of_name ctx "to-int" with
+  | Some f =>
+      call_type no_defs none_conform no_size no_results ctx "map"
+        [f; CallValue (TList (SLit 3) TUInt)] None
+  | None => None
+  end
+  = Some (TList (SLit 3) TInt).
+Proof. vm_compute. reflexivity. Qed.
+
+End CallExamples.
