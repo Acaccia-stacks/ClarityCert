@@ -16,7 +16,6 @@ From ClarityCert Require Import
   Primitives.Signatures
   Typing.Instantiation
   Typing.InstantiationDecide
-  Typing.LeastFixpoint
   Typing.LeastDecide.
 
 (** ** Splitting the call, and choosing the definitions

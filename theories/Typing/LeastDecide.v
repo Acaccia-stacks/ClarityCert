@@ -15,8 +15,136 @@ From ClarityCert Require Import
   Typing.Subtyping
   Primitives.Signatures
   Typing.Instantiation
-  Typing.InstantiationDecide
-  Typing.LeastFixpoint.
+  Typing.InstantiationDecide.
+
+(** ** Variables of parameters and references
+
+    Where a parameter's or a reference's variables occur, and the
+    premise on kind variables the decision procedures need
+    ([no_kind_in_refs]): no kind variable occurs in a reference's types,
+    other than a function's parameter types, nor in a function
+    parameter's result type. No primitive has one
+    ([prim_sigs_no_kind_in_refs]), and a contract has no kind variables
+    (3.3). *)
+
+(** The types of a function parameter are parameter types. *)
+Lemma function_param_tys (s : signature) (qs : list sig_ty) (r q : sig_ty) :
+  In (PReference (RFunction qs r)) (sg_params s) -> In q (qs ++ [r]) -> In q (param_tys s).
+Proof.
+  intros Hp Hq. unfold param_tys. apply in_app_iff. left. apply in_flat_map.
+  exists (PReference (RFunction qs r)). split; [exact Hp | exact Hq].
+Qed.
+
+(** A result variable is a variable of the signature. *)
+Lemma result_var_var (s : signature) (x : string) :
+  In x (result_vars s) -> In (VType x) (fixed_vars s ++ used_vars s).
+Proof.
+  unfold result_vars. rewrite in_flat_map. intros (q & Hq & Hx).
+  destruct q as [| [? | ? ? | | ? | ? | ps r] | |]; cbn in Hx; try contradiction.
+  rewrite in_flat_map in Hx. destruct Hx as (v & Hv & Hx).
+  destruct v; cbn in Hx; try contradiction. destruct Hx as [<- | []].
+  apply (param_ty_var s r); [| exact Hv].
+  apply (function_param_tys s ps r r Hq). apply in_app_iff. right. now left.
+Qed.
+
+(** What [positions] gives is at variables of the type. *)
+Lemma size_positions_vars (n : sig_size) (k : N) (v : sig_var) (c : comp) :
+  In (v, c) (size_positions n k) -> In v (size_vars n).
+Proof. destruct n; cbn; try contradiction. intros [E | []]. injection E as <- _. now left. Qed.
+
+Lemma positions_vars (t : sig_ty) :
+  forall d v c, In (v, c) (positions t d) -> In v (ty_vars t).
+Proof.
+  revert t.
+  apply (sig_ty_size_ind
+           (fun t => forall d v c, In (v, c) (positions t d) -> In v (ty_vars t))
+           (fun _ => True)); try (intros; exact I).
+  1-5: intros d v c Hin; cbn in Hin; contradiction.
+  1-3: intros sz _ d v c Hin; destruct d; repeat match goal with s : size |- _ => destruct s end;
+       cbn in Hin; try contradiction; exact (size_positions_vars _ _ _ _ Hin).
+  - intros sz t _ IH d v c Hin. rewrite ty_vars_list.
+    destruct d; repeat match goal with s : size |- _ => destruct s end;
+      cbn [positions] in Hin; try (cbn in Hin; contradiction).
+    apply in_app_iff in Hin as [Hin | Hin]; apply in_app_iff;
+      [left; exact (size_positions_vars _ _ _ _ Hin) | right; exact (IH _ _ _ Hin)].
+  - intros t IH d v c Hin. destruct d; cbn [positions] in Hin; try (cbn in Hin; contradiction).
+    exact (IH _ _ _ Hin).
+  - intros t1 t2 IH1 IH2 d v c Hin. rewrite ty_vars_response.
+    destruct d; cbn [positions] in Hin; try (cbn in Hin; contradiction).
+    apply in_app_iff in Hin as [Hin | Hin]; apply in_app_iff;
+      [left; exact (IH1 _ _ _ Hin) | right; exact (IH2 _ _ _ Hin)].
+  - intros fs IH d v c Hin. rewrite ty_vars_tuple.
+    destruct d as [| | | | | | | | | | | gs | | |]; try (cbn in Hin; contradiction).
+    rewrite positions_tuple in Hin. revert gs Hin.
+    induction IH as [| [x t] fs' Ht _ IHrec]; intros gs Hin; [cbn in Hin; contradiction |].
+    destruct gs as [| [y g] gs']; [cbn in Hin; contradiction |].
+    cbn [positions_fields fields_vars] in Hin |- *. apply in_app_iff in Hin as [Hin | Hin];
+      apply in_app_iff; [left; exact (Ht _ _ _ Hin) | right; exact (IHrec _ Hin)].
+  - intros x d v c Hin. destruct Hin as [E | []]. injection E as <- _. now left.
+  - intros s sz _ d v c Hin. cbn [positions] in Hin.
+    destruct (as_seq d) as [[k [m | w]] |]; cbn in Hin; try contradiction.
+    destruct Hin as [E | Hin]; [injection E as <- _; now left |].
+    right. exact (size_positions_vars _ _ _ _ Hin).
+  - intros s d v c Hin. destruct Hin as [E | []]. injection E as <- _. now left.
+  - intros x d v c Hin. cbn in Hin. contradiction.
+Qed.
+
+(** A type of a reference parameter is a parameter type. *)
+Lemma ref_param_ty (s : signature) (rk : ref_kind sig_ty) (t : sig_ty) :
+  In (PReference rk) (sg_params s) -> In t (ref_kind_tys rk) -> In t (param_tys s).
+Proof.
+  intros Hp Ht. unfold param_tys. apply in_app_iff. left. apply in_flat_map.
+  exists (PReference rk). split; [exact Hp | exact Ht].
+Qed.
+
+(** No kind variable occurs in a reference's types, other than a
+    function's parameter types, nor in a function parameter's result
+    type. *)
+Definition no_kind_in_refs (s : signature) : bool :=
+  forallb (fun v => match v with VKind _ => false | _ => true end)
+    (ref_vars s
+     ++ flat_map (fun q => match q with
+                           | PReference (RFunction _ r) => ty_vars r
+                           | _ => []
+                           end) (sg_params s)).
+
+Lemma prim_sigs_no_kind_in_refs :
+  forallb (fun p => forallb no_kind_in_refs (prim_sigs p)) all_prims = true.
+Proof. vm_compute. reflexivity. Qed.
+
+(** The join of kinds depends only on which bounds there are. *)
+Lemma kind_join_of_iff defs conforms (L1 L2 : seq_kind -> Prop) (E1 E2 : ty -> Prop) (k : seq_kind) :
+  (forall k', L1 k' <-> L2 k') -> (forall u, E1 u <-> E2 u) ->
+  kind_join_of defs conforms L1 E1 k -> kind_join_of defs conforms L2 E2 k.
+Proof.
+  intros HL HE (l & le & Hl & Hle & H). exists l, le.
+  split; [intros k'; rewrite Hl; apply HL |]. split; [intros u; rewrite Hle; apply HE | exact H].
+Qed.
+
+Section NoKind.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable inst_result : signature -> subst -> ty -> Prop.
+
+  (** No kind variable occurs in a function parameter's result type, so
+      a function argument gives no bound on one. *)
+  Lemma fun_lower_no_kind (sb : subst) (s : signature) (args : list arg) (v : string) (c : comp) :
+    no_kind_in_refs s = true ->
+    ~ fun_lower defs conforms serialized_size inst_result sb s args (VKind v) c.
+  Proof.
+    intros Hk (qs' & r' & g & Hin & qs1 & fixed & ra' & sb'' & rt & _ & _ & _ & _ & Hpos).
+    unfold no_kind_in_refs in Hk. rewrite forallb_forall in Hk.
+    apply positions_vars in Hpos.
+    assert (Hin' : In (VKind v) (flat_map (fun q => match q with
+                                                    | PReference (RFunction _ r) => ty_vars r
+                                                    | _ => []
+                                                    end) (sg_params s))).
+    { apply in_flat_map. exists (PReference (RFunction qs' r')).
+      split; [exact (in_combine_l _ _ _ _ Hin) | exact Hpos]. }
+    specialize (Hk _ (proj2 (in_app_iff _ _ _) (or_intror Hin'))). discriminate.
+  Qed.
+End NoKind.
 
 (** ** What arguments and references fix
 
@@ -509,95 +637,6 @@ Proof.
     + left. right. exists (VSize n). split; [exact HR | now apply sig_var_eqb_iff].
     + now right.
 Qed.
-
-(** ** The least instantiation is least on the result variables
-
-    The premise of [joint_least_below], stated in [Typing.LeastFixpoint],
-    holds of the least instantiation ([least_other_below]); so it gives
-    each result variable no argument or reference fixes a type
-    [≤w]-below what any instantiation gives it
-    ([least_results_below]). *)
-
-Section LeastBelowDecide.
-  Variable defs : trait_defs.
-  Variable conforms : contract_id -> trait_id -> bool.
-  Variable serialized_size : ty -> N.
-  Variable inst_result : signature -> subst -> ty -> Prop.
-
-  (** The hypothesis of [value_lower_inst] and [fixed_size_spec]: see
-      there. *)
-  Hypothesis conforms_sub_trait : forall c x y,
-    conforms c x = true -> sub_trait defs x y = true -> conforms c y = true.
-
-  (** As in [JointBelow]: result types grow with their substitution, a
-      property of result type inference (2.6.4) for functions of the
-      contract. *)
-  Hypothesis inst_result_mono : forall g sb1 sb2 r1 r2,
-    vars_below sb1 sb2 (fixed_vars g ++ used_vars g) ->
-    inst_result g sb1 r1 -> inst_result g sb2 r2 -> subwb r1 r2 = true.
-
-  (** The least instantiation is below every instantiation on the
-      variables of function parameters' types the joint fixpoint does
-      not compute. A size variable there is fixed, and the same in both
-      ([fixed_size_spec]), or the largest of its value lower bounds, each
-      at most the instantiation's ([value_lower_inst]). *)
-  Theorem least_other_below (sb sb' : subst) (s : signature) (args : list arg)
-      (ra : option rest_args) :
-    simple_params s = true -> no_kind_in_refs s = true ->
-    least defs conforms serialized_size inst_result sb s args ra ->
-    is_instantiation defs conforms serialized_size inst_result sb' s args ra ->
-    other_below sb sb' s.
-  Proof.
-    intros Hs Hk (Hinst & Htypes & Hsizes & Hkinds) Hinst'.
-    apply (other_below_of defs conforms serialized_size inst_result conforms_sub_trait
-             sb sb' s args ra Hs Hk Hinst); [| | | exact Hinst'].
-    - intros x Hx Hnf Hnr. destruct (Htypes x Hx Hnf) as (t & Ht & [[Hr _] | [_ Hj]]);
-        [contradiction | now exists t].
-    - intros n k k' Hn Hres E E'.
-      destruct (size_fixedb s n) eqn:Ef.
-      + apply size_fixedb_spec in Ef.
-        rewrite <- (fixed_size_spec defs conforms serialized_size inst_result conforms_sub_trait
-                      sb s args ra n Hs Hinst Ef) in E.
-        rewrite <- (fixed_size_spec defs conforms serialized_size inst_result conforms_sub_trait
-                      sb' s args ra n Hs Hinst' Ef) in E'.
-        rewrite E in E'. injection E' as ->. lia.
-      + assert (Hnf : ~ size_fixed s n) by (intros H; apply size_fixedb_spec in H; congruence).
-        destruct (Hsizes n Hn Hnf) as (k1 & K1 & [[Hr _] | [_ (_ & Hm)]]);
-          [exfalso; exact (Hnf (Hres Hr)) |].
-        rewrite E in K1. injection K1 as <-.
-        destruct Hm as [-> | Hm]; [lia |].
-        destruct (value_lower_inst defs conforms serialized_size inst_result conforms_sub_trait
-                    sb' s args ra Hinst' _ _ Hm) as (m & M & Hle).
-        rewrite E' in M. injection M as <-. exact Hle.
-    - intros v Hv Hnr. destruct (Hkinds v Hv Hnr) as (k & K & Hj). exists k. split; [exact K |].
-      refine (kind_join_of_iff defs conforms _ _ _ _ k _ _ Hj); intros w;
-        (split; [intros [H | H]; [exact H | destruct (fun_lower_no_kind defs conforms serialized_size
-                                                         inst_result sb s args v _ Hk H)]
-                | now left]).
-  Qed.
-
-  (** The least instantiation gives each result variable no argument or
-      reference fixes a type [≤w]-below what any instantiation gives
-      it. *)
-  Corollary least_results_below (sb sb' : subst) (s : signature) (args : list arg)
-      (ra : option rest_args) (x : string) :
-    simple_params s = true -> no_kind_in_refs s = true ->
-    least defs conforms serialized_size inst_result sb s args ra ->
-    is_instantiation defs conforms serialized_size inst_result sb' s args ra ->
-    In x (result_vars s) -> ~ type_fixed s x ->
-    exists t u', sb_types sb x = Some t /\ sb_types sb' x = Some u' /\ subwb t u' = true.
-  Proof.
-    intros Hs Hk Hl Hinst' Hx Hnf.
-    pose proof (least_other_below sb sb' s args ra Hs Hk Hl Hinst') as Ho.
-    destruct Hl as (_ & Htypes & _).
-    destruct (Htypes x (result_var_var s x Hx) Hnf) as (t & Ht & [[_ Hj] | [Hn _]]);
-      [| contradiction].
-    destruct (joint_least_below defs conforms serialized_size inst_result conforms_sub_trait
-                inst_result_mono sb sb' s args ra x t Hs Ho Hinst' Hj Hx Hnf)
-      as (u' & U' & Hle).
-    exists t, u'. auto.
-  Qed.
-End LeastBelowDecide.
 
 Section FunComps.
   Variable defs : trait_defs.

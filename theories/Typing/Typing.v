@@ -18,7 +18,7 @@ From ClarityCert Require Import
   Typing.Subtyping
   Typing.Instantiation
   Typing.InstantiationDecide
-  Typing.LeastFixpoint
+  Typing.LeastDecide
   Typing.ResolveDecide
   Typing.Macros
   Primitives.Signatures.
