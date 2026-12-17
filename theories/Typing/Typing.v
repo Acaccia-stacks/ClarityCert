@@ -537,7 +537,13 @@ Inductive type_error :=
    its pair of arms requires, [never] included (2.5.3, C9). *)
 | TWrongMatchArms
 (* [misplaced-return]: [return] outside a function body (2.5.4, C2). *)
-| TMisplacedReturn.
+| TMisplacedReturn
+(* [rebound-name]: binding [x] where it is in scope or reserved (2.5.2,
+   C1). *)
+| TReboundName (x : string)
+(* [unhandled-response]: an expression of a body other than the last
+   with a [response] type (2.4.1, C3). *)
+| TUnhandledResponse.
 
 Section ErrorClasses.
 Local Open Scope string_scope.
@@ -557,6 +563,8 @@ Definition type_error_class (e : type_error) : string :=
   | TAmbiguousCall _ => "ambiguous-call"
   | TWrongMatchArms => "wrong-match-arms"
   | TMisplacedReturn => "misplaced-return"
+  | TReboundName _ => "rebound-name"
+  | TUnhandledResponse => "unhandled-response"
   end.
 
 End ErrorClasses.
@@ -1118,3 +1126,90 @@ Example never_operand_examples :
 Proof. vm_compute. split; reflexivity. Qed.
 
 End ControlExamples.
+
+(** ** The rules of bodies, [let], [begin] and [as]
+
+    - A body, of a function, a [let] or [begin], or a [match] arm
+      (2.4.1): its expressions are typed in order, and it has the type
+      of the last. No other one may have a [response] type, since it
+      would drop the response: [unhandled-response] (C3). An expression
+      of type [never] does not have one, since [never] has no shape
+      (2.3.3): [(begin (panic) u1)] is a [uint].
+    - [(let ((x1 e1) ... (xn en)) body)] (2.5.2): each [ei] is typed in
+      the context of the bindings before it, and binds [xi] to its
+      type; the body is typed in the context of all of them. A name in
+      scope or reserved may not be bound again: [rebound-name] (C1).
+      That is a local, a parameter or a definition of the contract,
+      which the context holds, and the prelude's definitions with
+      them, as the contract's own (2.2); or a primitive, which it does
+      not ([prim_named]). The same rule binds a [match] arm's name and
+      a function's parameters. A keyword cannot be bound at all: that
+      is a parse error (2.5.2).
+    - [(begin body)] is [(let () body)] (2.5.2).
+    - [(as T e)] (2.5.10): [T] is elaborated, with the instance's
+      substitution applied to its type and size variables, and the type
+      of [e] MUST be a subtype of it, or [type-mismatch]; the form has
+      type [T], and a [never] operand is admitted by subtyping.
+    A bound name and a type written in source are also subject to the
+    value size limit (2.3.1), checked with the other size limits. *)
+
+(** [ctx] with the value [x : t] bound, or [rebound-name] when [x] is
+    in scope or names a primitive. *)
+Definition bind_value (ctx : tctx) (x : string) (t : ty) : tctx + type_error :=
+  match prim_named x, bind ctx x (EValue t) with
+  | None, Some ctx' => inl ctx'
+  | _, _ => inr (TReboundName x)
+  end.
+
+(** A body whose expressions have the types [t :: ts]: the type of the
+    last, or [unhandled-response] when another has a [response]
+    type. *)
+Definition body_type (t : ty) (ts : list ty) : typed :=
+  if existsb is_response (removelast (t :: ts))
+  then Untyped [TUnhandledResponse]
+  else Typed (last ts t).
+
+Section AsRule.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+
+  (** [(as T e)], with [T] elaborated to [u] and [e : t]:
+      [type-mismatch] when [t] is not a subtype of [u]. *)
+  Definition as_type (u t : ty) : typed :=
+    if subtypeb defs conforms t u then Typed u else Untyped [TTypeMismatch].
+End AsRule.
+
+Section LetExamples.
+Local Open Scope string_scope.
+
+(** In [ctx_x], [(let ((y u1)) ...)] binds [y : uint];
+    [(let ((x u1)) ...)] rebinds the parameter [x], and
+    [(let ((len u1)) ...)] the primitive [len]: both are
+    [rebound-name]. *)
+Example bind_value_examples :
+  match bind_value ctx_x "y" TUInt with inl ctx => value_type ctx "y" | inr _ => None end
+  = Some TUInt
+  /\ bind_value ctx_x "x" TUInt = inr (TReboundName "x")
+  /\ bind_value ctx_x "len" TUInt = inr (TReboundName "len").
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** [(begin (panic) u1)] is a [uint], and [(begin u1 (ok u2))] a
+    [(response uint never)]; [(begin (ok u1) u2)] drops [(ok u1)]:
+    [unhandled-response]. *)
+Example body_type_examples :
+  body_type TNever [TUInt] = Typed TUInt
+  /\ body_type TUInt [TResponse TUInt TNever] = Typed (TResponse TUInt TNever)
+  /\ body_type (TResponse TUInt TNever) [TUInt] = Untyped [TUnhandledResponse].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** [(as (list 10 uint) (list))] is a [(list 10 uint)], and
+    [(as int (panic))] an [int]; [(as uint 1)] is [type-mismatch]: [as]
+    only widens. *)
+Example as_type_examples :
+  as_type no_defs none_conform (TList (SLit 10) TUInt) (TList (SLit 0) TNever)
+  = Typed (TList (SLit 10) TUInt)
+  /\ as_type no_defs none_conform TInt TNever = Typed TInt
+  /\ as_type no_defs none_conform TUInt TInt = Untyped [TTypeMismatch].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+End LetExamples.
