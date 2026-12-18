@@ -549,7 +549,13 @@ Inductive type_error :=
 | TUndeclaredFunction (f : string)
 (* [self-call]: a [contract-call?] or [contract-call-raw?] whose target
    is the current contract (2.5.8). *)
-| TSelfCall.
+| TSelfCall
+(* [not-storable]: a type that is not storable where a storable type is
+   required (2.3.4, C4). *)
+| TNotStorable
+(* [too-many-allowances]: more allowances in one [as-contract?] or
+   [restrict-assets?] than the limit (2.8, C8). *)
+| TTooManyAllowances.
 
 Section ErrorClasses.
 Local Open Scope string_scope.
@@ -573,6 +579,8 @@ Definition type_error_class (e : type_error) : string :=
   | TUnhandledResponse => "unhandled-response"
   | TUndeclaredFunction _ => "undeclared-function"
   | TSelfCall => "self-call"
+  | TNotStorable => "not-storable"
+  | TTooManyAllowances => "too-many-allowances"
   end.
 
 End ErrorClasses.
@@ -1345,8 +1353,8 @@ Local Open Scope string_scope.
 #[local] Definition registry : contract_id :=
   {| ci_issuer := example_principal; ci_name := "registry"; ci_wf := eq_refl |}.
 
-(** [(define-read-only (get (id uint)) (ok tx-sender))], with the result
-    type [(response principal uint)]. *)
+(** [(define-read-only (get (id uint)) (ok (as principal .registry)))],
+    with the result type [(response principal uint)]. *)
 #[local] Definition get_sig : fn_sig :=
   {| fs_name := "get"; fs_kind := IfReadOnly; fs_params := [TUInt];
      fs_result := TResponse TPrincipal TUInt |}.
@@ -1398,3 +1406,127 @@ Example contract_call_raw_examples :
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 End ContractCallExamples.
+
+(** ** The rules of [as-contract?] and [restrict-assets?]
+
+    [(as-contract? (allowance ...) body)] and
+    [(restrict-assets? owner (allowance ...) body)] (2.5.9):
+    - each allowance argument has the type the table of 2.5.9 gives it,
+      by subtyping, or [type-mismatch]: an [amount] a [uint], a
+      [contract] a [principal], a [token-name] a [(string-ascii N)] with
+      [N] at most the identifier limit (2.8), so a subtype of
+      [(string-ascii 128)];
+    - [identifiers] is a [(list N T)] with [T] storable: a list type, or
+      [type-mismatch], whose element type is storable, or [not-storable]
+      (C4). As for a primitive whose type variable must be storable
+      (chapter 3), [T] is the element type of the argument, the least
+      one it admits: a list of trait values is not storable, though
+      [principal] is above its elements;
+    - [owner] is a [principal], or [type-mismatch];
+    - there are at most 128 allowances (2.8), or [too-many-allowances]
+      (C8). [(with-all-assets-unsafe)] is the only allowance of its
+      list and only in [as-contract?], which the grammar encodes;
+    - the form has type [(response T uint)], with [T] the type of the
+      body ([body_type]). A [return] that crosses the form does not
+      change its type: it is one of the function's result types, as
+      any [return] (2.5.4).
+    Allowance arguments and the owner are typed in the enclosing
+    context, and the body in it too: [as-contract?] changes the
+    context's [sender] and [caller] fields (3.9), not the names in
+    scope. *)
+
+Section AllowanceRules.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+
+  (** [type-mismatch] when [t] is not a subtype of [u]. *)
+  Definition sub_errors (t u : ty) : list type_error :=
+    if subtypeb defs conforms t u then [] else [TTypeMismatch].
+
+  (** An [identifiers] argument of type [t]: a list of a storable
+      element type, or [never], which is any list. *)
+  Definition identifiers_errors (t : ty) : list type_error :=
+    match t with
+    | TList _ e => if storable e then [] else [TNotStorable]
+    | TNever => []
+    | _ => [TTypeMismatch]
+    end.
+
+  (** An allowance whose arguments have the types it holds. *)
+  Definition allowance_errors (a : allowance ty) : list type_error :=
+    match a with
+    | WithStx x | WithStaking x => sub_errors x TUInt
+    | WithFt c n x =>
+        sub_errors c TPrincipal ++ sub_errors n (TAscii (SLit max_identifier_length))
+        ++ sub_errors x TUInt
+    | WithNft c n ids =>
+        sub_errors c TPrincipal ++ sub_errors n (TAscii (SLit max_identifier_length))
+        ++ identifiers_errors ids
+    | WithPox => []
+    end.
+
+  (** A list of allowances: [too-many-allowances] beyond the limit, and
+      the errors of each. *)
+  Definition allowances_errors (l : list (allowance ty)) : list type_error :=
+    (if (max_allowances <? N.of_nat (length l))%N then [TTooManyAllowances] else [])
+    ++ flat_map allowance_errors l.
+
+  (** The type of a form with errors [es] and body type [t]:
+      [(response t uint)] when there is none. *)
+  Definition allowance_form_type (es : list type_error) (t : ty) : typed :=
+    match es with
+    | [] => Typed (TResponse t TUInt)
+    | _ => Untyped es
+    end.
+
+  (** [(as-contract? allows body)], with the body of type [t]. *)
+  Definition as_contract_type (allows : contract_allowances ty) (t : ty) : typed :=
+    match allows with
+    | AllAssetsUnsafe => allowance_form_type [] t
+    | Allowances l => allowance_form_type (allowances_errors l) t
+    end.
+
+  (** [(restrict-assets? owner allows body)], with [owner : o] and the
+      body of type [t]. *)
+  Definition restrict_assets_type (o : ty) (l : list (allowance ty)) (t : ty) : typed :=
+    allowance_form_type (sub_errors o TPrincipal ++ allowances_errors l) t.
+End AllowanceRules.
+
+Section AllowanceExamples.
+Local Open Scope string_scope.
+
+#[local] Definition ac := as_contract_type no_defs none_conform.
+#[local] Definition ra := restrict_assets_type no_defs none_conform.
+
+(** [(as-contract? ((with-stx u100)) u1)] is a [(response uint uint)],
+    and so is [(as-contract? ((with-all-assets-unsafe)) u1)];
+    [(as-contract? ((with-stx 100)) u1)] is [type-mismatch], and 129
+    [(with-pox)] allowances are [too-many-allowances]. *)
+Example as_contract_examples :
+  ac (Allowances [WithStx TUInt]) TUInt = Typed (TResponse TUInt TUInt)
+  /\ ac AllAssetsUnsafe TUInt = Typed (TResponse TUInt TUInt)
+  /\ ac (Allowances [WithStx TInt]) TUInt = Untyped [TTypeMismatch]
+  /\ ac (Allowances (repeat WithPox 129)) TUInt = Untyped [TTooManyAllowances].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** With [token] the contract [.token], [p : principal] and
+    [r : (trait extension)]:
+    [(restrict-assets? p ((with-ft .token "coin" u10)) u1)] and
+    [(restrict-assets? p ((with-nft .token "item" (list u1 u2))) u1)]
+    are [(response uint uint)]; [(restrict-assets? 1 () u1)] is
+    [type-mismatch], so is a token name of 129 characters, and
+    [(with-nft .token "item" (list r))] is [not-storable]. *)
+Example restrict_assets_examples :
+  let token := TContract {| ci_issuer := example_principal; ci_name := "token";
+                            ci_wf := eq_refl |} in
+  ra TPrincipal [WithFt token (TAscii (SLit 4)) TUInt] TUInt = Typed (TResponse TUInt TUInt)
+  /\ ra TPrincipal [WithNft token (TAscii (SLit 4)) (TList (SLit 2) TUInt)] TUInt
+     = Typed (TResponse TUInt TUInt)
+  /\ ra TInt [] TUInt = Untyped [TTypeMismatch]
+  /\ ra TPrincipal [WithFt token (TAscii (SLit 129)) TUInt] TUInt = Untyped [TTypeMismatch]
+  /\ ra TPrincipal [WithNft token (TAscii (SLit 4)) (TList (SLit 1) (TTrait example_trait))]
+       TUInt
+     = Untyped [TNotStorable].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+End AllowanceExamples.
