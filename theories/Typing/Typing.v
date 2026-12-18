@@ -543,7 +543,13 @@ Inductive type_error :=
 | TReboundName (x : string)
 (* [unhandled-response]: an expression of a body other than the last
    with a [response] type (2.4.1, C3). *)
-| TUnhandledResponse.
+| TUnhandledResponse
+(* [undeclared-function]: a [contract-call?] of [f], which its target
+   does not declare (2.5.8). *)
+| TUndeclaredFunction (f : string)
+(* [self-call]: a [contract-call?] or [contract-call-raw?] whose target
+   is the current contract (2.5.8). *)
+| TSelfCall.
 
 Section ErrorClasses.
 Local Open Scope string_scope.
@@ -565,6 +571,8 @@ Definition type_error_class (e : type_error) : string :=
   | TMisplacedReturn => "misplaced-return"
   | TReboundName _ => "rebound-name"
   | TUnhandledResponse => "unhandled-response"
+  | TUndeclaredFunction _ => "undeclared-function"
+  | TSelfCall => "self-call"
   end.
 
 End ErrorClasses.
@@ -1213,3 +1221,180 @@ Example as_type_examples :
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 End LetExamples.
+
+(** ** The rules of cross-contract calls
+
+    - [(contract-call? e f a1 ... an)] (2.5.8): the target [e] is read
+      by its type.
+      - A contract-literal type (2.3.1): the target is a contract
+        principal literal or a static constant holding one, or any
+        other expression of that type, such as a [let]-bound name or a
+        tuple field holding the literal. The type has one value, so
+        the target is known statically either way, and an expression
+        that loses the literal, as [(if c .a .b) : principal] (2.3.2),
+        has another type. The callee is [f] as the target's
+        [abi.types] declares it, which the host provides
+        ([fn_decls]). A function it does not declare, or a contract
+        with no usable [abi.types], is [undeclared-function]; such a
+        function can only be called with [contract-call-raw?]. The
+        target MUST NOT be the current contract: [self-call].
+      - A trait type [(trait X)]: the callee is [f] as [X] requires
+        it, [undeclared-function] when [X] does not. Which contract the
+        call reaches is known only at runtime, where a call into the
+        current contract is rejected as reentrant (2.7.5).
+      - Any other type, [never] included, which names no trait (2.3.3),
+        is [type-mismatch].
+      The callee's declarations are those of a public or read-only
+      function, the only ones [abi.types] and traits declare. The call
+      MUST have as many arguments as the callee has parameters, or
+      [arity-mismatch], and each argument's type MUST be a subtype of
+      its parameter's, or [type-mismatch]. The call has the declared
+      result type.
+    - [(contract-call-raw? e f a M)] (2.5.8): the target is as for
+      [contract-call?], [self-call] included, except that [f] is not
+      checked against any declaration. The argument MUST be a buffer,
+      [(buff N)], or [type-mismatch]. [M] is a size term (2.3.1), which
+      gives the size [m], and the call has type
+      [(response (buff m) (buff m))].
+    The values passed to [contract-call?] are also subject to the value
+    size limit (2.3.1), checked with the other size limits. *)
+
+(** The functions other contracts declare in the [functions] of their
+    [abi.types] (08-value-interpretation 5.1), which the host provides:
+    [None] for a function a contract does not declare, and for every
+    function of a contract with no usable section, or of a principal
+    with no contract deployed (5.3). *)
+Definition fn_decls : Type := contract_id -> string -> option fn_sig.
+
+Section ContractCallRules.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable decls : fn_decls.
+
+  (** The callee of [(contract-call? e f ...)] in the contract [here],
+      with [e : t]: the declaration of [f] its target gives, or the
+      errors of the target. *)
+  Definition callee_sig (here : contract_id) (t : ty) (f : string)
+      : fn_sig + list type_error :=
+    match t with
+    | TContract c =>
+        if contract_id_eq_dec c here then inr [TSelfCall]
+        else match decls c f with
+             | Some s => inl s
+             | None => inr [TUndeclaredFunction f]
+             end
+    | TTrait x =>
+        match defs x with
+        | Some sigs =>
+            match find (fun s => String.eqb (fs_name s) f) sigs with
+            | Some s => inl s
+            | None => inr [TUndeclaredFunction f]
+            end
+        | None => inr [TUndeclaredFunction f]
+        end
+    | _ => inr [TTypeMismatch]
+    end.
+
+  (** [(contract-call? e f a1 ... an)] in [here], with [e : t] and
+      [ai : ti]: the callee's result type, [arity-mismatch] when the
+      number of arguments is not its number of parameters, and
+      [type-mismatch] when an argument is not a subtype of its
+      parameter. *)
+  Definition contract_call_type (here : contract_id) (t : ty) (f : string) (ts : list ty)
+      : typed :=
+    match callee_sig here t f with
+    | inr es => Untyped es
+    | inl s =>
+        if negb (Nat.eqb (length ts) (length (fs_params s))) then Untyped [TArityMismatch f]
+        else if forallb (fun p => subtypeb defs conforms (fst p) (snd p))
+                  (combine ts (fs_params s))
+        then Typed (fs_result s)
+        else Untyped [TTypeMismatch]
+    end.
+End ContractCallRules.
+
+(** The errors of the target of [(contract-call-raw? e ...)] in [here],
+    with [e : t]: as for [contract-call?], without a declaration. *)
+Definition raw_target_errors (here : contract_id) (t : ty) : list type_error :=
+  match t with
+  | TContract c => if contract_id_eq_dec c here then [TSelfCall] else []
+  | TTrait _ => []
+  | _ => [TTypeMismatch]
+  end.
+
+(** The errors of the argument of [contract-call-raw?], of type [t]:
+    none for a buffer, or [never], which is one by subtyping. *)
+Definition raw_arg_errors (t : ty) : list type_error :=
+  match t with
+  | TBuff _ | TNever => []
+  | _ => [TTypeMismatch]
+  end.
+
+(** [(contract-call-raw? e f a M)] in [here], with [e : t], [a : u] and
+    [M] the size [m]: [(response (buff m) (buff m))]. *)
+Definition contract_call_raw_type (here : contract_id) (t u : ty) (m : N) : typed :=
+  match raw_target_errors here t ++ raw_arg_errors u with
+  | [] => Typed (TResponse (TBuff (SLit m)) (TBuff (SLit m)))
+  | es => Untyped es
+  end.
+
+Section ContractCallExamples.
+Local Open Scope string_scope.
+
+(** The contract [.registry] of the example deployer. *)
+#[local] Definition registry : contract_id :=
+  {| ci_issuer := example_principal; ci_name := "registry"; ci_wf := eq_refl |}.
+
+(** [(define-read-only (get (id uint)) (ok tx-sender))], with the result
+    type [(response principal uint)]. *)
+#[local] Definition get_sig : fn_sig :=
+  {| fs_name := "get"; fs_kind := IfReadOnly; fs_params := [TUInt];
+     fs_result := TResponse TPrincipal TUInt |}.
+
+(** [.registry] declares [get], and the trait [lookup] of [.registry]
+    requires it. *)
+#[local] Definition ex_decls : fn_decls := fun c f =>
+  if contract_id_eq_dec c registry then if String.eqb f "get" then Some get_sig else None
+  else None.
+
+#[local] Definition lookup : trait_id := {| ti_contract := registry; ti_name := "lookup" |}.
+
+#[local] Definition lookup_defs : trait_defs := fun x =>
+  if trait_id_eq_dec x lookup then Some [get_sig] else None.
+
+#[local] Definition cc (t : ty) (f : string) (ts : list ty) : typed :=
+  contract_call_type lookup_defs none_conform ex_decls example_contract t f ts.
+
+(** In [.counter]: [(contract-call? .registry get u1)] is a
+    [(response principal uint)], and so is [(contract-call? r get u1)]
+    with [r : (trait .registry.lookup)]. [(contract-call? .registry get)]
+    is [arity-mismatch], [(contract-call? .registry get 1)]
+    [type-mismatch], [(contract-call? .registry put u1)] and
+    [(contract-call? r put u1)] [undeclared-function],
+    [(contract-call? .counter get u1)] [self-call], and
+    [(contract-call? (panic) get u1)] [type-mismatch]. *)
+Example contract_call_examples :
+  cc (TContract registry) "get" [TUInt] = Typed (TResponse TPrincipal TUInt)
+  /\ cc (TTrait lookup) "get" [TUInt] = Typed (TResponse TPrincipal TUInt)
+  /\ cc (TContract registry) "get" [] = Untyped [TArityMismatch "get"]
+  /\ cc (TContract registry) "get" [TInt] = Untyped [TTypeMismatch]
+  /\ cc (TContract registry) "put" [TUInt] = Untyped [TUndeclaredFunction "put"]
+  /\ cc (TTrait lookup) "put" [TUInt] = Untyped [TUndeclaredFunction "put"]
+  /\ cc (TContract example_contract) "get" [TUInt] = Untyped [TSelfCall]
+  /\ cc TNever "get" [TUInt] = Untyped [TTypeMismatch].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** In [.counter]: [(contract-call-raw? .registry put 0x01 u8)] is a
+    [(response (buff 8) (buff 8))], whatever [.registry] declares;
+    [(contract-call-raw? .registry put u1 u8)] is [type-mismatch], and
+    [(contract-call-raw? .counter put 0x01 u8)] [self-call]. *)
+Example contract_call_raw_examples :
+  contract_call_raw_type example_contract (TContract registry) (TBuff (SLit 1)) 8
+  = Typed (TResponse (TBuff (SLit 8)) (TBuff (SLit 8)))
+  /\ contract_call_raw_type example_contract (TContract registry) TUInt 8
+     = Untyped [TTypeMismatch]
+  /\ contract_call_raw_type example_contract (TContract example_contract) (TBuff (SLit 1)) 8
+     = Untyped [TSelfCall].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+End ContractCallExamples.
