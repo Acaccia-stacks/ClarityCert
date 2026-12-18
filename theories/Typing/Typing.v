@@ -833,13 +833,20 @@ End BaseExamples.
       [(list 0 S[0])];
     - a contract function's is inferred from its instance's body
       (2.6.4), a parameter here, [def_result], which typing the
-      contract's definitions provides. An error in the instance's body
-      is reported at the call (2.6.2), so [def_result] gives those
-      errors.
+      contract's definitions provides. An instance is the definition
+      under the substitution and, for a rest-parameter definition, the
+      number of its rest arguments: inside the body, the rest parameter
+      is a [(list N T)] with [N] that number (2.6.5), the bound of the
+      spread's list type for a spread ([rest_count]). An error in the
+      instance's body is reported at the call (2.6.2), so [def_result]
+      gives those errors; it gives no outcome ([None]) only where
+      typing the body would report no error, which it never does
+      ([Typing.Reports]).
     A function argument's instance is a function's, named at [k]
     parameters, so it has no rest arguments of its own beyond the one
-    that fills its rest parameter; [instance_result] is its result as
-    well, and resolution reads it. A function argument's instance is
+    that fills its rest parameter, a one-element list (2.6.2);
+    [instance_result] is its result as well, and resolution reads it.
+    A function argument's instance is
     its least instantiation at the types the call names it at, decided
     by the arguments alone (2.6.2): an error in its body is an error at
     the call, not a reason to reject the candidate. So, for resolution,
@@ -898,23 +905,44 @@ Definition rest_sum (ra : option rest_args) : option N :=
   | _ => None
   end.
 
+(** The number of rest arguments of an instance, the bound of the list
+    type for a spread, or none when the definition has no rest
+    parameter. *)
+Definition rest_count (ra : option rest_args) : option N :=
+  match ra with
+  | Some (RestArgs ts) => Some (N.of_nat (length ts))
+  | Some (RestSpread l) => Some (spread_bound l)
+  | None => None
+  end.
+
+(** The rest arguments of a function argument's instance: one when the
+    definition has a rest parameter. *)
+Definition fun_arg_rest_count (s : signature) : option N :=
+  match sg_rest s with
+  | Some _ => Some 1%N
+  | None => None
+  end.
+
 Section CallRule.
   Variable defs : trait_defs.
   Variable conforms : contract_id -> trait_id -> bool.
   Variable serialized_size : ty -> N.
-  Variable def_result : signature -> subst -> typed.
+  (** The outcome of typing a contract function's instance: its
+      definition, the substitution, and the number of its rest
+      arguments. *)
+  Variable def_result : signature -> subst -> option N -> option typed.
 
-  (** The result type of an instance with no rest arguments of its own
-      beyond those resolution gave it: a primitive's stated result, a
-      contract function's inferred one, and [never] when its body has a
-      type error, reported at the call instead. *)
+  (** The result type of a function argument's instance: a primitive's
+      stated result, a contract function's inferred one, and [never]
+      when its body has a type error, reported at the call instead. *)
   Definition instance_result (s : signature) (sb : subst) : option ty :=
     match sg_result s with
     | RStated t => apply_ty serialized_size sb None t
     | RInferred _ =>
-        match def_result s sb with
-        | Typed t => Some t
-        | Untyped _ _ => Some TNever
+        match def_result s sb (fun_arg_rest_count s) with
+        | Some (Typed t) => Some t
+        | Some (Untyped _ _) => Some TNever
+        | None => None
         end
     end.
 
@@ -930,7 +958,11 @@ Section CallRule.
             match named_args g qs' with
             | Some (fixed, ra) =>
                 match least_valueb defs conforms serialized_size g (map AValue fixed) ra with
-                | Some sb' => typed_errors (def_result g sb')
+                | Some sb' =>
+                    match def_result g sb' (rest_count ra) with
+                    | Some r => typed_errors r
+                    | None => []
+                    end
                 | None => []
                 end
             | None => []
@@ -946,13 +978,14 @@ Section CallRule.
     flat_map (fun pa => fun_arg_error sb (fst pa) (snd pa)) (combine (sg_params s) args).
 
   (** The result type of the instance a call resolves to: with the
-      call's rest arguments, for a primitive's size arithmetic; [None]
-      when a primitive's stated result is undefined there. *)
+      call's rest arguments, for a primitive's size arithmetic and a
+      contract function's rest parameter; [None] when a primitive's
+      stated result is undefined there, or [def_result] gives none. *)
   Definition call_result (s : signature) (sb : subst) (ra : option rest_args)
       : option typed :=
     match sg_result s with
     | RStated t => option_map Typed (apply_ty serialized_size sb (rest_sum ra) t)
-    | RInferred _ => Some (def_result s sb)
+    | RInferred _ => def_result s sb (rest_count ra)
     end.
 
   (** The type of a resolved call, or the errors of its instance's body
@@ -993,7 +1026,8 @@ Local Open Scope string_scope.
 #[local] Definition no_size : ty -> N := fun _ => 0%N.
 (** The results of contract functions, where there is none: never
     called, since no candidate infers its result. *)
-#[local] Definition no_results : signature -> subst -> typed := fun _ _ => Typed TNever.
+#[local] Definition no_results : signature -> subst -> option N -> option typed :=
+  fun _ _ _ => Some (Typed TNever).
 
 (** The type of a call in [ctx_x], with no contract function. *)
 #[local] Definition call_in (f : string) (cargs : list call_arg) (spread : option ty) :=
@@ -1057,14 +1091,15 @@ Proof. vm_compute. reflexivity. Qed.
      sg_rest := None; sg_result := RInferred "app"; sg_conds := [] |}.
 
 (** What typing the bodies of [h] and [app] gives each instance. *)
-#[local] Definition h_app_results (s : signature) (sb : subst) : typed :=
+#[local] Definition h_app_results (s : signature) (sb : subst) (_ : option N)
+    : option typed :=
   match sg_result s with
   | RInferred "h" =>
       match sb_sizes sb "M" with
-      | Some 2%N => Typed TBool
-      | _ => Untyped TTypeMismatch []
+      | Some 2%N => Some (Typed TBool)
+      | _ => Some (Untyped TTypeMismatch [])
       end
-  | _ => Typed TBool
+  | _ => Some (Typed TBool)
   end.
 
 (** A context with [h] and [app]. *)
@@ -1638,7 +1673,7 @@ Section DedicatedRules.
   Variable defs : trait_defs.
   Variable conforms : contract_id -> trait_id -> bool.
   Variable serialized_size : ty -> N.
-  Variable def_result : signature -> subst -> typed.
+  Variable def_result : signature -> subst -> option N -> option typed.
 
   Local Abbreviation call := (call_type defs conforms serialized_size def_result).
 
@@ -1964,7 +1999,7 @@ Section TypeExpr.
   Variable defs : trait_defs.
   Variable conforms : contract_id -> trait_id -> bool.
   Variable serialized_size : ty -> N.
-  Variable def_result : signature -> subst -> typed.
+  Variable def_result : signature -> subst -> option N -> option typed.
   Variable decls : fn_decls.
   (** The elaboration of a type written in the body, with the
       instance's substitution applied. *)

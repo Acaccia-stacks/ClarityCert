@@ -41,10 +41,13 @@ From ClarityCert Require Import
       below a list of it is a list of such, or [never]. Only [concat]
       states a result with [SzRestSum], and its rest parameter is
       [S[M]] ([prim_sigs_rest_seq]).
-    A contract function's result is inferred from its body ([def_result],
-    a parameter), and is always given: a type or the body's errors. The
-    functions a context holds are the contract's, whose results are
-    inferred ([def_sig_inferred]). *)
+    The functions a context holds satisfy the same ([fns_rest_seq]):
+    the contract's infer their results ([def_sig_rest_seq]), and a
+    function parameter states a result with no size arithmetic. A
+    contract function's result is inferred from its body ([def_result],
+    a parameter): it is assumed to have an outcome at every instance
+    ([def_result_defined]), which the contract's [def_result], built
+    from its definitions, is proved to have. *)
 
 (** [t] mentions [SzRestSum]. *)
 Fixpoint uses_rest_sum (t : sig_ty) : bool :=
@@ -102,15 +105,23 @@ Proof.
     intros [= <-]; reflexivity.
 Qed.
 
-(** The functions [ctx] holds infer their results: they are the
-    contract's ([def_sig_inferred]). *)
-Definition fns_inferred (ctx : tctx) : Prop :=
-  forall x gs g, tc_names ctx x = Some (EFunction gs) -> In g gs -> stated_result g = None.
+(** A contract function's signature satisfies [rest_seq]. *)
+Lemma def_sig_rest_seq (f : string) (params : list (param_kind ty)) (rest : option ty)
+    (g : signature) :
+  def_sig f params rest = Some g -> rest_seq g = true.
+Proof.
+  intros H. apply def_sig_inferred in H. unfold stated_result in H. unfold rest_seq.
+  destruct (sg_result g); [discriminate | reflexivity].
+Qed.
 
-(** Binding a value keeps the functions of a context inferring their
-    results. *)
-Lemma bind_value_fns_inferred (ctx ctx' : tctx) (x : string) (t : ty) :
-  fns_inferred ctx -> bind_value ctx x t = inl ctx' -> fns_inferred ctx'.
+(** The functions [ctx] holds satisfy [rest_seq]. *)
+Definition fns_rest_seq (ctx : tctx) : Prop :=
+  forall x gs g, tc_names ctx x = Some (EFunction gs) -> In g gs -> rest_seq g = true.
+
+(** Binding a value keeps the functions of a context satisfying
+    [rest_seq]. *)
+Lemma bind_value_fns_rest_seq (ctx ctx' : tctx) (x : string) (t : ty) :
+  fns_rest_seq ctx -> bind_value ctx x t = inl ctx' -> fns_rest_seq ctx'.
 Proof.
   unfold bind_value. destruct (prim_named x); [discriminate |].
   destruct (bind ctx x (EValue t)) as [c |] eqn:Eb; [| discriminate]. intros Hf [= <-].
@@ -302,29 +313,34 @@ Section CallDefined.
   Variable defs : trait_defs.
   Variable conforms : contract_id -> trait_id -> bool.
   Variable serialized_size : ty -> N.
-  Variable def_result : signature -> subst -> typed.
+  Variable def_result : signature -> subst -> option N -> option typed.
+
+  (** [def_result] has an outcome at every instance. It is a parameter
+      here; the contract's [def_result], built from its definitions in
+      the order of their calls, is proved to, from this module's
+      theorem at each step. *)
+  Hypothesis def_result_defined : forall s sb n, def_result s sb n <> None.
 
   (** The result of the instance a call resolves to is defined. *)
   Lemma call_result_defined (ctx : tctx) (f : string) (cargs : list call_arg)
       (spread : option ty) (s : signature) (args : list arg) (ra : option rest_args)
       (c : subst) :
-    fns_inferred ctx ->
+    fns_rest_seq ctx ->
     resolveb defs conforms serialized_size (instance_result serialized_size def_result)
       (call_candidates ctx f) cargs spread = Resolved s args ra c ->
     call_result serialized_size def_result s c ra <> None.
   Proof.
     intros Hf Hres. unfold call_result.
-    destruct (sg_result s) as [t | g] eqn:Er; [| discriminate].
+    destruct (sg_result s) as [t | g] eqn:Er; [| apply def_result_defined].
     apply resolveb_checked in Hres as [Hs Hc].
     unfold check_inst in Hc. apply andb_prop in Hc as [Hc _].
     apply andb_prop in Hc as [Hc _]. apply andb_prop in Hc as [Hc Hrest].
     apply andb_prop in Hc as [Ha _].
-    (* [s] is a primitive's signature: the context's functions infer
-       their results. *)
+    (* [s] is a function of the context or a primitive's signature. *)
     assert (Hseq : rest_seq s = true).
     { unfold call_candidates in Hs.
       destruct (tc_names ctx f) as [[] |] eqn:En; try contradiction.
-      - specialize (Hf f gs s En Hs). unfold stated_result in Hf. now rewrite Er in Hf.
+      - exact (Hf f gs s En Hs).
       - destruct (prim_named f) as [p |]; [exact (prim_rest_seq p s Hs) | contradiction]. }
     destruct (apply_ty serialized_size c (rest_sum ra) t) as [u |] eqn:Et; [discriminate |].
     exfalso. revert Et. apply apply_ty_defined.
@@ -339,7 +355,7 @@ Section CallDefined.
   (** A call has an outcome: a type or its errors. *)
   Theorem call_type_defined (ctx : tctx) (f : string) (cargs : list call_arg)
       (spread : option ty) :
-    fns_inferred ctx -> call_type defs conforms serialized_size def_result ctx f cargs spread <> None.
+    fns_rest_seq ctx -> call_type defs conforms serialized_size def_result ctx f cargs spread <> None.
   Proof.
     intros Hf. unfold call_type.
     destruct (tc_names ctx f) as [[] |] eqn:En, (prim_named f); try discriminate;
@@ -352,7 +368,7 @@ Section CallDefined.
 
   (** A form with a size argument has an outcome. *)
   Lemma prim_with_size_defined (ctx : tctx) (p : prim_with_size) (t : ty) (n : size_term) :
-    fns_inferred ctx ->
+    fns_rest_seq ctx ->
     prim_with_size_type defs conforms serialized_size def_result ctx p t n <> None.
   Proof.
     intros Hf. unfold prim_with_size_type. cbv zeta.
@@ -362,7 +378,7 @@ Section CallDefined.
 
   (** [from-consensus-buff?] has an outcome. *)
   Lemma from_consensus_buff_defined (ctx : tctx) (u t : ty) :
-    fns_inferred ctx ->
+    fns_rest_seq ctx ->
     from_consensus_buff_type defs conforms serialized_size def_result ctx u t <> None.
   Proof.
     intros Hf. unfold from_consensus_buff_type.
@@ -380,7 +396,7 @@ End CallDefined.
     has a type ([rule1], [rule2], [rule_all]), and the rules that call
     have an outcome ([call_type_defined]). A name bound in a [let] or a
     [match] arm keeps the context's functions the contract's
-    ([bind_value_fns_inferred]), so the induction holds in every scope;
+    ([bind_value_fns_rest_seq]), so the induction holds in every scope;
     a [let] binding that cannot be bound is itself reported, and stops
     the [let] there. *)
 
@@ -563,12 +579,12 @@ Proof. apply add_errors_reported. Qed.
     cannot be, which is reported. *)
 Lemma bound_arm_reported (serialized_size : ty -> N) (ctx : tctx) (x : string) (t : ty)
     (k : tctx -> outcome) :
-  fns_inferred ctx -> (forall c, fns_inferred c -> reported (k c)) ->
+  fns_rest_seq ctx -> (forall c, fns_rest_seq c -> reported (k c)) ->
   reported (bound_arm serialized_size ctx x t k).
 Proof.
   intros Hf Hk. unfold bound_arm.
   destruct (bind_value ctx x t) as [c | err] eqn:Eb; [| apply errors_only_reported].
-  apply add_errors_reported, Hk. exact (bind_value_fns_inferred ctx c x t Hf Eb).
+  apply add_errors_reported, Hk. exact (bind_value_fns_rest_seq ctx c x t Hf Eb).
 Qed.
 
 (** The allowances' arguments are reported when each argument
@@ -617,17 +633,21 @@ Section TypeExprReports.
   Variable defs : trait_defs.
   Variable conforms : contract_id -> trait_id -> bool.
   Variable serialized_size : ty -> N.
-  Variable def_result : signature -> subst -> typed.
+  Variable def_result : signature -> subst -> option N -> option typed.
   Variable decls : fn_decls.
   Variable elab_src : src_ty -> elab ty.
+
+  (** [def_result] has an outcome at every instance, as for
+      [call_type_defined]. *)
+  Hypothesis def_result_defined : forall s sb n, def_result s sb n <> None.
 
   Local Abbreviation te := (type_expr defs conforms serialized_size def_result decls elab_src).
 
   (** The outcomes of expressions that are each reported in every
       context of the contract's functions. *)
   Lemma map_reported (ctx : tctx) (in_fn : bool) (pos : size_position) (es : list expr) :
-    Forall (fun e => forall ctx in_fn pos, fns_inferred ctx -> reported (te ctx in_fn pos e)) es ->
-    fns_inferred ctx -> Forall reported (map (te ctx in_fn pos) es).
+    Forall (fun e => forall ctx in_fn pos, fns_rest_seq ctx -> reported (te ctx in_fn pos e)) es ->
+    fns_rest_seq ctx -> Forall reported (map (te ctx in_fn pos) es).
   Proof.
     intros H Hf. apply Forall_map. eapply Forall_impl; [| exact H]. cbv beta. eauto.
   Qed.
@@ -638,16 +658,16 @@ Section TypeExprReports.
   Definition let_inv (acc : option tctx * list outcome) : Prop :=
     Forall reported (snd acc)
     /\ match fst acc with
-       | Some c => fns_inferred c
+       | Some c => fns_rest_seq c
        | None => exists o, In o (snd acc) /\ o_type o = None
        end.
 
   (** Typing an expression in a context of the contract's functions
       reports every rejection. *)
   Theorem type_expr_reports :
-    forall e ctx in_fn pos, fns_inferred ctx -> reported (te ctx in_fn pos e).
+    forall e ctx in_fn pos, fns_rest_seq ctx -> reported (te ctx in_fn pos e).
   Proof.
-    apply (expr_ind (fun e => forall ctx in_fn pos, fns_inferred ctx -> reported (te ctx in_fn pos e)));
+    apply (expr_ind (fun e => forall ctx in_fn pos, fns_rest_seq ctx -> reported (te ctx in_fn pos e)));
       cbv beta.
     (* A literal. *)
     - intros l ctx in_fn pos Hf. cbn [type_expr]. apply limited_reported.
@@ -669,7 +689,7 @@ Section TypeExprReports.
         destruct (o_type (te c in_fn PosValue e1)) as [t |] eqn:Et.
         * destruct (bind_value c x t) as [c' | err] eqn:Eb; split; cbn [fst snd].
           -- apply Forall_app. split; [exact Hos | now constructor].
-          -- exact (bind_value_fns_inferred c c' x t Hc Eb).
+          -- exact (bind_value_fns_rest_seq c c' x t Hc Eb).
           -- apply Forall_app. split; [exact Hos |].
              constructor; [exact Ho | constructor; [apply errors_only_reported | constructor]].
           -- exists (errors_only [err]). split; [| reflexivity].
@@ -828,23 +848,23 @@ Section TypeExprReports.
       destruct (size_term_size ctx n);
         (apply with_result_reported; [constructor; auto |]); [| apply blames_some].
       apply blames_rule1; [now left |]. intros t.
-      apply blames_defined, prim_with_size_defined, Hf.
+      apply blames_defined, (prim_with_size_defined _ _ _ _ def_result_defined), Hf.
     (* [from-consensus-buff?]. *)
     - intros t e1 IH ctx in_fn pos Hf. cbn [type_expr]. apply limited_reported.
       apply add_errors_reported, with_result_reported;
         [constructor; [apply of_elab_reported | constructor; [auto | constructor]] |].
       apply blames_rule2; [cbn; tauto | cbn; tauto |]. intros u v.
-      apply blames_defined, from_consensus_buff_defined, Hf.
+      apply blames_defined, (from_consensus_buff_defined _ _ _ _ def_result_defined), Hf.
     (* [map]. *)
     - intros f e1 IH ctx in_fn pos Hf. cbn [type_expr]. apply limited_reported.
       destruct (arg_of_name ctx f).
       + apply with_result_reported; [constructor; auto |].
         apply blames_rule1; [now left |]. intros t.
-        apply blames_defined, call_type_defined, Hf.
+        apply blames_defined, (call_type_defined _ _ _ _ def_result_defined), Hf.
       + apply with_result_reported;
           [constructor; [apply name_outcome_reported | constructor; [auto | constructor]] |].
         apply blames_rule2; [cbn; tauto | cbn; tauto |]. intros u v.
-        apply blames_defined, call_type_defined, Hf.
+        apply blames_defined, (call_type_defined _ _ _ _ def_result_defined), Hf.
     (* An application. *)
     - intros f args sp IHargs IHsp ctx in_fn pos Hf. cbn [type_expr]. apply limited_reported.
       apply with_result_reported.
@@ -859,8 +879,8 @@ Section TypeExprReports.
         end.
         * destruct sp as [e1 |]; cbn [option_map].
           -- apply blames_rule1; [apply in_or_app; right; now left |]. intros t.
-             apply blames_defined, call_type_defined, Hf.
-          -- apply blames_defined, call_type_defined, Hf.
+             apply blames_defined, (call_type_defined _ _ _ _ def_result_defined), Hf.
+          -- apply blames_defined, (call_type_defined _ _ _ _ def_result_defined), Hf.
         * intros _. destruct (all_some_none _ _ Ec) as (r & Hr & Er).
           destruct r as [ca | o]; [discriminate |].
           exists o. split; [| destruct (o_type o); [discriminate | reflexivity]].
