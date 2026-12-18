@@ -117,6 +117,21 @@ Proof.
   rewrite (Hy y Hne) in Hg. exact (Hf y gs g Hg).
 Qed.
 
+(** Binding a name to an entry whose functions, if it has any, satisfy
+    [rest_seq] keeps the functions of a context satisfying it. *)
+Lemma bind_name_fns_rest_seq (ctx ctx' : tctx) (x : string) (e : entry) :
+  fns_rest_seq ctx ->
+  (forall gs g, e = EFunction gs -> In g gs -> rest_seq g = true) ->
+  bind_name ctx x e = inl ctx' -> fns_rest_seq ctx'.
+Proof.
+  unfold bind_name. destruct (prim_named x); [discriminate |].
+  destruct (bind ctx x e) as [c |] eqn:Eb; [| discriminate]. intros Hf He [= <-].
+  apply bind_names in Eb as (_ & Hx & Hy). intros y gs g Hg.
+  destruct (String.eqb_spec y x) as [-> | Hne].
+  - rewrite Hx in Hg. injection Hg as Hg. exact (He gs g Hg).
+  - rewrite (Hy y Hne) in Hg. exact (Hf y gs g Hg).
+Qed.
+
 (** Closes a premise of the induction hypothesis of [apply_ty_defined]
     from the case's own: a variable of a component is one of the type,
     and a component that mentions [SzRestSum] makes the type mention
