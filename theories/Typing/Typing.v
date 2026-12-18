@@ -2277,3 +2277,183 @@ Example type_expr_as :
 Proof. vm_compute. reflexivity. Qed.
 
 End TypeExprExamples.
+
+(** ** Coverage of [type_expr]
+
+    One example at least for each expression form and for each error
+    [type_expr] reports, in a context with a name of each kind. *)
+
+Section TypeExprCoverage.
+Local Open Scope string_scope.
+
+(** The contract [.counter] with the values [x : int],
+    [r : (trait .registry.lookup)], [b : (buff 9)], [p : principal],
+    [o : (optional uint)], [rs : (response int uint)],
+    [t : { a: int }], [n : (string-ascii 4)] and
+    [bs : (list 4 (buff 2))], the data variable [count] of type [uint],
+    the static constant [WIDTH] of [u8] and the size variable [N] at
+    [4]. *)
+#[local] Definition ctx_cov : tctx :=
+  {| tc_contract := example_contract;
+     tc_names := fun y =>
+       if String.eqb y "x" then Some (EValue TInt)
+       else if String.eqb y "r" then Some (EValue (TTrait lookup))
+       else if String.eqb y "b" then Some (EValue (TBuff (SLit 9)))
+       else if String.eqb y "p" then Some (EValue TPrincipal)
+       else if String.eqb y "o" then Some (EValue (TOptional TUInt))
+       else if String.eqb y "rs" then Some (EValue (TResponse TInt TUInt))
+       else if String.eqb y "t" then Some (EValue (TTuple [("a", TInt)]))
+       else if String.eqb y "n" then Some (EValue (TAscii (SLit 4)))
+       else if String.eqb y "bs" then Some (EValue (TList (SLit 4) (TBuff (SLit 2))))
+       else if String.eqb y "count" then Some (EDataVar TUInt)
+       else None;
+     tc_sizes := fun y => if String.eqb y "WIDTH" then Some 8%N
+                          else if String.eqb y "N" then Some 4%N else None |}.
+
+(** Elaboration in [.counter], where the host has the trait [lookup] of
+    [.registry]. *)
+#[local] Definition cov_elab : elab_ctx :=
+  {| ec_contract := example_contract; ec_aliases := fun _ => None; ec_traits := fun _ => false;
+     ec_external := lookup_defs; ec_values := fun _ => false;
+     ec_static_sizes := fun _ => None |}.
+
+(** Typing in [ctx_cov] in a function body, with the sizes [sz]. *)
+#[local] Definition tc (sz : ty -> N) : expr -> outcome :=
+  type_expr lookup_defs none_conform sz no_results ex_decls (elab_ty cov_elab) ctx_cov true
+    PosIntermediate.
+
+#[local] Definition tcv : expr -> outcome := tc no_size.
+
+#[local] Definition true_lit : expr := ELit (LBool true).
+#[local] Definition uint100 : expr := ELit (LUInt {| rval := 100%Z; rwf := eq_refl |}).
+#[local] Definition panic : expr := EApp "panic" [] None.
+#[local] Definition dot_registry : expr :=
+  ELit (LContract (ContractRel {| rval := "registry"; rwf := eq_refl |})).
+#[local] Definition dot_counter : expr :=
+  ELit (LContract (ContractRel {| rval := "counter"; rwf := eq_refl |})).
+
+(** [(match rs ((ok v) v) ((err e) 0))] is an [int];
+    [(match true (true 1) (false 0))] an [int];
+    [(and true (panic))] a [bool]; [(or 1 true)] is [type-mismatch];
+    [(err u1)] is a [(response never uint)]. *)
+Example coverage_control :
+  tcv (EMatchResponse (EName "rs") "v" (Body (EName "v") []) "e" (Body int0 []))
+  = typed_as TInt
+  /\ tcv (EMatchBool true_lit (Body int1 []) (Body int0 [])) = typed_as TInt
+  /\ tcv (EAnd true_lit panic []) = typed_as TBool
+  /\ tcv (EOr int1 true_lit []) = errors_only [TTypeMismatch]
+  /\ tcv (EErr uint1) = typed_as (TResponse TNever TUInt).
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** [(match x ((some v) v) (none 0))] is [wrong-match-arms];
+    [(match o ((some v) v) (none 0))] and [(list 1 u1)] are
+    [incompatible-types]. *)
+Example coverage_match_errors :
+  tcv (EMatchOptional (EName "x") "v" (Body (EName "v") []) (Body int0 []))
+  = errors_only [TWrongMatchArms]
+  /\ tcv (EMatchOptional (EName "o") "v" (Body (EName "v") []) (Body int0 []))
+     = errors_only [TIncompatibleTypes]
+  /\ tcv (EList [int1; uint1]) = errors_only [TIncompatibleTypes].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** [(get a (merge { a: 1 } { b: u1 }))] is an [int];
+    [{ a: 1, a: 2 }] is [duplicate-field], [(get c t)]
+    [no-such-field], and [(get a x)] [type-mismatch]. *)
+Example coverage_tuples :
+  tcv (EGet "a" (EMerge (ETuple [("a", int1)]) (ETuple [("b", uint1)]))) = typed_as TInt
+  /\ tcv (ETuple [("a", int1); ("a", int0)]) = errors_only [TDuplicateField "a"]
+  /\ tcv (EGet "c" (EName "t")) = errors_only [TNoSuchField "c"]
+  /\ tcv (EGet "a" (EName "x")) = errors_only [TTypeMismatch].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** [(var-get count)] passes the data variable as a reference and is a
+    [uint]; [(concat b bs...)] is a [(buff 17)]; [(map to-int (list u1 u2))]
+    a [(list 2 int)]. [(x 1)] is [not-a-function], [(+ 1)]
+    [arity-mismatch] and [no-matching-candidate], and
+    [(+ (panic) (panic))] [ambiguous-call]. *)
+Example coverage_calls :
+  tcv (EApp "var-get" [EName "count"] None) = typed_as TUInt
+  /\ tcv (EApp "concat" [EName "b"] (Some (EName "bs"))) = typed_as (TBuff (SLit 17))
+  /\ tcv (Ast.EMap "to-int" (EList [uint1; uint2])) = typed_as (TList (SLit 2) TInt)
+  /\ tcv (EApp "x" [int1] None) = errors_only [TNotAFunction "x"]
+  /\ tcv (EApp "+" [int1] None) = errors_only [TArityMismatch "+"; TNoMatchingCandidate "+"]
+  /\ tcv (EApp "+" [panic; panic] None) = errors_only [TAmbiguousCall "+"].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** [(contract-call? .registry get u1)] is a
+    [(response principal uint)]; [(contract-call? .registry get)] is
+    [arity-mismatch], [(contract-call? r put u1)]
+    [undeclared-function], and [(contract-call? .counter get u1)]
+    [self-call]. [(contract-call-raw? .registry put b u8)] is a
+    [(response (buff 8) (buff 8))]. *)
+Example coverage_contract_calls :
+  tcv (EContractCall dot_registry "get" [uint1]) = typed_as (TResponse TPrincipal TUInt)
+  /\ tcv (EContractCall dot_registry "get" []) = errors_only [TArityMismatch "get"]
+  /\ tcv (EContractCall (EName "r") "put" [uint1]) = errors_only [TUndeclaredFunction "put"]
+  /\ tcv (EContractCall dot_counter "get" [uint1]) = errors_only [TSelfCall]
+  /\ tcv (EContractCallRaw dot_registry "put" (EName "b")
+            (SizeTermUInt {| rval := 8%Z; rwf := eq_refl |}))
+     = typed_as (TResponse (TBuff (SLit 8)) (TBuff (SLit 8))).
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** [(as-contract? ((with-stx u100)) u1)] is a [(response uint uint)];
+    one [(with-pox)] more than the allowance limit is
+    [too-many-allowances]; [(restrict-assets? 1 () u1)] is
+    [type-mismatch], and
+    [(restrict-assets? p ((with-nft .registry n (list r))) u1)]
+    [not-storable]. *)
+Example coverage_allowances :
+  tcv (EAsContract (Allowances [WithStx uint100]) (Body uint1 []))
+  = typed_as (TResponse TUInt TUInt)
+  /\ tcv (EAsContract (Allowances (repeat WithPox (S (N.to_nat max_allowances))))
+            (Body uint1 []))
+     = errors_only [TTooManyAllowances]
+  /\ tcv (ERestrictAssets int1 [] (Body uint1 [])) = errors_only [TTypeMismatch]
+  /\ tcv (ERestrictAssets (EName "p") [WithNft dot_registry (EName "n") (EList [EName "r"])]
+            (Body uint1 []))
+     = errors_only [TNotStorable].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** [(as-max-len? b N)] is an [(optional (buff 4))];
+    [(as-max-len? b 4)] is [int-as-size], [(as-max-len? b x)]
+    [non-static-size], and [(uint-to-buff-be u1 u17)]
+    [size-out-of-range]. [(from-consensus-buff? int b)] is an
+    [(optional int)]; [(from-consensus-buff? (trait .registry.lookup) b)]
+    is [not-storable], and [(from-consensus-buff? (trait missing) b)]
+    [undefined-trait]. *)
+Example coverage_dedicated :
+  tcv (EPrimWithSize AsMaxLen (EName "b") (SizeTermName "N"))
+  = typed_as (TOptional (TBuff (SLit 4)))
+  /\ tcv (EPrimWithSize AsMaxLen (EName "b") (SizeTermInt {| rval := 4%Z; rwf := eq_refl |}))
+     = errors_only [TIntAsSize]
+  /\ tcv (EPrimWithSize AsMaxLen (EName "b") (SizeTermName "x"))
+     = errors_only [TNonStaticSize "x"]
+  /\ tcv (EPrimWithSize UIntToBuffBE uint1 (SizeTermUInt {| rval := 17%Z; rwf := eq_refl |}))
+     = errors_only [TSizeOutOfRange]
+  /\ tcv (EFromConsensusBuff SrcInt (EName "b")) = typed_as (TOptional TInt)
+  /\ tcv (EFromConsensusBuff
+            (SrcTrait (TraitLit (ContractRel {| rval := "registry"; rwf := eq_refl |}) "lookup"))
+            (EName "b"))
+     = errors_only [TNotStorable]
+  /\ tcv (EFromConsensusBuff (SrcTrait (TraitName "missing")) (EName "b"))
+     = errors_only [TElab (EUnknownTrait {| ti_contract := example_contract;
+                                            ti_name := "missing" |})].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** With a size of [int] one above the value size limit,
+    [(let ((y 1)) y)] binds a name too large: [value-too-large]; with
+    one above the intermediate limit, [1] itself is
+    [intermediate-too-large]. One [some] more than the depth limit
+    around [0] is [type-too-deep], at the outermost [some] only. *)
+Example coverage_limits :
+  tc (fun t => match t with TInt => N.succ max_value_size | _ => 1%N end)
+    (ELet [("y", int1)] (Body (EName "y") []))
+  = {| o_type := Some TInt; o_errors := [TValueTooLarge]; o_returns := [] |}
+  /\ tc (fun t => match t with TInt => N.succ max_intermediate_size | _ => 1%N end) int1
+     = {| o_type := Some TInt; o_errors := [TIntermediateTooLarge]; o_returns := [] |}
+  /\ tcv (Nat.iter (S (N.to_nat max_type_depth)) ESome int0)
+     = {| o_type := Some (Nat.iter (S (N.to_nat max_type_depth)) TOptional TInt);
+          o_errors := [TTypeTooDeep]; o_returns := [] |}.
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+End TypeExprCoverage.
