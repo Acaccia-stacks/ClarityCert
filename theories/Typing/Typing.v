@@ -390,10 +390,14 @@ Inductive entry :=
 | EFunction (gs : list signature).
 
 (** The contract being typed, which a relative contract literal [.c]
-    is read against (2.2), and the names in scope. *)
+    is read against (2.2); the names in scope; and the sizes the names
+    of size terms stand for (2.3.1): each static [uint] constant's value
+    (2.4.1), computed at analysis time, and each size variable's size
+    under the instance's substitution (2.6.2). *)
 Record tctx := {
   tc_contract : contract_id;
   tc_names : string -> option entry;
+  tc_sizes : string -> option N;
 }.
 
 (** The type of the value [x] denotes, if it denotes a value. *)
@@ -410,7 +414,8 @@ Definition bind (ctx : tctx) (x : string) (e : entry) : option tctx :=
   | Some _ => None
   | None =>
       Some {| tc_contract := tc_contract ctx;
-              tc_names := fun y => if String.eqb y x then Some e else tc_names ctx y |}
+              tc_names := fun y => if String.eqb y x then Some e else tc_names ctx y;
+              tc_sizes := tc_sizes ctx |}
   end.
 
 (** Binding fails exactly when the name is in scope. *)
@@ -481,7 +486,8 @@ Local Open Scope string_scope.
 (** A context of [example_contract] with the parameter [x : int]. *)
 #[local] Definition ctx_x : tctx :=
   {| tc_contract := example_contract;
-     tc_names := fun y => if String.eqb y "x" then Some (EValue TInt) else None |}.
+     tc_names := fun y => if String.eqb y "x" then Some (EValue TInt) else None;
+     tc_sizes := fun _ => None |}.
 
 (** [(let ((y u1)) ...)] in it binds [y]; [(let ((x u1)) ...)] would
     shadow [x], a static error (2.5.2). *)
@@ -555,7 +561,16 @@ Inductive type_error :=
 | TNotStorable
 (* [too-many-allowances]: more allowances in one [as-contract?] or
    [restrict-assets?] than the limit (2.8, C8). *)
-| TTooManyAllowances.
+| TTooManyAllowances
+(* [int-as-size]: a bare [int] literal where a size term is expected
+   (2.3.1, C11). *)
+| TIntAsSize
+(* [non-static-size]: a name [x] in a size term that is not a size
+   variable or a static [uint] constant (2.3.1, C12). *)
+| TNonStaticSize (x : string)
+(* [size-out-of-range]: a size term above the bound its primitive
+   states (3.4). *)
+| TSizeOutOfRange.
 
 Section ErrorClasses.
 Local Open Scope string_scope.
@@ -581,6 +596,9 @@ Definition type_error_class (e : type_error) : string :=
   | TSelfCall => "self-call"
   | TNotStorable => "not-storable"
   | TTooManyAllowances => "too-many-allowances"
+  | TIntAsSize => "int-as-size"
+  | TNonStaticSize _ => "non-static-size"
+  | TSizeOutOfRange => "size-out-of-range"
   end.
 
 End ErrorClasses.
@@ -1018,7 +1036,8 @@ Proof. vm_compute. reflexivity. Qed.
   {| tc_contract := example_contract;
      tc_names := fun y => if String.eqb y "h" then Some (EFunction [h_sig])
                           else if String.eqb y "app" then Some (EFunction [app_sig])
-                          else None |}.
+                          else None;
+     tc_sizes := fun _ => None |}.
 
 (** [(app h 0x0102)] is a [bool]: [N := 2], and [h] at [(buff 2)]
     type-checks. [(app h 0x)] is a type error at the call: [N := 0], the
@@ -1530,3 +1549,136 @@ Example restrict_assets_examples :
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 End AllowanceExamples.
+
+(** ** The rules of the dedicated primitive forms
+
+    Six primitives take a size or a type argument, and [map] has a
+    keyword for its name, so their calls have their own forms (2.5.5,
+    3.3, 3.4). Each is a call of the primitive, resolved as any call
+    ([call_type]), with the size or type as an argument
+    ([CallSize], [CallType]):
+    - [(as-max-len? e M)] and [(uint-to-buff-be e W)] and the three
+      other [*-to-buff-*] forms take a size term (2.3.1), which gives a
+      size ([size_term_size]): a [uint] literal its value, a name the
+      value of the static [uint] constant or the size of the size
+      variable it names ([tc_sizes]). A bare [int] literal there is
+      [int-as-size] (C11), and another name [non-static-size] (C12). A
+      size above the bound the primitive states, 16 for the width of
+      the [*-to-buff-*] forms (3.4), is [size-out-of-range]: the
+      signatures state the bound as a condition ([CSizeAtMost]), and
+      the form reports it instead of resolution's
+      [no-matching-candidate].
+    - [(from-consensus-buff? T e)] takes a type, [T] elaborated with the
+      instance's substitution applied, which MUST be storable (3.4), or
+      [not-storable] (C4): the signature states it as a condition
+      ([CStorable]), and the form reports it instead of resolution's.
+    - [(map f xs)] is the call of [map] with the arguments [f] and
+      [xs], as an application writes them ([arg_of_name]): the form
+      only fixes their number (3.3), so it needs no rule of its own.
+    The type written in [from-consensus-buff?] is also subject to the
+    value size limit (2.3.1), checked with the other size limits. *)
+
+(** The size a size term gives in [ctx], or its error. *)
+Definition size_term_size (ctx : tctx) (n : size_term) : N + type_error :=
+  match n with
+  | SizeTermUInt u => inl (Z.to_N (rval u))
+  | SizeTermInt _ => inr TIntAsSize
+  | SizeTermName x =>
+      match tc_sizes ctx x with
+      | Some k => inl k
+      | None => inr (TNonStaticSize x)
+      end
+  end.
+
+(** The primitive a form with a size argument calls. *)
+Definition prim_with_size_name (p : prim_with_size) : string :=
+  match p with
+  | AsMaxLen => "as-max-len?"
+  | UIntToBuffBE => "uint-to-buff-be"
+  | UIntToBuffLE => "uint-to-buff-le"
+  | IntToBuffBE => "int-to-buff-be"
+  | IntToBuffLE => "int-to-buff-le"
+  end.
+
+(** [size-out-of-range] when a candidate bounds a size below [n]: the
+    primitives with a size argument bound that size only. *)
+Definition size_bound_errors (gs : list signature) (n : N) : list type_error :=
+  if existsb (fun s => existsb (fun c => match c with
+                                         | CSizeAtMost _ b => (b <? n)%N
+                                         | CStorable _ => false
+                                         end) (sg_conds s)) gs
+  then [TSizeOutOfRange] else [].
+
+Section DedicatedRules.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable def_result : signature -> subst -> typed.
+
+  Local Abbreviation call := (call_type defs conforms serialized_size def_result).
+
+  (** [(p e n)] in [ctx], with [e : t] and the size term [n]. *)
+  Definition prim_with_size_type (ctx : tctx) (p : prim_with_size) (t : ty) (n : size_term)
+      : typed :=
+    let f := prim_with_size_name p in
+    match size_term_size ctx n with
+    | inr e => Untyped [e]
+    | inl k =>
+        match size_bound_errors (call_candidates ctx f) k with
+        | [] => call ctx f [CallValue t; CallSize k] None
+        | es => Untyped es
+        end
+    end.
+
+  (** [(from-consensus-buff? T e)] in [ctx], with [T] elaborated to [u]
+      and [e : t]. *)
+  Definition from_consensus_buff_type (ctx : tctx) (u t : ty) : typed :=
+    if storable u
+    then call ctx "from-consensus-buff?" [CallType u; CallValue t] None
+    else Untyped [TNotStorable].
+End DedicatedRules.
+
+Section DedicatedExamples.
+Local Open Scope string_scope.
+
+(** A context with the static constant [WIDTH], of [u8], and the size
+    variable [N] of the instance at [4]. *)
+#[local] Definition ctx_sizes : tctx :=
+  {| tc_contract := example_contract;
+     tc_names := tc_names ctx_x;
+     tc_sizes := fun y => if String.eqb y "WIDTH" then Some 8%N
+                          else if String.eqb y "N" then Some 4%N else None |}.
+
+#[local] Definition pws := prim_with_size_type no_defs none_conform no_size no_results ctx_sizes.
+
+(** With [s : (buff 10)]: [(as-max-len? s u4)] is an
+    [(optional (buff 4))], and so is [(as-max-len? s N)];
+    [(uint-to-buff-be u1 WIDTH)] is a [(buff 8)];
+    [(as-max-len? s 4)] is [int-as-size], [(as-max-len? s x)], [x] a
+    parameter, [non-static-size], and [(uint-to-buff-be u1 u17)]
+    [size-out-of-range]. *)
+Example prim_with_size_examples :
+  pws AsMaxLen (TBuff (SLit 10)) (SizeTermUInt {| rval := 4%Z; rwf := eq_refl |})
+  = Typed (TOptional (TBuff (SLit 4)))
+  /\ pws AsMaxLen (TBuff (SLit 10)) (SizeTermName "N") = Typed (TOptional (TBuff (SLit 4)))
+  /\ pws UIntToBuffBE TUInt (SizeTermName "WIDTH") = Typed (TBuff (SLit 8))
+  /\ pws AsMaxLen (TBuff (SLit 10)) (SizeTermInt {| rval := 4%Z; rwf := eq_refl |})
+     = Untyped [TIntAsSize]
+  /\ pws AsMaxLen (TBuff (SLit 10)) (SizeTermName "x") = Untyped [TNonStaticSize "x"]
+  /\ pws UIntToBuffBE TUInt (SizeTermUInt {| rval := 17%Z; rwf := eq_refl |})
+     = Untyped [TSizeOutOfRange].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** With [b : (buff 9)]: [(from-consensus-buff? int b)] is an
+    [(optional int)]; [(from-consensus-buff? (trait extension) b)] is
+    [not-storable]. *)
+Example from_consensus_buff_examples :
+  from_consensus_buff_type no_defs none_conform no_size no_results ctx_sizes TInt
+    (TBuff (SLit 9))
+  = Typed (TOptional TInt)
+  /\ from_consensus_buff_type no_defs none_conform no_size no_results ctx_sizes
+       (TTrait example_trait) (TBuff (SLit 9))
+     = Untyped [TNotStorable].
+Proof. vm_compute. split; reflexivity. Qed.
+
+End DedicatedExamples.
