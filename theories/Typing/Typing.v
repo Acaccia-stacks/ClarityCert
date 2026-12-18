@@ -570,7 +570,16 @@ Inductive type_error :=
 | TNonStaticSize (x : string)
 (* [size-out-of-range]: a size term above the bound its primitive
    states (3.4). *)
-| TSizeOutOfRange.
+| TSizeOutOfRange
+(* [value-too-large]: a type over the value size limit where that limit
+   applies (2.3.1, 2.8). *)
+| TValueTooLarge
+(* [intermediate-too-large]: a type over the intermediate size limit
+   where that limit applies (2.3.1, 2.8). *)
+| TIntermediateTooLarge
+(* [type-too-deep]: a type nested deeper than the type depth limit
+   (2.3.1, 2.8). *)
+| TTypeTooDeep.
 
 Section ErrorClasses.
 Local Open Scope string_scope.
@@ -599,6 +608,9 @@ Definition type_error_class (e : type_error) : string :=
   | TIntAsSize => "int-as-size"
   | TNonStaticSize _ => "non-static-size"
   | TSizeOutOfRange => "size-out-of-range"
+  | TValueTooLarge => "value-too-large"
+  | TIntermediateTooLarge => "intermediate-too-large"
+  | TTypeTooDeep => "type-too-deep"
   end.
 
 End ErrorClasses.
@@ -1283,8 +1295,10 @@ End LetExamples.
       [(buff N)], or [type-mismatch]. [M] is a size term (2.3.1), which
       gives the size [m], and the call has type
       [(response (buff m) (buff m))].
-    The values passed to [contract-call?] are also subject to the value
-    size limit (2.3.1), checked with the other size limits. *)
+    A value passed to [contract-call?] is passed at the callee's
+    declared parameter type (2.5.8), which its [abi.types] keeps within
+    the value size limit (08-value-interpretation 5.1); the argument is
+    an expression like any other for the size limits (2.3.1). *)
 
 (** The functions other contracts declare in the [functions] of their
     [abi.types] (08-value-interpretation 5.1), which the host provides:
@@ -1434,7 +1448,7 @@ End ContractCallExamples.
       by subtyping, or [type-mismatch]: an [amount] a [uint], a
       [contract] a [principal], a [token-name] a [(string-ascii N)] with
       [N] at most the identifier limit (2.8), so a subtype of
-      [(string-ascii 128)];
+      [(string-ascii L)], [L] that limit ([max_identifier_length]);
     - [identifiers] is a [(list N T)] with [T] storable: a list type, or
       [type-mismatch], whose element type is storable, or [not-storable]
       (C4). As for a primitive whose type variable must be storable
@@ -1442,7 +1456,8 @@ End ContractCallExamples.
       one it admits: a list of trait values is not storable, though
       [principal] is above its elements;
     - [owner] is a [principal], or [type-mismatch];
-    - there are at most 128 allowances (2.8), or [too-many-allowances]
+    - there are at most as many allowances as the allowance limit
+      ([max_allowances], 2.8), or [too-many-allowances]
       (C8). [(with-all-assets-unsafe)] is the only allowance of its
       list and only in [as-contract?], which the grammar encodes;
     - the form has type [(response T uint)], with [T] the type of the
@@ -1519,13 +1534,15 @@ Local Open Scope string_scope.
 
 (** [(as-contract? ((with-stx u100)) u1)] is a [(response uint uint)],
     and so is [(as-contract? ((with-all-assets-unsafe)) u1)];
-    [(as-contract? ((with-stx 100)) u1)] is [type-mismatch], and 129
-    [(with-pox)] allowances are [too-many-allowances]. *)
+    [(as-contract? ((with-stx 100)) u1)] is [type-mismatch], and one
+    [(with-pox)] more than the allowance limit is
+    [too-many-allowances]. *)
 Example as_contract_examples :
   ac (Allowances [WithStx TUInt]) TUInt = Typed (TResponse TUInt TUInt)
   /\ ac AllAssetsUnsafe TUInt = Typed (TResponse TUInt TUInt)
   /\ ac (Allowances [WithStx TInt]) TUInt = Untyped [TTypeMismatch]
-  /\ ac (Allowances (repeat WithPox 129)) TUInt = Untyped [TTooManyAllowances].
+  /\ ac (Allowances (repeat WithPox (S (N.to_nat max_allowances)))) TUInt
+     = Untyped [TTooManyAllowances].
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 (** With [token] the contract [.token], [p : principal] and
@@ -1533,7 +1550,8 @@ Proof. vm_compute. repeat split; reflexivity. Qed.
     [(restrict-assets? p ((with-ft .token "coin" u10)) u1)] and
     [(restrict-assets? p ((with-nft .token "item" (list u1 u2))) u1)]
     are [(response uint uint)]; [(restrict-assets? 1 () u1)] is
-    [type-mismatch], so is a token name of 129 characters, and
+    [type-mismatch], so is a token name one character longer than the
+    identifier limit, and
     [(with-nft .token "item" (list r))] is [not-storable]. *)
 Example restrict_assets_examples :
   let token := TContract {| ci_issuer := example_principal; ci_name := "token";
@@ -1542,7 +1560,8 @@ Example restrict_assets_examples :
   /\ ra TPrincipal [WithNft token (TAscii (SLit 4)) (TList (SLit 2) TUInt)] TUInt
      = Typed (TResponse TUInt TUInt)
   /\ ra TInt [] TUInt = Untyped [TTypeMismatch]
-  /\ ra TPrincipal [WithFt token (TAscii (SLit 129)) TUInt] TUInt = Untyped [TTypeMismatch]
+  /\ ra TPrincipal [WithFt token (TAscii (SLit (N.succ max_identifier_length))) TUInt] TUInt
+     = Untyped [TTypeMismatch]
   /\ ra TPrincipal [WithNft token (TAscii (SLit 4)) (TList (SLit 1) (TTrait example_trait))]
        TUInt
      = Untyped [TNotStorable].
@@ -1682,3 +1701,88 @@ Example from_consensus_buff_examples :
 Proof. vm_compute. split; reflexivity. Qed.
 
 End DedicatedExamples.
+
+(** ** The size limits
+
+    Two limits apply to a type's [serialized-size], by where the type
+    occurs (2.3.1, 2.8):
+    - the value size limit, to the type of every name, a [let] or
+      [match] binding or a parameter of a function, not of a macro; to
+      every function result; and to every type written in source;
+    - the intermediate size limit, to the type of every other
+      expression: a primitive's argument, a list or tuple under
+      construction, or a macro's argument, checked where it lands after
+      expansion.
+    A value written to storage, emitted in an event or passed to
+    [contract-call?] is so at a declared type: the storage definition's
+    or the event's, written in source and so within the value size
+    limit (3.10), or the callee's parameter type, which its [abi.types]
+    keeps within it (2.5.8; 08-value-interpretation 5.1). The argument
+    that gives the value is an expression like any other.
+
+    Every type is also nested at most as deep as the type depth limit
+    (2.3.1, 2.8). Nesting depth is counted the same way everywhere
+    (08-value-interpretation 3): it is the height of the type
+    ([ty_height]), [0] for a type with no component, as [never], [int],
+    [uint], [bool], a buffer or a string, and one more than its deepest
+    component for a list, an optional, a response or a tuple.
+
+    A type over the limit of its position is [value-too-large] or
+    [intermediate-too-large], and one nested too deep is
+    [type-too-deep]. Typing an expression ([type_expr]) decides each
+    type's position; this section gives the check ([limit_errors]). *)
+
+(** Where a type occurs, for the size limits. *)
+Inductive size_position := PosValue | PosIntermediate.
+
+(** The size limit of a position. *)
+Definition position_limit (p : size_position) : N :=
+  match p with
+  | PosValue => max_value_size
+  | PosIntermediate => max_intermediate_size
+  end.
+
+(** The error of a type over the size limit of a position. *)
+Definition too_large (p : size_position) : type_error :=
+  match p with
+  | PosValue => TValueTooLarge
+  | PosIntermediate => TIntermediateTooLarge
+  end.
+
+Section SizeLimits.
+  Variable serialized_size : ty -> N.
+
+  (** The errors of a type at a position: [type-too-deep] beyond the
+      depth limit, and the position's error beyond its size limit. *)
+  Definition limit_errors (p : size_position) (t : ty) : list type_error :=
+    (if (max_type_depth <? N.of_nat (ty_height t))%N then [TTypeTooDeep] else [])
+    ++ (if (position_limit p <? serialized_size t)%N then [too_large p] else []).
+End SizeLimits.
+
+Section SizeLimitExamples.
+
+(** For the examples, a size that is a buffer's bound and [1] for any
+    other type. *)
+#[local] Definition buff_size (t : ty) : N :=
+  match t with TBuff (SLit n) => n | _ => 1%N end.
+
+#[local] Definition lim := limit_errors buff_size.
+
+(** With [V] the value size limit and [I] the intermediate one:
+    a [(buff V)] is within both limits, and a [(buff V+1)] within the
+    intermediate one only: it may be a primitive's argument, not a
+    [let] binding. A [(buff I+1)] is within neither. [int] has depth
+    [0], so as many [optional]s around it as the depth limit are within
+    it, and one more is [type-too-deep] at any position. *)
+Example limit_examples :
+  lim PosValue (TBuff (SLit max_value_size)) = []
+  /\ lim PosValue (TBuff (SLit (N.succ max_value_size))) = [TValueTooLarge]
+  /\ lim PosIntermediate (TBuff (SLit (N.succ max_value_size))) = []
+  /\ lim PosIntermediate (TBuff (SLit (N.succ max_intermediate_size)))
+     = [TIntermediateTooLarge]
+  /\ lim PosIntermediate (Nat.iter (N.to_nat max_type_depth) TOptional TInt) = []
+  /\ lim PosIntermediate (Nat.iter (S (N.to_nat max_type_depth)) TOptional TInt)
+     = [TTypeTooDeep].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+End SizeLimitExamples.
