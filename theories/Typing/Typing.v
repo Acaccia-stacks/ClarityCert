@@ -583,6 +583,9 @@ Inductive type_error :=
 (* [not-a-value]: a name of a function, map, variable, token or event
    where a value is expected (2.5.1). *)
 | TNotAValue (x : string)
+(* [public-result-not-response]: a [define-public] whose result type
+   is not a [response] type (2.4.1, 2.6.4). *)
+| TPublicResultNotResponse
 (* An error of a type written in an expression, by its own class
    ([elab_error_class]). *)
 | TElab (e : elab_error).
@@ -618,6 +621,7 @@ Definition type_error_class (e : type_error) : string :=
   | TIntermediateTooLarge => "intermediate-too-large"
   | TTypeTooDeep => "type-too-deep"
   | TNotAValue _ => "not-a-value"
+  | TPublicResultNotResponse => "public-result-not-response"
   | TElab e => elab_error_class e
   end.
 
@@ -2500,3 +2504,95 @@ Example coverage_limits :
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 End TypeExprCoverage.
+
+(** ** Result type inference
+
+    A function's result type is not written in source: it is inferred
+    for each instance from its body (2.6.4). The result type of an
+    instance whose body has the type [t], and whose [return]s have the
+    operand types [rs] ([type_expr]'s returns), is [lub(t, rs...)]:
+    - every [return] counts, reachable or not, and one whose operand is
+      a [never] contributes [never], which the lub absorbs (2.3.3);
+    - no lub is [incompatible-types];
+    - a [define-public]'s result type MUST be a [response] type, or
+      [public-result-not-response]; [never] is not one, so a public
+      function whose every path aborts states its interface with [as]
+      (2.5.10). A read-only or private function's result may be any
+      type, [never] included;
+    - the result type is subject to the value size limit, as every
+      function result, and to the type depth limit (2.3.1).
+    The result type may contain [never] (2.3.4): a function with no
+    [err] path has the error type [never]. *)
+
+Section ResultRule.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+
+  (** [public-result-not-response] when the function is public and its
+      result type [r] is not a [response] type. *)
+  Definition public_errors (public : bool) (r : ty) : list type_error :=
+    if public && negb (is_response r) then [TPublicResultNotResponse] else [].
+
+  (** The result type of an instance, public or not, whose body has the
+      type [t] and whose [return]s have the operand types [rs]. *)
+  Definition result_type (public : bool) (t : ty) (rs : list ty) : typed :=
+    match join_list defs conforms (t :: rs) with
+    | None => Untyped TIncompatibleTypes []
+    | Some r =>
+        match public_errors public r ++ limit_errors serialized_size PosValue r with
+        | [] => Typed r
+        | e :: es => Untyped e es
+        end
+    end.
+End ResultRule.
+
+Section ResultExamples.
+
+(** The result type of an instance of a public function or not, with
+    no trait, no conformance and every size [0]. *)
+#[local] Definition result (public : bool) : ty -> list ty -> typed :=
+  result_type no_defs none_conform no_size public.
+
+(** [(define-public (f) (begin (if c (return (err u1)) false) (ok true)))]:
+    the body is a [(response bool never)], the [return] a
+    [(response never uint)], and the result their lub,
+    [(response bool uint)]. Without the [return], the result is
+    [(response bool never)]: [f] has no [err] path. *)
+Example result_examples :
+  result true (TResponse TBool TNever) [TResponse TNever TUInt]
+  = Typed (TResponse TBool TUInt)
+  /\ result true (TResponse TBool TNever) [] = Typed (TResponse TBool TNever).
+Proof. vm_compute. split; reflexivity. Qed.
+
+(** [(define-public (f) (panic))] is [public-result-not-response]: its
+    result is [never]. [(define-read-only (f) (panic))] has the result
+    [never], and [(define-public (f) (as (response bool uint) (panic)))]
+    the result [(response bool uint)]. *)
+Example result_never :
+  result true TNever [] = Untyped TPublicResultNotResponse []
+  /\ result false TNever [] = Typed TNever
+  /\ result true (TResponse TBool TUInt) [] = Typed (TResponse TBool TUInt).
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** [(define-private (f) (begin (if c (return u1) false) 1))] is
+    [incompatible-types]: [int] and [uint] have no lub. A [return] of
+    [(panic)] contributes [never], and [(define-private (g)
+    (begin (if c (return (panic)) false) 1))] has the result [int]. *)
+Example result_lub :
+  result false TInt [TUInt] = Untyped TIncompatibleTypes []
+  /\ result false TInt [TNever] = Typed TInt.
+Proof. vm_compute. split; reflexivity. Qed.
+
+(** With a size of [int] one above the value size limit, a function
+    returning [1] is [value-too-large]; one [optional] more than the
+    depth limit around [int] is [type-too-deep]. *)
+Example result_limits :
+  result_type no_defs none_conform
+    (fun t => match t with TInt => N.succ max_value_size | _ => 1%N end) false TInt []
+  = Untyped TValueTooLarge []
+  /\ result false (Nat.iter (S (N.to_nat max_type_depth)) TOptional TInt) []
+     = Untyped TTypeTooDeep [].
+Proof. vm_compute. split; reflexivity. Qed.
+
+End ResultExamples.
