@@ -579,7 +579,13 @@ Inductive type_error :=
 | TIntermediateTooLarge
 (* [type-too-deep]: a type nested deeper than the type depth limit
    (2.3.1, 2.8). *)
-| TTypeTooDeep.
+| TTypeTooDeep
+(* [not-a-value]: a name of a function, map, variable, token or event
+   where a value is expected (2.5.1). *)
+| TNotAValue (x : string)
+(* An error of a type written in an expression, by its own class
+   ([elab_error_class]). *)
+| TElab (e : elab_error).
 
 Section ErrorClasses.
 Local Open Scope string_scope.
@@ -611,6 +617,8 @@ Definition type_error_class (e : type_error) : string :=
   | TValueTooLarge => "value-too-large"
   | TIntermediateTooLarge => "intermediate-too-large"
   | TTypeTooDeep => "type-too-deep"
+  | TNotAValue _ => "not-a-value"
+  | TElab e => elab_error_class e
   end.
 
 End ErrorClasses.
@@ -1786,3 +1794,486 @@ Example limit_examples :
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 End SizeLimitExamples.
+
+(** ** Typing an expression
+
+    [type_expr] types an expression of an instance body: it types the
+    operands, then applies the rule of the form, as the sections above
+    state them. Macros are expanded before typing (2.6.3), so no call
+    names one. Its outcome ([outcome]) is
+    - the expression's type, when it has one;
+    - the errors found in it: those of its operands, and those of its
+      own rule when every operand has a type. A rule whose operand has
+      no type reports nothing of its own: the error is the operand's
+      (5.4);
+    - the types of the [return]s in it, which the enclosing function's
+      result gathers (2.6.4).
+    Every error reported is one the expression has, but not every one:
+    where a name cannot be bound, as a [let] binding that has no type or
+    rebinds a name, what follows in its scope is not typed, since every
+    use of the name would report an error that is not where a rule is
+    broken (5.4).
+
+    What each form adds to its rule:
+    - a name (2.5.1) has the type of the value it denotes. A name of a
+      function, a storage definition, a token, an event or a primitive
+      is [not-a-value], and one that names nothing [undefined-name];
+    - in an application (2.5.5), and in [(map f xs)], an argument that
+      names a function, a storage definition, a token or an event is a
+      reference or function argument ([arg_of_name]); every other
+      argument is a value, of its type;
+    - the expression a [let] binds and the name a [match] arm binds are
+      at the value size limit, and every expression at the intermediate
+      one (2.3.1), except a [let]-bound expression, which is the name's;
+      a type written in [as] or [from-consensus-buff?] is at the value
+      size limit, as every type written in source. The written type is
+      elaborated with the instance's substitution applied
+      ([elab_src]), and its errors are reported as they are
+      ([TElab]);
+    - a [match] arm that binds a name is typed in the context with it,
+      the scrutinee's component its type. An arm is typed only when the
+      scrutinee has the type its pair of arms requires, since it is the
+      scrutinee that gives the bound name its type;
+    - [(return e)] adds the type of [e] to the returns. *)
+
+(** What typing an expression gives. *)
+Record outcome := {
+  o_type : option ty;
+  o_errors : list type_error;
+  o_returns : list ty;
+}.
+
+(** The outcome of a form whose operands have the outcomes [os] and
+    whose rule, applied to their types, gives [r]: the operands' errors
+    and returns, and the rule's type or errors when every operand has a
+    type. *)
+Definition with_rule (os : list outcome) (r : list ty -> typed) : outcome :=
+  let es := flat_map o_errors os in
+  let rs := flat_map o_returns os in
+  match all_some o_type os with
+  | Some ts =>
+      match r ts with
+      | Typed t => {| o_type := Some t; o_errors := es; o_returns := rs |}
+      | Untyped es' => {| o_type := None; o_errors := es ++ es'; o_returns := rs |}
+      end
+  | None => {| o_type := None; o_errors := es; o_returns := rs |}
+  end.
+
+(** [o] with the errors [es] added. *)
+Definition add_errors (es : list type_error) (o : outcome) : outcome :=
+  {| o_type := o_type o; o_errors := o_errors o ++ es; o_returns := o_returns o |}.
+
+(** The errors [es], with no type. *)
+Definition errors_only (es : list type_error) : outcome :=
+  {| o_type := None; o_errors := es; o_returns := [] |}.
+
+(** [o], after the outcomes [os] of what precedes it in its scope: their
+    errors and returns too. *)
+Definition after (os : list outcome) (o : outcome) : outcome :=
+  {| o_type := o_type o; o_errors := flat_map o_errors os ++ o_errors o;
+     o_returns := flat_map o_returns os ++ o_returns o |}.
+
+(** [o] with the type of [(return e)], [e] of outcome [o]: [never] in a
+    function body, and the type of [e] added to the returns. *)
+Definition returned (in_function : bool) (o : outcome) : outcome :=
+  let r := with_rule [o] (fun _ => return_type in_function) in
+  {| o_type := o_type r; o_errors := o_errors r;
+     o_returns := o_returns r ++ match o_type o with Some t => [t] | None => [] end |}.
+
+(** The outcome of an elaborated type. *)
+Definition of_elab (r : elab ty) : outcome :=
+  match r with
+  | Ok t => {| o_type := Some t; o_errors := []; o_returns := [] |}
+  | Err e es => errors_only (map TElab (e :: es))
+  end.
+
+(** The type of a name in value position. *)
+Definition name_type (ctx : tctx) (x : string) : typed :=
+  match tc_names ctx x with
+  | Some (EValue t) => Typed t
+  | Some _ => Untyped [TNotAValue x]
+  | None =>
+      match prim_named x with
+      | Some _ => Untyped [TNotAValue x]
+      | None => Untyped [TUndefinedName x]
+      end
+  end.
+
+(** A rule of one or two operands, as a rule of the list of their
+    types. *)
+Definition rule1 (f : ty -> typed) (ts : list ty) : typed :=
+  match ts with [t] => f t | _ => Untyped [] end.
+
+Definition rule2 (f : ty -> ty -> typed) (ts : list ty) : typed :=
+  match ts with [t; u] => f t u | _ => Untyped [] end.
+
+(** The outcome of a body whose expressions have the outcomes
+    [o :: os]. *)
+Definition body_outcome (o : outcome) (os : list outcome) : outcome :=
+  with_rule (o :: os) (fun ts => match ts with t :: ts' => body_type t ts' | [] => Untyped [] end).
+
+(** The types of an allowance's arguments, when each has one. *)
+Definition allowance_types (a : allowance outcome) : option (allowance ty) :=
+  match a with
+  | WithStx x => option_map WithStx (o_type x)
+  | WithStaking x => option_map WithStaking (o_type x)
+  | WithFt c n x =>
+      match o_type c, o_type n, o_type x with
+      | Some c', Some n', Some x' => Some (WithFt c' n' x')
+      | _, _, _ => None
+      end
+  | WithNft c n ids =>
+      match o_type c, o_type n, o_type ids with
+      | Some c', Some n', Some ids' => Some (WithNft c' n' ids')
+      | _, _, _ => None
+      end
+  | WithPox => Some WithPox
+  end.
+
+Section TypeExpr.
+  Variable defs : trait_defs.
+  Variable conforms : contract_id -> trait_id -> bool.
+  Variable serialized_size : ty -> N.
+  Variable def_result : signature -> subst -> typed.
+  Variable decls : fn_decls.
+  (** The elaboration of a type written in the body, with the
+      instance's substitution applied. *)
+  Variable elab_src : src_ty -> elab ty.
+
+  Local Abbreviation call := (call_type defs conforms serialized_size def_result).
+
+  (** [o] with the errors of its type at the position [p]. *)
+  Definition limited (p : size_position) (o : outcome) : outcome :=
+    add_errors (match o_type o with
+                | Some t => limit_errors serialized_size p t
+                | None => []
+                end) o.
+
+  (** The outcome of an arm whose body is typed in [ctx] with [x : t]
+      bound, as the outcome [o'] the typing [k] gives in the extended
+      context. *)
+  Definition bound_arm (ctx : tctx) (x : string) (t : ty) (k : tctx -> outcome) : outcome :=
+    match bind_value ctx x t with
+    | inl ctx' => add_errors (limit_errors serialized_size PosValue t) (k ctx')
+    | inr err => errors_only [err]
+    end.
+
+  Fixpoint type_expr (ctx : tctx) (in_fn : bool) (pos : size_position) (e : expr) {struct e}
+      : outcome :=
+    limited pos
+    match e with
+    | ELit l =>
+        {| o_type := Some (literal_type (ci_issuer (tc_contract ctx)) l);
+           o_errors := []; o_returns := [] |}
+    | EName x => with_rule [] (fun _ => name_type ctx x)
+    | ELet bs b =>
+        let '(c, os) :=
+          fold_left
+            (fun acc xe =>
+               match acc, xe with
+               | (Some c, os), (x, e1) =>
+                   let o := type_expr c in_fn PosValue e1 in
+                   match o_type o with
+                   | Some t =>
+                       match bind_value c x t with
+                       | inl c' => (Some c', os ++ [o])
+                       | inr err => (None, os ++ [o; errors_only [err]])
+                       end
+                   | None => (None, os ++ [o])
+                   end
+               | (None, os), _ => (None, os)
+               end) bs (Some ctx, []) in
+        match c with
+        | Some c' =>
+            after os
+              match b with
+              | Body e0 es =>
+                  body_outcome (type_expr c' in_fn PosIntermediate e0)
+                    (map (type_expr c' in_fn PosIntermediate) es)
+              end
+        | None => with_rule os (fun _ => Untyped [])
+        end
+    | EBegin b =>
+        match b with
+        | Body e0 es =>
+            body_outcome (type_expr ctx in_fn PosIntermediate e0)
+              (map (type_expr ctx in_fn PosIntermediate) es)
+        end
+    | EMatchOptional s x sb nb =>
+        let o := type_expr ctx in_fn PosIntermediate s in
+        match o_type o with
+        | Some (TOptional u) =>
+            let o1 := bound_arm ctx x u (fun c =>
+                        match sb with
+                        | Body e0 es =>
+                            body_outcome (type_expr c in_fn PosIntermediate e0)
+                              (map (type_expr c in_fn PosIntermediate) es)
+                        end) in
+            let o2 := match nb with
+                      | Body e0 es =>
+                          body_outcome (type_expr ctx in_fn PosIntermediate e0)
+                            (map (type_expr ctx in_fn PosIntermediate) es)
+                      end in
+            with_rule [o; o1; o2]
+              (fun ts => match ts with [_; t1; t2] => arms_type defs conforms t1 t2
+                                  | _ => Untyped [] end)
+        | Some t => with_rule [o] (fun _ => Untyped (scrutinee_errors ArmsOptional t))
+        | None => with_rule [o] (fun _ => Untyped [])
+        end
+    | EMatchResponse s x ob y eb =>
+        let o := type_expr ctx in_fn PosIntermediate s in
+        match o_type o with
+        | Some (TResponse a b') =>
+            let o1 := bound_arm ctx x a (fun c =>
+                        match ob with
+                        | Body e0 es =>
+                            body_outcome (type_expr c in_fn PosIntermediate e0)
+                              (map (type_expr c in_fn PosIntermediate) es)
+                        end) in
+            let o2 := bound_arm ctx y b' (fun c =>
+                        match eb with
+                        | Body e0 es =>
+                            body_outcome (type_expr c in_fn PosIntermediate e0)
+                              (map (type_expr c in_fn PosIntermediate) es)
+                        end) in
+            with_rule [o; o1; o2]
+              (fun ts => match ts with [_; t1; t2] => arms_type defs conforms t1 t2
+                                  | _ => Untyped [] end)
+        | Some t => with_rule [o] (fun _ => Untyped (scrutinee_errors ArmsResponse t))
+        | None => with_rule [o] (fun _ => Untyped [])
+        end
+    | EMatchBool s tb fb =>
+        let o := type_expr ctx in_fn PosIntermediate s in
+        match o_type o with
+        | Some TBool =>
+            let o1 := match tb with
+                      | Body e0 es =>
+                          body_outcome (type_expr ctx in_fn PosIntermediate e0)
+                            (map (type_expr ctx in_fn PosIntermediate) es)
+                      end in
+            let o2 := match fb with
+                      | Body e0 es =>
+                          body_outcome (type_expr ctx in_fn PosIntermediate e0)
+                            (map (type_expr ctx in_fn PosIntermediate) es)
+                      end in
+            with_rule [o; o1; o2]
+              (fun ts => match ts with [_; t1; t2] => arms_type defs conforms t1 t2
+                                  | _ => Untyped [] end)
+        | Some t => with_rule [o] (fun _ => Untyped (scrutinee_errors ArmsBool t))
+        | None => with_rule [o] (fun _ => Untyped [])
+        end
+    | EAnd e1 e2 es | EOr e1 e2 es =>
+        with_rule (type_expr ctx in_fn PosIntermediate e1 :: type_expr ctx in_fn PosIntermediate e2
+                     :: map (type_expr ctx in_fn PosIntermediate) es)
+          (bool_operands_type defs conforms)
+    | EReturn e1 => returned in_fn (type_expr ctx in_fn PosIntermediate e1)
+    | ESome e1 =>
+        with_rule [type_expr ctx in_fn PosIntermediate e1] (rule1 (fun t => Typed (some_type t)))
+    | EOk e1 =>
+        with_rule [type_expr ctx in_fn PosIntermediate e1] (rule1 (fun t => Typed (ok_type t)))
+    | EErr e1 =>
+        with_rule [type_expr ctx in_fn PosIntermediate e1] (rule1 (fun t => Typed (err_type t)))
+    | EList es =>
+        with_rule (map (type_expr ctx in_fn PosIntermediate) es) (list_type defs conforms)
+    | ETuple fs =>
+        with_rule (map (fun xe => let '(_, e1) := xe in type_expr ctx in_fn PosIntermediate e1) fs)
+          (fun ts => tuple_type (combine (map fst fs) ts))
+    | EGet x e1 => with_rule [type_expr ctx in_fn PosIntermediate e1] (rule1 (get_type x))
+    | EMerge e1 e2 =>
+        with_rule [type_expr ctx in_fn PosIntermediate e1; type_expr ctx in_fn PosIntermediate e2]
+          (rule2 merge_type)
+    | EContractCall t f args =>
+        with_rule (type_expr ctx in_fn PosIntermediate t
+                     :: map (type_expr ctx in_fn PosIntermediate) args)
+          (fun ts => match ts with
+                     | u :: us => contract_call_type defs conforms decls (tc_contract ctx) u f us
+                     | [] => Untyped []
+                     end)
+    | EContractCallRaw t _ a n =>
+        let os := [type_expr ctx in_fn PosIntermediate t; type_expr ctx in_fn PosIntermediate a] in
+        match size_term_size ctx n with
+        | inl m => with_rule os (rule2 (fun u v => contract_call_raw_type (tc_contract ctx) u v m))
+        | inr err => add_errors [err] (with_rule os (fun _ => Untyped []))
+        end
+    | EAsContract allows b =>
+        let ob := match b with
+                  | Body e0 es =>
+                      body_outcome (type_expr ctx in_fn PosIntermediate e0)
+                        (map (type_expr ctx in_fn PosIntermediate) es)
+                  end in
+        match allows with
+        | AllAssetsUnsafe =>
+            with_rule [ob] (rule1 (as_contract_type defs conforms AllAssetsUnsafe))
+        | Allowances l =>
+            let oas :=
+              map (fun a => match a with
+                            | WithStx x => WithStx (type_expr ctx in_fn PosIntermediate x)
+                            | WithStaking x => WithStaking (type_expr ctx in_fn PosIntermediate x)
+                            | WithFt c n x =>
+                                WithFt (type_expr ctx in_fn PosIntermediate c)
+                                  (type_expr ctx in_fn PosIntermediate n)
+                                  (type_expr ctx in_fn PosIntermediate x)
+                            | WithNft c n ids =>
+                                WithNft (type_expr ctx in_fn PosIntermediate c)
+                                  (type_expr ctx in_fn PosIntermediate n)
+                                  (type_expr ctx in_fn PosIntermediate ids)
+                            | WithPox => WithPox
+                            end) l in
+            with_rule (flat_map allowance_args oas ++ [ob])
+              (fun _ => match all_some allowance_types oas, o_type ob with
+                        | Some las, Some t => as_contract_type defs conforms (Allowances las) t
+                        | _, _ => Untyped []
+                        end)
+        end
+    | ERestrictAssets owner l b =>
+        let oo := type_expr ctx in_fn PosIntermediate owner in
+        let ob := match b with
+                  | Body e0 es =>
+                      body_outcome (type_expr ctx in_fn PosIntermediate e0)
+                        (map (type_expr ctx in_fn PosIntermediate) es)
+                  end in
+        let oas :=
+          map (fun a => match a with
+                        | WithStx x => WithStx (type_expr ctx in_fn PosIntermediate x)
+                        | WithStaking x => WithStaking (type_expr ctx in_fn PosIntermediate x)
+                        | WithFt c n x =>
+                            WithFt (type_expr ctx in_fn PosIntermediate c)
+                              (type_expr ctx in_fn PosIntermediate n)
+                              (type_expr ctx in_fn PosIntermediate x)
+                        | WithNft c n ids =>
+                            WithNft (type_expr ctx in_fn PosIntermediate c)
+                              (type_expr ctx in_fn PosIntermediate n)
+                              (type_expr ctx in_fn PosIntermediate ids)
+                        | WithPox => WithPox
+                        end) l in
+        with_rule (oo :: flat_map allowance_args oas ++ [ob])
+          (fun _ => match o_type oo, all_some allowance_types oas, o_type ob with
+                    | Some u, Some las, Some t => restrict_assets_type defs conforms u las t
+                    | _, _, _ => Untyped []
+                    end)
+    | EAs t e1 =>
+        let ou := of_elab (elab_src t) in
+        add_errors (match o_type ou with
+                    | Some u => limit_errors serialized_size PosValue u
+                    | None => []
+                    end)
+          (with_rule [ou; type_expr ctx in_fn PosIntermediate e1] (rule2 (as_type defs conforms)))
+    | EPrimWithSize p e1 n =>
+        let o := type_expr ctx in_fn PosIntermediate e1 in
+        match size_term_size ctx n with
+        | inl _ =>
+            with_rule [o] (rule1 (fun t => prim_with_size_type defs conforms serialized_size
+                                             def_result ctx p t n))
+        | inr err => add_errors [err] (with_rule [o] (fun _ => Untyped []))
+        end
+    | EFromConsensusBuff t e1 =>
+        let ou := of_elab (elab_src t) in
+        add_errors (match o_type ou with
+                    | Some u => limit_errors serialized_size PosValue u
+                    | None => []
+                    end)
+          (with_rule [ou; type_expr ctx in_fn PosIntermediate e1]
+             (rule2 (from_consensus_buff_type defs conforms serialized_size def_result ctx)))
+    | Ast.EMap f e1 =>
+        let o := type_expr ctx in_fn PosIntermediate e1 in
+        match arg_of_name ctx f with
+        | Some ca => with_rule [o] (rule1 (fun t => call ctx "map" [ca; CallValue t] None))
+        | None =>
+            with_rule [with_rule [] (fun _ => name_type ctx f); o]
+              (rule2 (fun tf t => call ctx "map" [CallValue tf; CallValue t] None))
+        end
+    | EApp f args sp =>
+        let ras := map (fun a => match a with
+                                 | EName x =>
+                                     match arg_of_name ctx x with
+                                     | Some ca => inl ca
+                                     | None => inr (type_expr ctx in_fn PosIntermediate a)
+                                     end
+                                 | _ => inr (type_expr ctx in_fn PosIntermediate a)
+                                 end) args in
+        let osp := match sp with
+                   | Some e1 => [type_expr ctx in_fn PosIntermediate e1]
+                   | None => []
+                   end in
+        let os := flat_map (fun r => match r with inl _ => [] | inr o => [o] end) ras ++ osp in
+        with_rule os
+          (fun _ =>
+             match all_some (fun r => match r with
+                                      | inl ca => Some ca
+                                      | inr o => option_map CallValue (o_type o)
+                                      end) ras,
+                   all_some o_type osp with
+             | Some cargs, Some [t] => call ctx f cargs (Some t)
+             | Some cargs, Some [] => call ctx f cargs None
+             | _, _ => Untyped []
+             end)
+    end.
+End TypeExpr.
+
+Section TypeExprExamples.
+Local Open Scope string_scope.
+
+(** An elaboration context with no definitions, for [example_contract]. *)
+#[local] Definition empty_elab : elab_ctx :=
+  {| ec_contract := example_contract; ec_aliases := fun _ => None; ec_traits := fun _ => false;
+     ec_external := fun _ => None; ec_values := fun _ => false;
+     ec_static_sizes := fun _ => None |}.
+
+(** Typing in [ctx_x], with [x : int], in a function body or not. *)
+#[local] Definition te (in_fn : bool) : expr -> outcome :=
+  type_expr no_defs none_conform no_size no_results (fun _ _ => None) (elab_ty empty_elab)
+    ctx_x in_fn PosIntermediate.
+
+#[local] Definition int0 : expr := ELit (LInt {| rval := 0%Z; rwf := eq_refl |}).
+#[local] Definition int1 : expr := ELit (LInt {| rval := 1%Z; rwf := eq_refl |}).
+#[local] Definition uint1 : expr := ELit (LUInt {| rval := 1%Z; rwf := eq_refl |}).
+#[local] Definition uint2 : expr := ELit (LUInt {| rval := 2%Z; rwf := eq_refl |}).
+
+(** A type, with no error and no return. *)
+#[local] Definition typed_as (t : ty) : outcome :=
+  {| o_type := Some t; o_errors := []; o_returns := [] |}.
+
+(** [(let ((y (+ x 1))) (some y))] is an [(optional int)], and
+    [(match (some x) ((some v) v) (none 0))] an [int]. *)
+Example type_expr_examples :
+  te true (ELet [("y", EApp "+" [EName "x"; int1] None)] (Body (ESome (EName "y")) []))
+  = typed_as (TOptional TInt)
+  /\ te true (EMatchOptional (ESome (EName "x")) "v" (Body (EName "v") []) (Body int0 []))
+     = typed_as TInt.
+Proof. vm_compute. split; reflexivity. Qed.
+
+(** [(begin (return u1) 2)] in a function body is an [int], and its
+    returns are [uint]; outside one, [(return u1)] is
+    [misplaced-return], and the [begin] has no type. *)
+Example type_expr_returns :
+  te true (EBegin (Body (EReturn uint1) [int1]))
+  = {| o_type := Some TInt; o_errors := []; o_returns := [TUInt] |}
+  /\ te false (EBegin (Body (EReturn uint1) [int1]))
+     = {| o_type := None; o_errors := [TMisplacedReturn]; o_returns := [TUInt] |}.
+Proof. vm_compute. split; reflexivity. Qed.
+
+(** [(let ((x u1)) x)] rebinds [x], and its body is not typed;
+    [(begin (ok u1) u2)] drops a response; [(some +)] names a primitive
+    as a value, and [(some z)] names nothing. *)
+Example type_expr_errors :
+  te true (ELet [("x", uint1)] (Body (EName "x") []))
+  = errors_only [TReboundName "x"]
+  /\ te true (EBegin (Body (EOk uint1) [uint2])) = errors_only [TUnhandledResponse]
+  /\ te true (ESome (EName "+")) = errors_only [TNotAValue "+"]
+  /\ te true (ESome (EName "z")) = errors_only [TUndefinedName "z"].
+Proof. vm_compute. repeat split; reflexivity. Qed.
+
+(** [(list (+ x u1) z)] has an error in each element, and both are
+    reported; the [list] rule adds none of its own. *)
+Example type_expr_both_errors :
+  te true (EList [EApp "+" [EName "x"; uint1] None; EName "z"])
+  = errors_only [TNoMatchingCandidate "+"; TUndefinedName "z"].
+Proof. vm_compute. reflexivity. Qed.
+
+(** [(as (list 10 uint) (list))] is a [(list 10 uint)]. *)
+Example type_expr_as :
+  te true (EAs (SrcList (SizeLit 10) SrcUInt) (EList []))
+  = typed_as (TList (SLit 10) TUInt).
+Proof. vm_compute. reflexivity. Qed.
+
+End TypeExprExamples.
