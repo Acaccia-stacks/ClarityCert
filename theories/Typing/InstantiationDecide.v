@@ -1068,8 +1068,9 @@ Section LeastValue.
         destruct Hin as [Hin | []]; injection Hin as <- <-; cbn in Ea; eauto.
     (* An element type: a position of the kind variable, not of a size. *)
     - intros s u d _ _ n j Hin. destruct Hin as [Hin | []]. discriminate.
-    (* A trait: no size position. *)
+    (* A trait or a contract literal: no size position. *)
     - intros x u d _ _ n j Hin. cbn in Hin. contradiction.
+    - intros c u d _ _ n j Hin. cbn in Hin. contradiction.
   Qed.
 
   (** *** Lowering sizes to their lower bounds
@@ -1257,8 +1258,9 @@ Section LeastValue.
     (* An element type: the same kind. *)
     - intros s _ u Hu Hag _. exists u. split; [| intros d Hd _; exact Hd].
       cbn in Hu |- *. rewrite (Hag (VKind s)); [exact Hu | now left].
-    (* A trait: the same type. *)
+    (* A trait or a contract literal: the same type. *)
     - intros x _ u Hu _ _. exists u. split; [exact Hu | intros d Hd _; exact Hd].
+    - intros c _ u Hu _ _. exists u. split; [exact Hu | intros d Hd _; exact Hd].
   Qed.
 
   (** *** The candidate

@@ -97,6 +97,7 @@ Section Apply.
         end
     | SgElem s => option_map elem_ty (sb_kinds sb s)
     | SgTrait x => Some (TTrait x)
+    | SgContract c => Some (TContract c)
     end
 
   with eval_size (n : sig_size) : option N :=

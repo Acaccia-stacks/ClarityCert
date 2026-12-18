@@ -87,6 +87,7 @@ Proof.
     right. exact (size_positions_vars _ _ _ _ Hin).
   - intros s d v c Hin. destruct Hin as [E | []]. injection E as <- _. now left.
   - intros x d v c Hin. cbn in Hin. contradiction.
+  - intros x d v c Hin. cbn in Hin. contradiction.
 Qed.
 
 (** A type of a reference parameter is a parameter type. *)
@@ -270,6 +271,7 @@ Section Positions.
       cbn in Hd |- *. destruct (sb_kinds sb s) as [k |]; [| discriminate].
       injection Hd as <-. now exists k.
     - intros x d _ v c Hin. cbn in Hin. contradiction.
+    - intros x d _ v c Hin. cbn in Hin. contradiction.
   Qed.
 
   (** Where [t[σ] ≤w d], every type or size variable of [t] has a
@@ -378,6 +380,7 @@ Section Positions.
       destruct Hseq as (k' & m & ->). exists (CSize m).
       cbn [positions]. rewrite as_seq_seq_ty. right. cbn. now left.
     - intros s _ u d _ _ v Hv. destruct Hv as [<- | []]. exact I.
+    - intros x _ u d _ _ v Hv. cbn in Hv. contradiction.
     - intros x _ u d _ _ v Hv. cbn in Hv. contradiction.
   Qed.
 End Positions.
@@ -795,6 +798,7 @@ Section ApplySame.
     - intros s n IH H. rewrite !app_seq, (H (VKind s) (or_introl eq_refl)), IH;
         [reflexivity |]. intros v Hv. apply H. now right.
     - intros s H. cbn. now rewrite (H (VKind s) (or_introl eq_refl)).
+    - reflexivity.
     - reflexivity.
   Qed.
 

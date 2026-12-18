@@ -95,24 +95,11 @@ Proof.
   specialize (H p (all_prims_complete p)). rewrite forallb_forall in H. exact (H s Hs).
 Qed.
 
-(** A contract function's signature infers its result. *)
-Lemma def_sig_inferred (f : string) (params : list (param_kind ty)) (rest : option ty)
-    (g : signature) :
-  def_sig f params rest = Some g -> stated_result g = None.
-Proof.
-  unfold def_sig. destruct (all_some _ _); [| discriminate].
-  destruct rest as [t |]; [destruct (sig_of_ty t); cbn; [| discriminate] |];
-    intros [= <-]; reflexivity.
-Qed.
-
-(** A contract function's signature satisfies [rest_seq]. *)
-Lemma def_sig_rest_seq (f : string) (params : list (param_kind ty)) (rest : option ty)
-    (g : signature) :
-  def_sig f params rest = Some g -> rest_seq g = true.
-Proof.
-  intros H. apply def_sig_inferred in H. unfold stated_result in H. unfold rest_seq.
-  destruct (sg_result g); [discriminate | reflexivity].
-Qed.
+(** A contract function's signature satisfies [rest_seq]: it infers
+    its result. *)
+Lemma def_sig_rest_seq (f : string) (params : list (param_kind ty)) (rest : option ty) :
+  rest_seq (def_sig f params rest) = true.
+Proof. reflexivity. Qed.
 
 (** The functions [ctx] holds satisfy [rest_seq]. *)
 Definition fns_rest_seq (ctx : tctx) : Prop :=
@@ -123,7 +110,7 @@ Definition fns_rest_seq (ctx : tctx) : Prop :=
 Lemma bind_value_fns_rest_seq (ctx ctx' : tctx) (x : string) (t : ty) :
   fns_rest_seq ctx -> bind_value ctx x t = inl ctx' -> fns_rest_seq ctx'.
 Proof.
-  unfold bind_value. destruct (prim_named x); [discriminate |].
+  unfold bind_value, bind_name. destruct (prim_named x); [discriminate |].
   destruct (bind ctx x (EValue t)) as [c |] eqn:Eb; [| discriminate]. intros Hf [= <-].
   apply bind_names in Eb as (_ & Hx & Hy). intros y gs g Hg.
   destruct (String.eqb_spec y x) as [-> | Hne]; [congruence |].
@@ -224,7 +211,9 @@ Section ApplyDefined.
       destruct (sb_kinds sb s), (eval_size _ _ _ n); congruence.
     - intros s Hv _. pose proof (Hv (VKind s) (or_introl eq_refl)) as Hk.
       cbn [assigned] in Hk. simpl. destruct (sb_kinds sb s); cbn; congruence.
+    (* Traits and contract literals. *)
     - intros x _ _. discriminate.
+    - intros c _ _. discriminate.
   Qed.
 End ApplyDefined.
 

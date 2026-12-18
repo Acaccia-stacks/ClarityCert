@@ -31,9 +31,10 @@ From ClarityCert Require Import
     ([def_sig]):
     - a type becomes a signature type ([sig_of_ty]): the same
       constructors, a size a numeral or a size variable, a type
-      variable a type variable. The internal contract-literal type has
-      no signature type: it cannot be written in source (2.3.1), so no
-      declared type has it, and a signature with it is not built;
+      variable a type variable. The internal contract-literal type
+      cannot be written in source (2.3.1), so no declared type has it,
+      but an instance's types can: a function parameter's signature in
+      its instance is built from them ([Typing.Instance]);
     - each parameter is a value of its type, or a reference of its kind
       (2.3.7), and a rest parameter keeps its type (2.6.5);
     - the result is inferred per instance (2.6.4), named by the
@@ -53,39 +54,30 @@ Definition sig_of_size (n : size) : sig_size :=
   | SVar x => SzVar x
   end.
 
-(** A type, constructor by constructor; [None] when it has the
-    contract-literal type. *)
-Fixpoint sig_of_ty (t : ty) : option sig_ty :=
+(** A type, constructor by constructor. *)
+Fixpoint sig_of_ty (t : ty) : sig_ty :=
   match t with
-  | TInt => Some SgInt
-  | TUInt => Some SgUInt
-  | TBool => Some SgBool
-  | TPrincipal => Some SgPrincipal
-  | TNever => Some SgNever
-  | TBuff n => Some (SgBuff (sig_of_size n))
-  | TAscii n => Some (SgAscii (sig_of_size n))
-  | TUtf8 n => Some (SgUtf8 (sig_of_size n))
-  | TList n u => option_map (SgList (sig_of_size n)) (sig_of_ty u)
-  | TOptional u => option_map SgOptional (sig_of_ty u)
-  | TResponse u e =>
-      match sig_of_ty u, sig_of_ty e with
-      | Some a, Some b => Some (SgResponse a b)
-      | _, _ => None
-      end
+  | TInt => SgInt
+  | TUInt => SgUInt
+  | TBool => SgBool
+  | TPrincipal => SgPrincipal
+  | TNever => SgNever
+  | TBuff n => SgBuff (sig_of_size n)
+  | TAscii n => SgAscii (sig_of_size n)
+  | TUtf8 n => SgUtf8 (sig_of_size n)
+  | TList n u => SgList (sig_of_size n) (sig_of_ty u)
+  | TOptional u => SgOptional (sig_of_ty u)
+  | TResponse u e => SgResponse (sig_of_ty u) (sig_of_ty e)
   | TTuple fields =>
-      option_map SgTuple
-        ((fix go (fs : list (string * ty)) : option (list (string * sig_ty)) :=
+      SgTuple
+        ((fix go (fs : list (string * ty)) : list (string * sig_ty) :=
             match fs with
-            | [] => Some []
-            | (x, u) :: rest =>
-                match sig_of_ty u, go rest with
-                | Some a, Some l => Some ((x, a) :: l)
-                | _, _ => None
-                end
+            | [] => []
+            | (x, u) :: rest => (x, sig_of_ty u) :: go rest
             end) fields)
-  | TTrait x => Some (SgTrait x)
-  | TContract _ => None
-  | TVar x => Some (SgVar x)
+  | TTrait x => SgTrait x
+  | TContract c => SgContract c
+  | TVar x => SgVar x
   end.
 
 (** [f] of each element, when every one has one. *)
@@ -112,41 +104,29 @@ Proof.
 Qed.
 
 (** A reference kind, its types translated. *)
-Definition sig_of_ref (r : ref_kind ty) : option (ref_kind sig_ty) :=
+Definition sig_of_ref (r : ref_kind ty) : ref_kind sig_ty :=
   match r with
-  | RVar t => option_map RVar (sig_of_ty t)
-  | RMap k v =>
-      match sig_of_ty k, sig_of_ty v with
-      | Some a, Some b => Some (RMap a b)
-      | _, _ => None
-      end
-  | RFungibleToken => Some RFungibleToken
-  | RNonFungibleToken t => option_map RNonFungibleToken (sig_of_ty t)
-  | REvent t => option_map REvent (sig_of_ty t)
-  | RFunction qs res =>
-      match all_some sig_of_ty qs, sig_of_ty res with
-      | Some qs', Some res' => Some (RFunction qs' res')
-      | _, _ => None
-      end
+  | RVar t => RVar (sig_of_ty t)
+  | RMap k v => RMap (sig_of_ty k) (sig_of_ty v)
+  | RFungibleToken => RFungibleToken
+  | RNonFungibleToken t => RNonFungibleToken (sig_of_ty t)
+  | REvent t => REvent (sig_of_ty t)
+  | RFunction qs res => RFunction (map sig_of_ty qs) (sig_of_ty res)
   end.
 
 (** A parameter: a value of its type, or a reference of its kind. *)
-Definition sig_of_param (p : param_kind ty) : option sig_param :=
+Definition sig_of_param (p : param_kind ty) : sig_param :=
   match p with
-  | PTy t => option_map PValue (sig_of_ty t)
-  | PRef r => option_map PReference (sig_of_ref r)
+  | PTy t => PValue (sig_of_ty t)
+  | PRef r => PReference (sig_of_ref r)
   end.
 
 (** The signature of the contract function [f], with the parameters
     [params] and the rest parameter [rest]. *)
 Definition def_sig (f : string) (params : list (param_kind ty)) (rest : option ty)
-    : option signature :=
-  match all_some sig_of_param params,
-        match rest with Some t => option_map Some (sig_of_ty t) | None => Some None end with
-  | Some ps, Some r =>
-      Some {| sg_params := ps; sg_rest := r; sg_result := RInferred f; sg_conds := [] |}
-  | _, _ => None
-  end.
+    : signature :=
+  {| sg_params := map sig_of_param params; sg_rest := option_map sig_of_ty rest;
+     sg_result := RInferred f; sg_conds := [] |}.
 
 (** A signature type a contract function can have: its sizes numerals
     or variables, and no sequence kind variable. *)
@@ -160,116 +140,83 @@ Proof.
     [destruct H | destruct H as [H | []]; discriminate].
 Qed.
 
-Lemma sig_of_ty_plain (t : ty) (u : sig_ty) : sig_of_ty t = Some u -> plain u.
+(** A tuple type's signature type has its fields' signature types. *)
+Lemma sig_of_ty_tuple (fields : list (string * ty)) :
+  sig_of_ty (TTuple fields) = SgTuple (map (fun f => (fst f, sig_of_ty (snd f))) fields).
 Proof.
-  revert t u. apply (ty_ind (fun t => forall u, sig_of_ty t = Some u -> plain u)).
+  cbn [sig_of_ty]. f_equal. induction fields as [| [x t] fields IH]; [reflexivity |].
+  cbn. now rewrite <- IH.
+Qed.
+
+(** The signature type of a type is plain. *)
+Lemma sig_of_ty_plain (t : ty) : plain (sig_of_ty t).
+Proof.
+  revert t. apply (ty_ind (fun t => plain (sig_of_ty t))).
   (* No component. *)
-  1-5: intros u [= <-]; split; [reflexivity | intros x []].
+  1-5: split; [reflexivity | intros x []].
   (* Buffers and strings: as their size. *)
-  1-3: intros n u [= <-]; exact (sig_of_size_plain n).
+  1-3: intros n; exact (sig_of_size_plain n).
   - (* Lists: the bound and the element type. *)
-    intros n t IH u H. cbn in H. destruct (sig_of_ty t) as [a |] eqn:E; [| discriminate].
-    injection H as <-. destruct (IH a eq_refl) as (Hs & Hk).
-    destruct (sig_of_size_plain n) as [Hsn Hkn].
+    intros n t (Hs & Hk). destruct (sig_of_size_plain n) as [Hsn Hkn].
     split; [cbn; now rewrite Hsn, Hs |].
-    intros x Hx. rewrite ty_vars_list in Hx. apply in_app_iff in Hx as [Hx | Hx];
-      [exact (Hkn x Hx) | exact (Hk x Hx)].
-  - intros t IH u H. cbn in H. destruct (sig_of_ty t) as [a |] eqn:E; [| discriminate].
-    injection H as <-. exact (IH a eq_refl).
-  - intros t e IHt IHe u H. cbn in H.
-    destruct (sig_of_ty t) as [a |] eqn:Et, (sig_of_ty e) as [b |] eqn:Ee; try discriminate.
-    injection H as <-. destruct (IHt a eq_refl) as (Hs1 & Hk1).
-    destruct (IHe b eq_refl) as (Hs2 & Hk2).
+    intros x Hx. cbn [sig_of_ty] in Hx. rewrite ty_vars_list in Hx.
+    apply in_app_iff in Hx as [Hx | Hx]; [exact (Hkn x Hx) | exact (Hk x Hx)].
+  - intros t IH. exact IH.
+  - intros t e (Hs1 & Hk1) (Hs2 & Hk2).
     split; [cbn; now rewrite Hs1, Hs2 |].
-    intros x Hx. rewrite ty_vars_response in Hx. apply in_app_iff in Hx as [Hx | Hx];
-      [exact (Hk1 x Hx) | exact (Hk2 x Hx)].
+    intros x Hx. cbn [sig_of_ty] in Hx. rewrite ty_vars_response in Hx.
+    apply in_app_iff in Hx as [Hx | Hx]; [exact (Hk1 x Hx) | exact (Hk2 x Hx)].
   - (* Tuples: field by field, with the induction hypothesis for each
        field type from [Forall]. *)
-    intros fields IH u H. cbn [sig_of_ty] in H.
-    destruct ((fix go (fs : list (string * ty)) : option (list (string * sig_ty)) :=
-                 match fs with
-                 | [] => Some []
-                 | (x, u) :: rest =>
-                     match sig_of_ty u, go rest with
-                     | Some a, Some l => Some ((x, a) :: l)
-                     | _, _ => None
-                     end
-                 end) fields) as [fs |] eqn:E; [| discriminate].
-    injection H as <-. unfold plain. rewrite simple_ty_tuple, ty_vars_tuple.
-    revert fs E. induction IH as [| [x t] fields Ht _ IHf]; intros fs E.
-    + injection E as <-. split; [reflexivity | intros y []].
-    + cbn [snd] in Ht. destruct (sig_of_ty t) as [a |] eqn:Et; [| discriminate].
-      destruct ((fix go (fs : list (string * ty)) : option (list (string * sig_ty)) :=
-                   match fs with
-                   | [] => Some []
-                   | (x, u) :: rest =>
-                       match sig_of_ty u, go rest with
-                       | Some a, Some l => Some ((x, a) :: l)
-                       | _, _ => None
-                       end
-                   end) fields) as [l |] eqn:El; [| discriminate].
-      injection E as <-. destruct (Ht a eq_refl) as (Hs & Hk).
-      destruct (IHf l eq_refl) as (Hsl & Hkl).
+    intros fields IH. unfold plain. rewrite sig_of_ty_tuple, simple_ty_tuple, ty_vars_tuple.
+    induction IH as [| [x t] fields Ht _ IHf].
+    + split; [reflexivity | intros y []].
+    + cbn [snd] in Ht. destruct Ht as (Hs & Hk). destruct IHf as (Hsl & Hkl).
       split; [cbn; now rewrite Hs, Hsl |].
-      intros y Hy. cbn [fields_vars] in Hy. apply in_app_iff in Hy as [Hy | Hy];
+      intros y Hy. cbn [map fst snd fields_vars] in Hy. apply in_app_iff in Hy as [Hy | Hy];
         [exact (Hk y Hy) | exact (Hkl y Hy)].
-  - intros x u [= <-]. split; [reflexivity | intros y []].
-  - intros c u H. discriminate H.
-  - intros x u [= <-]. split; [reflexivity |].
+  (* Traits, contract literals and type variables. *)
+  - intros x. split; [reflexivity | intros y []].
+  - intros c. split; [reflexivity | intros y []].
+  - intros x. split; [reflexivity |].
     intros y [H | []]. discriminate H.
 Qed.
 
 (** Each type of a translated reference kind is plain. *)
-Lemma sig_of_ref_plain (r : ref_kind ty) (r' : ref_kind sig_ty) :
-  sig_of_ref r = Some r' -> forall u, In u (ref_kind_tys r') -> plain u.
+Lemma sig_of_ref_plain (r : ref_kind ty) :
+  forall u, In u (ref_kind_tys (sig_of_ref r)) -> plain u.
 Proof.
-  intros H u Hu. destruct r as [t | k v | | t | t | qs res]; cbn in H.
-  - destruct (sig_of_ty t) as [a |] eqn:E; [| discriminate]. injection H as <-.
-    destruct Hu as [<- | []]. exact (sig_of_ty_plain t a E).
-  - destruct (sig_of_ty k) as [a |] eqn:Ek, (sig_of_ty v) as [b |] eqn:Ev; try discriminate.
-    injection H as <-. destruct Hu as [<- | [<- | []]];
-      [exact (sig_of_ty_plain k a Ek) | exact (sig_of_ty_plain v b Ev)].
-  - injection H as <-. destruct Hu.
-  - destruct (sig_of_ty t) as [a |] eqn:E; [| discriminate]. injection H as <-.
-    destruct Hu as [<- | []]. exact (sig_of_ty_plain t a E).
-  - destruct (sig_of_ty t) as [a |] eqn:E; [| discriminate]. injection H as <-.
-    destruct Hu as [<- | []]. exact (sig_of_ty_plain t a E).
-  - destruct (all_some sig_of_ty qs) as [qs' |] eqn:Eq, (sig_of_ty res) as [b |] eqn:Er;
-      try discriminate.
-    injection H as <-. cbn [ref_kind_tys] in Hu. apply in_app_iff in Hu as [Hu | [<- | []]].
-    + destruct (all_some_In sig_of_ty qs qs' u Eq Hu) as (t & _ & Et).
-      exact (sig_of_ty_plain t u Et).
-    + exact (sig_of_ty_plain res b Er).
+  intros u Hu. destruct r as [t | k v | | t | t | qs res]; cbn in Hu.
+  - destruct Hu as [<- | []]. apply sig_of_ty_plain.
+  - destruct Hu as [<- | [<- | []]]; apply sig_of_ty_plain.
+  - destruct Hu.
+  - destruct Hu as [<- | []]. apply sig_of_ty_plain.
+  - destruct Hu as [<- | []]. apply sig_of_ty_plain.
+  - apply in_app_iff in Hu as [Hu | [<- | []]].
+    + apply in_map_iff in Hu as (t & <- & _). apply sig_of_ty_plain.
+    + apply sig_of_ty_plain.
 Qed.
 
 (** The signature of a contract function meets the premises of the
     decision procedures. *)
-Theorem def_sig_premises (f : string) (params : list (param_kind ty)) (rest : option ty)
-    (s : signature) :
-  def_sig f params rest = Some s ->
-  simple_params s = true /\ no_kind_in_refs s = true.
+Theorem def_sig_premises (f : string) (params : list (param_kind ty)) (rest : option ty) :
+  simple_params (def_sig f params rest) = true
+  /\ no_kind_in_refs (def_sig f params rest) = true.
 Proof.
-  unfold def_sig. intros H.
-  destruct (all_some sig_of_param params) as [ps |] eqn:Ep; [| discriminate].
-  destruct (match rest with Some t => option_map Some (sig_of_ty t) | None => Some None end)
-    as [r |] eqn:Er; [| discriminate].
-  injection H as <-.
+  unfold def_sig.
+  set (ps := map sig_of_param params). set (r := option_map sig_of_ty rest).
   (* Each parameter is a value of a plain type, or a reference whose
      types are plain. *)
   assert (Hq : forall q, In q ps ->
                  (exists u, q = PValue u /\ plain u)
                  \/ (exists r', q = PReference r' /\ forall u, In u (ref_kind_tys r') -> plain u)).
-  { intros q Hq. destruct (all_some_In sig_of_param params ps q Ep Hq) as ([t | rk] & _ & E);
-      cbn in E.
-    - destruct (sig_of_ty t) as [u |] eqn:Et; [| discriminate]. injection E as <-.
-      left. exists u. split; [reflexivity | exact (sig_of_ty_plain t u Et)].
-    - destruct (sig_of_ref rk) as [r' |] eqn:Ek; [| discriminate]. injection E as <-.
-      right. exists r'. split; [reflexivity | exact (sig_of_ref_plain rk r' Ek)]. }
+  { intros q Hq. apply in_map_iff in Hq as ([t | rk] & <- & _); cbn.
+    - left. exists (sig_of_ty t). split; [reflexivity | apply sig_of_ty_plain].
+    - right. exists (sig_of_ref rk). split; [reflexivity | apply sig_of_ref_plain]. }
   (* The rest parameter's type is plain. *)
   assert (Hr : forall u, r = Some u -> plain u).
-  { intros u ->. destruct rest as [t |]; [| discriminate].
-    destruct (sig_of_ty t) as [a |] eqn:Et; [| discriminate]. injection Er as ->.
-    exact (sig_of_ty_plain t u Et). }
+  { intros u Er. destruct rest as [t |]; [| discriminate]. injection Er as <-.
+    apply sig_of_ty_plain. }
   (* Every parameter type is plain. *)
   assert (Hp : forall u, In u (param_tys {| sg_params := ps; sg_rest := r;
                                             sg_result := RInferred f; sg_conds := [] |}) ->
@@ -305,11 +252,11 @@ Qed.
 (** The candidates of a call of a contract function are its
     definitions' signatures, which meet resolution's premises. *)
 Lemma def_cands_ok (cands : list signature) :
-  (forall s, In s cands -> exists f params rest, def_sig f params rest = Some s) ->
+  (forall s, In s cands -> exists f params rest, def_sig f params rest = s) ->
   cands_ok cands.
 Proof.
-  intros H s Hs. destruct (H s Hs) as (f & params & rest & E).
-  exact (def_sig_premises f params rest s E).
+  intros H s Hs. destruct (H s Hs) as (f & params & rest & <-).
+  exact (def_sig_premises f params rest).
 Qed.
 
 (** A function argument names a primitive, by some of its signatures, or
@@ -318,14 +265,14 @@ Qed.
 Lemma call_fun_args_ok (cargs : list call_arg) :
   (forall gs, In (CallFunction gs) cargs ->
      (exists q, incl gs (prim_sigs q))
-     \/ (forall g, In g gs -> exists f params rest, def_sig f params rest = Some g)) ->
+     \/ (forall g, In g gs -> exists f params rest, def_sig f params rest = g)) ->
   fun_args_ok cargs.
 Proof.
   intros H gs g Hgs Hg. destruct (H gs Hgs) as [Hp | Hd].
   - refine (prim_fun_args_ok [CallFunction gs] _ gs g (or_introl eq_refl) Hg).
     intros gs' [[= <-] | []]. exact Hp.
-  - destruct (Hd g Hg) as (f & params & rest & E).
-    exact (proj1 (def_sig_premises f params rest g E)).
+  - destruct (Hd g Hg) as (f & params & rest & <-).
+    exact (proj1 (def_sig_premises f params rest)).
 Qed.
 
 Section DefSigExamples.
@@ -336,9 +283,9 @@ Local Open Scope string_scope.
 Example def_sig_apply_buf :
   def_sig "apply-buf"
     [PRef (RFunction [TBuff (SVar "N")] TBool); PTy (TBuff (SVar "N"))] None
-  = Some {| sg_params := [PReference (RFunction [SgBuff (SzVar "N")] SgBool);
-                          PValue (SgBuff (SzVar "N"))];
-            sg_rest := None; sg_result := RInferred "apply-buf"; sg_conds := [] |}.
+  = {| sg_params := [PReference (RFunction [SgBuff (SzVar "N")] SgBool);
+                     PValue (SgBuff (SzVar "N"))];
+       sg_rest := None; sg_result := RInferred "apply-buf"; sg_conds := [] |}.
 Proof. reflexivity. Qed.
 
 (** [(define-private (f (x int)) ...)] and [(define-private (g (x int)) ...)]:
@@ -1241,13 +1188,18 @@ End ControlExamples.
     A bound name and a type written in source are also subject to the
     value size limit (2.3.1), checked with the other size limits. *)
 
-(** [ctx] with the value [x : t] bound, or [rebound-name] when [x] is
-    in scope or names a primitive. *)
-Definition bind_value (ctx : tctx) (x : string) (t : ty) : tctx + type_error :=
-  match prim_named x, bind ctx x (EValue t) with
+(** [ctx] with [x] bound to [e], or [rebound-name] when [x] is in scope
+    or names a primitive. *)
+Definition bind_name (ctx : tctx) (x : string) (e : entry) : tctx + type_error :=
+  match prim_named x, bind ctx x e with
   | None, Some ctx' => inl ctx'
   | _, _ => inr (TReboundName x)
   end.
+
+(** [ctx] with the value [x : t] bound, or [rebound-name] when [x] is
+    in scope or names a primitive. *)
+Definition bind_value (ctx : tctx) (x : string) (t : ty) : tctx + type_error :=
+  bind_name ctx x (EValue t).
 
 (** A body whose expressions have the types [t :: ts]: the type of the
     last, or [unhandled-response] when another has a [response]

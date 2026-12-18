@@ -41,8 +41,12 @@ From ClarityCert Require Import
     in no primitive signature, but a [define-private] may take one, and
     the generic definitions of a contract are written in the same
     language, so that one instantiation serves both
-    ([Typing.Instantiation]). The contract-literal type cannot be written
-    in source, so no parameter has it.
+    ([Typing.Instantiation]). The contract-literal type ([SgContract])
+    cannot be written in source, so no definition's parameter has it;
+    an instantiation can put it in one, since a type variable takes the
+    type of its argument, and a contract literal's is that type
+    (2.3.1). A function parameter is called inside its instance at
+    such a type, so the signature it has there has it.
 
     [SzRestSum] is the size of [concat]'s result beyond its first
     argument: the exact sum of the bounds [M1 ... Mk] of the rest
@@ -92,7 +96,8 @@ with sig_ty :=
 | SgVar (x : string)
 | SgSeq (s : string) (n : sig_size)
 | SgElem (s : string)
-| SgTrait (x : trait_id).
+| SgTrait (x : trait_id)
+| SgContract (c : contract_id).
 
 Local Set Elimination Schemes.
 
@@ -128,6 +133,7 @@ Section SigInd.
   Hypothesis H_seq : forall s n, Q n -> P (SgSeq s n).
   Hypothesis H_elem : forall s, P (SgElem s).
   Hypothesis H_trait : forall x, P (SgTrait x).
+  Hypothesis H_contract : forall c, P (SgContract c).
 
   Fixpoint sig_ty_size_ind (t : sig_ty) : P t :=
     match t with
@@ -155,6 +161,7 @@ Section SigInd.
     | SgSeq s n => H_seq s n (sig_size_ty_ind n)
     | SgElem s => H_elem s
     | SgTrait x => H_trait x
+    | SgContract c => H_contract c
     end
 
   with sig_size_ty_ind (n : sig_size) : Q n :=
@@ -300,6 +307,7 @@ with sig_ty_eqb (s t : sig_ty) : bool :=
   | SgSeq x n, SgSeq y m => String.eqb x y && sig_size_eqb n m
   | SgElem x, SgElem y => String.eqb x y
   | SgTrait x, SgTrait y => if trait_id_eq_dec x y then true else false
+  | SgContract c, SgContract d => if contract_id_eq_dec c d then true else false
   | _, _ => false
   end.
 
