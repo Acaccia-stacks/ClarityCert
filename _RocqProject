@@ -21,6 +21,7 @@ theories/Typing/LeastDecide.v
 theories/Typing/ResolveDecide.v
 theories/Typing/Macros.v
 theories/Typing/Typing.v
+theories/Typing/Reports.v
 theories/Typing/StaticChecks.v
 
 theories/Primitives/Signatures.v

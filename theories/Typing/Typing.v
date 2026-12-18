@@ -623,11 +623,18 @@ Definition type_error_class (e : type_error) : string :=
 
 End ErrorClasses.
 
-(** A type, or the errors that prevent one; with no error, the
-    operand's error prevents it. *)
+(** A type, or the errors that prevent one: at least one, so a rule
+    never rejects with nothing to report (5.4). *)
 Inductive typed :=
 | Typed (t : ty)
-| Untyped (es : list type_error).
+| Untyped (e : type_error) (es : list type_error).
+
+(** The errors of a rejection, or none. *)
+Definition typed_errors (r : typed) : list type_error :=
+  match r with
+  | Typed _ => []
+  | Untyped e es => e :: es
+  end.
 
 (** ** The rules of the base forms
 
@@ -684,7 +691,7 @@ Section BaseRules.
   Definition list_type (ts : list ty) : typed :=
     match join_list defs conforms ts with
     | Some u => Typed (TList (SLit (N.of_nat (length ts))) u)
-    | None => Untyped [TIncompatibleTypes]
+    | None => Untyped TIncompatibleTypes []
     end.
 End BaseRules.
 
@@ -693,7 +700,7 @@ End BaseRules.
 Definition tuple_type (fs : list (string * ty)) : typed :=
   match duplicates (map fst fs) with
   | [] => Typed (TTuple (sort_fields fs))
-  | xs => Untyped (map TDuplicateField xs)
+  | x :: xs => Untyped (TDuplicateField x) (map TDuplicateField xs)
   end.
 
 (** [(get f e)], with [e : t]: [type-mismatch] when [t] is not a tuple
@@ -704,9 +711,9 @@ Definition get_type (f : string) (t : ty) : typed :=
   | TTuple fs =>
       match find (fun g => String.eqb (fst g) f) fs with
       | Some (_, u) => Typed u
-      | None => Untyped [TNoSuchField f]
+      | None => Untyped (TNoSuchField f) []
       end
-  | _ => Untyped [TTypeMismatch]
+  | _ => Untyped TTypeMismatch []
   end.
 
 (** The fields of [fs1] that [fs2] does not have, then those of
@@ -719,7 +726,7 @@ Definition merge_fields (fs1 fs2 : list (string * ty)) : list (string * ty) :=
 Definition merge_type (t1 t2 : ty) : typed :=
   match t1, t2 with
   | TTuple fs1, TTuple fs2 => Typed (TTuple (sort_fields (merge_fields fs1 fs2)))
-  | _, _ => Untyped [TTypeMismatch]
+  | _, _ => Untyped TTypeMismatch []
   end.
 
 Lemma tuple_type_sorted (fs fs' : list (string * ty)) :
@@ -771,14 +778,14 @@ Example list_type_examples :
   list_type (fun _ => None) (fun _ _ => false) [TInt; TInt] = Typed (TList (SLit 2) TInt)
   /\ list_type (fun _ => None) (fun _ _ => false) [] = Typed (TList (SLit 0) TNever)
   /\ list_type (fun _ => None) (fun _ _ => false) [TInt; TUInt]
-     = Untyped [TIncompatibleTypes].
+     = Untyped TIncompatibleTypes [].
 Proof. vm_compute. split; [| split]; reflexivity. Qed.
 
 (** [{ b: 1, a: u2 }] is [{ a: uint, b: int }]; [{ a: 1, a: 2 }] is
     [duplicate-field]. *)
 Example tuple_type_examples :
   tuple_type [("b", TInt); ("a", TUInt)] = Typed (TTuple [("a", TUInt); ("b", TInt)])
-  /\ tuple_type [("a", TInt); ("a", TInt)] = Untyped [TDuplicateField "a"].
+  /\ tuple_type [("a", TInt); ("a", TInt)] = Untyped (TDuplicateField "a") [].
 Proof. vm_compute. split; reflexivity. Qed.
 
 (** [(merge { a: 1, b: 2 } { b: u3, c: true })] is
@@ -790,8 +797,8 @@ Example merge_get_examples :
   = Typed (TTuple [("a", TInt); ("b", TUInt); ("c", TBool)])
   /\ get_type "b" (TTuple [("a", TInt); ("b", TUInt); ("c", TBool)]) = Typed TUInt
   /\ get_type "d" (TTuple [("a", TInt); ("b", TUInt); ("c", TBool)])
-     = Untyped [TNoSuchField "d"]
-  /\ get_type "a" TNever = Untyped [TTypeMismatch].
+     = Untyped (TNoSuchField "d") []
+  /\ get_type "a" TNever = Untyped TTypeMismatch [].
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 End BaseExamples.
@@ -818,7 +825,8 @@ End BaseExamples.
       arguments, the sum is the exact one, or [K × M] for a spread of
       [(list K S[M])] (3.3) ([rest_sum]). A rest argument of type
       [never] has the bound [0]: [never] is below every sequence type,
-      [S[0]] included (2.3.3);
+      [S[0]] included (2.3.3); so has a spread of type [never], below
+      [(list 0 S[0])];
     - a contract function's is inferred from its instance's body
       (2.6.4), a parameter here, [def_result], which typing the
       contract's definitions provides. An error in the instance's body
@@ -846,8 +854,8 @@ End BaseExamples.
     - the errors of the instance's body, for a contract function, and of
       the body of each function argument's instance.
     A primitive's stated result is defined at the instance resolution
-    picks, since resolution binds each of its variables; until that is
-    proved, an undefined one gives no error of its own. *)
+    picks, when the context's functions are the contract's
+    ([Typing.Reports]); the call has no outcome ([None]) otherwise. *)
 
 (** The value a name denotes as a reference or function argument, or
     [None] when it is a value. *)
@@ -882,6 +890,7 @@ Definition rest_sum (ra : option rest_args) : option N :=
                     | _, _ => None
                     end) (Some 0%N) ts
   | Some (RestSpread (TList (SLit k) e)) => option_map (N.mul k) (seq_bound e)
+  | Some (RestSpread TNever) => Some 0%N
   | _ => None
   end.
 
@@ -901,7 +910,7 @@ Section CallRule.
     | RInferred _ =>
         match def_result s sb with
         | Typed t => Some t
-        | Untyped _ => Some TNever
+        | Untyped _ _ => Some TNever
         end
     end.
 
@@ -917,7 +926,7 @@ Section CallRule.
             match named_args g qs' with
             | Some (fixed, ra) =>
                 match least_valueb defs conforms serialized_size g (map AValue fixed) ra with
-                | Some sb' => match def_result g sb' with Untyped es => es | Typed _ => [] end
+                | Some sb' => typed_errors (def_result g sb')
                 | None => []
                 end
             | None => []
@@ -933,42 +942,42 @@ Section CallRule.
     flat_map (fun pa => fun_arg_error sb (fst pa) (snd pa)) (combine (sg_params s) args).
 
   (** The result type of the instance a call resolves to: with the
-      call's rest arguments, for a primitive's size arithmetic. *)
-  Definition call_result (s : signature) (sb : subst) (ra : option rest_args) : typed :=
+      call's rest arguments, for a primitive's size arithmetic; [None]
+      when a primitive's stated result is undefined there. *)
+  Definition call_result (s : signature) (sb : subst) (ra : option rest_args)
+      : option typed :=
     match sg_result s with
-    | RStated t =>
-        match apply_ty serialized_size sb (rest_sum ra) t with
-        | Some u => Typed u
-        | None => Untyped []
-        end
-    | RInferred _ => def_result s sb
+    | RStated t => option_map Typed (apply_ty serialized_size sb (rest_sum ra) t)
+    | RInferred _ => Some (def_result s sb)
     end.
 
   (** The type of a resolved call, or the errors of its instance's body
       and of its function arguments' instances' bodies. *)
   Definition resolved_type (s : signature) (args : list arg) (ra : option rest_args) (sb : subst)
-      : typed :=
+      : option typed :=
     match call_result s sb ra, fun_arg_errors s args sb with
-    | Typed t, [] => Typed t
-    | Typed _, es => Untyped es
-    | Untyped es, es' => Untyped (es ++ es')
+    | None, _ => None
+    | Some (Typed t), [] => Some (Typed t)
+    | Some (Typed _), e :: es => Some (Untyped e es)
+    | Some (Untyped e es), es' => Some (Untyped e (es ++ es'))
     end.
 
   (** The type of a call of [f] with the arguments [cargs] and the
-      spread [spread]. *)
+      spread [spread]; [None] when the instance it resolves to has an
+      undefined result. *)
   Definition call_type (ctx : tctx) (f : string) (cargs : list call_arg) (spread : option ty)
-      : typed :=
+      : option typed :=
     match tc_names ctx f, prim_named f with
-    | None, None => Untyped [TUndefinedName f]
+    | None, None => Some (Untyped (TUndefinedName f) [])
     | Some (EFunction _), _ | None, Some _ =>
         match resolveb defs conforms serialized_size instance_result (call_candidates ctx f)
                 cargs spread with
         | Resolved s args ra sb => resolved_type s args ra sb
-        | NoneAdmits true => Untyped [TArityMismatch f; TNoMatchingCandidate f]
-        | NoneAdmits false => Untyped [TNoMatchingCandidate f]
-        | Ambiguous => Untyped [TAmbiguousCall f]
+        | NoneAdmits true => Some (Untyped (TArityMismatch f) [TNoMatchingCandidate f])
+        | NoneAdmits false => Some (Untyped (TNoMatchingCandidate f) [])
+        | Ambiguous => Some (Untyped (TAmbiguousCall f) [])
         end
-    | Some _, _ => Untyped [TNotAFunction f]
+    | Some _, _ => Some (Untyped (TNotAFunction f) [])
     end.
 End CallRule.
 
@@ -978,7 +987,9 @@ Local Open Scope string_scope.
 #[local] Definition no_defs : trait_defs := fun _ => None.
 #[local] Definition none_conform : contract_id -> trait_id -> bool := fun _ _ => false.
 #[local] Definition no_size : ty -> N := fun _ => 0%N.
-#[local] Definition no_results : signature -> subst -> typed := fun _ _ => Untyped [].
+(** The results of contract functions, where there is none: never
+    called, since no candidate infers its result. *)
+#[local] Definition no_results : signature -> subst -> typed := fun _ _ => Typed TNever.
 
 (** The type of a call in [ctx_x], with no contract function. *)
 #[local] Definition call_in (f : string) (cargs : list call_arg) (spread : option ty) :=
@@ -987,19 +998,20 @@ Local Open Scope string_scope.
 (** [(+ 1 2)] is an [int]; [(+ 1 u2)] is [no-matching-candidate], and
     [(+ 1)] also [arity-mismatch]. *)
 Example call_add :
-  call_in "+" [CallValue TInt; CallValue TInt] None = Typed TInt
-  /\ call_in "+" [CallValue TInt; CallValue TUInt] None = Untyped [TNoMatchingCandidate "+"]
+  call_in "+" [CallValue TInt; CallValue TInt] None = Some (Typed TInt)
+  /\ call_in "+" [CallValue TInt; CallValue TUInt] None
+     = Some (Untyped (TNoMatchingCandidate "+") [])
   /\ call_in "+" [CallValue TInt] None
-     = Untyped [TArityMismatch "+"; TNoMatchingCandidate "+"].
+     = Some (Untyped (TArityMismatch "+") [TNoMatchingCandidate "+"]).
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 (** [(+ (panic) (panic))] is [ambiguous-call]; [(f 1)] with no [f] is
     [undefined-name], and [(x 1)], with [x] an [int] parameter,
     [not-a-function]. *)
 Example call_errors :
-  call_in "+" [CallValue TNever; CallValue TNever] None = Untyped [TAmbiguousCall "+"]
-  /\ call_in "f" [CallValue TInt] None = Untyped [TUndefinedName "f"]
-  /\ call_in "x" [CallValue TInt] None = Untyped [TNotAFunction "x"].
+  call_in "+" [CallValue TNever; CallValue TNever] None = Some (Untyped (TAmbiguousCall "+") [])
+  /\ call_in "f" [CallValue TInt] None = Some (Untyped (TUndefinedName "f") [])
+  /\ call_in "x" [CallValue TInt] None = Some (Untyped (TNotAFunction "x") []).
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 (** [(concat 0x01 0x0203 0x040506)] is a [(buff 6)]: [N := 1], and the
@@ -1007,14 +1019,14 @@ Proof. vm_compute. repeat split; reflexivity. Qed.
 Example call_concat :
   call_in "concat" [CallValue (TBuff (SLit 1)); CallValue (TBuff (SLit 2));
                     CallValue (TBuff (SLit 3))] None
-  = Typed (TBuff (SLit 6)).
+  = Some (Typed (TBuff (SLit 6))).
 Proof. vm_compute. reflexivity. Qed.
 
 (** [(concat 0x01 xs...)] with [xs : (list 4 (buff 2))] is a
     [(buff 9)]: [1 + 4 × 2]. *)
 Example call_concat_spread :
   call_in "concat" [CallValue (TBuff (SLit 1))] (Some (TList (SLit 4) (TBuff (SLit 2))))
-  = Typed (TBuff (SLit 9)).
+  = Some (Typed (TBuff (SLit 9))).
 Proof. vm_compute. reflexivity. Qed.
 
 (** [(map to-int xs)] with [xs : (list 3 uint)]: [to-int] is a function
@@ -1023,9 +1035,9 @@ Proof. vm_compute. reflexivity. Qed.
 Example call_map_to_int :
   match arg_of_name ctx_x "to-int" with
   | Some f => call_in "map" [f; CallValue (TList (SLit 3) TUInt)] None
-  | None => Untyped []
+  | None => None
   end
-  = Typed (TList (SLit 3) TInt).
+  = Some (Typed (TList (SLit 3) TInt)).
 Proof. vm_compute. reflexivity. Qed.
 
 (** [(define-private (h (b (buff M))) (begin (as (buff M) 0x0102) true))]:
@@ -1046,7 +1058,7 @@ Proof. vm_compute. reflexivity. Qed.
   | RInferred "h" =>
       match sb_sizes sb "M" with
       | Some 2%N => Typed TBool
-      | _ => Untyped [TTypeMismatch]
+      | _ => Untyped TTypeMismatch []
       end
   | _ => Typed TBool
   end.
@@ -1066,8 +1078,8 @@ Proof. vm_compute. reflexivity. Qed.
 Example call_fun_arg_body :
   let call x := call_type no_defs none_conform no_size h_app_results ctx_h_app "app"
                   [CallFunction [h_sig]; CallValue (TBuff (SLit x))] None in
-  call 2%N = Typed TBool
-  /\ call 0%N = Untyped [TTypeMismatch].
+  call 2%N = Some (Typed TBool)
+  /\ call 0%N = Some (Untyped TTypeMismatch []).
 Proof. vm_compute. split; reflexivity. Qed.
 
 End CallExamples.
@@ -1080,7 +1092,8 @@ End CallExamples.
       [true] and [false]. Any other scrutinee type is
       [wrong-match-arms] (C9): another type of the table, [never],
       which has no shape to select on (2.3.3), and a type not in the
-      table alike, since the table is what requires a pair. The pattern
+      table alike, since the table is what requires a pair; typing
+      ([type_expr]) selects on the scrutinee type. The pattern
       binds [x : T] or [e : E], read off the scrutinee type where the
       arms are typed ([type_expr]); as every bound name, it is subject
       to the value size limit (2.3.1) and may not shadow (C1), both
@@ -1098,20 +1111,9 @@ End CallExamples.
     above and those of the base forms and calls already give
     [(some (panic)) : (optional never)] and [(+ 1 (return u0)) : int]. *)
 
-(** The three pairs of arms of [match]. *)
-Inductive match_arms := ArmsOptional | ArmsResponse | ArmsBool.
-
-(** The errors of a [match] whose arms are [k] on a scrutinee of type
-    [t]: none when [t] is the type [k] requires. *)
-Definition scrutinee_errors (k : match_arms) (t : ty) : list type_error :=
-  match k, t with
-  | ArmsOptional, TOptional _ | ArmsResponse, TResponse _ _ | ArmsBool, TBool => []
-  | _, _ => [TWrongMatchArms]
-  end.
-
 (** [(return e)], in a function body or not. *)
 Definition return_type (in_function : bool) : typed :=
-  if in_function then Typed TNever else Untyped [TMisplacedReturn].
+  if in_function then Typed TNever else Untyped TMisplacedReturn [].
 
 Section ControlRules.
   Variable defs : trait_defs.
@@ -1122,7 +1124,7 @@ Section ControlRules.
   Definition arms_type (t1 t2 : ty) : typed :=
     match join_list defs conforms [t1; t2] with
     | Some u => Typed u
-    | None => Untyped [TIncompatibleTypes]
+    | None => Untyped TIncompatibleTypes []
     end.
 
   (** [(and e1 e2 ...)] or [(or e1 e2 ...)], with [ei : ti]:
@@ -1130,7 +1132,7 @@ Section ControlRules.
   Definition bool_operands_type (ts : list ty) : typed :=
     if forallb (fun t => subtypeb defs conforms t TBool) ts
     then Typed TBool
-    else Untyped [TTypeMismatch].
+    else Untyped TTypeMismatch [].
 End ControlRules.
 
 Section ControlExamples.
@@ -1140,44 +1142,36 @@ Local Open Scope string_scope.
     the arms' lub, [uint]; on [r : (response int never)],
     [(match r ((ok v) v) ((err e) e))] is an [int], [lub(int, never)]. *)
 Example match_examples :
-  scrutinee_errors ArmsOptional (TOptional TUInt) = []
-  /\ arms_type no_defs none_conform TUInt TUInt = Typed TUInt
-  /\ scrutinee_errors ArmsResponse (TResponse TInt TNever) = []
+  arms_type no_defs none_conform TUInt TUInt = Typed TUInt
   /\ arms_type no_defs none_conform TInt TNever = Typed TInt.
-Proof. vm_compute. repeat split; reflexivity. Qed.
+Proof. vm_compute. split; reflexivity. Qed.
 
-(** [(match (panic) ((some v) v) (none u0))], [some]/[none] arms on
-    [r : (response int never)] and [(match 1 (true u1) (false u0))] are
-    [wrong-match-arms]; [(match o ((some v) v) (none 0))] on
-    [o : (optional uint)] is [incompatible-types], and so is
-    [(if (panic) 1 "hello")] (2.3.3), whose [match] has arms [int] and
-    [(string-ascii 5)]. *)
+(** [(match o ((some v) v) (none 0))] on [o : (optional uint)] is
+    [incompatible-types], and so is [(if (panic) 1 "hello")] (2.3.3),
+    whose [match] has arms [int] and [(string-ascii 5)]. *)
 Example match_errors :
-  scrutinee_errors ArmsOptional TNever = [TWrongMatchArms]
-  /\ scrutinee_errors ArmsOptional (TResponse TInt TNever) = [TWrongMatchArms]
-  /\ scrutinee_errors ArmsBool TInt = [TWrongMatchArms]
-  /\ arms_type no_defs none_conform TUInt TInt = Untyped [TIncompatibleTypes]
-  /\ arms_type no_defs none_conform TInt (TAscii (SLit 5)) = Untyped [TIncompatibleTypes].
-Proof. vm_compute. repeat split; reflexivity. Qed.
+  arms_type no_defs none_conform TUInt TInt = Untyped TIncompatibleTypes []
+  /\ arms_type no_defs none_conform TInt (TAscii (SLit 5)) = Untyped TIncompatibleTypes [].
+Proof. vm_compute. split; reflexivity. Qed.
 
 (** [(and (panic) b)] with [b : bool] is a [bool]; [(or 1 true)] is
     [type-mismatch]. *)
 Example bool_operands_examples :
   bool_operands_type no_defs none_conform [TNever; TBool] = Typed TBool
-  /\ bool_operands_type no_defs none_conform [TInt; TBool] = Untyped [TTypeMismatch].
+  /\ bool_operands_type no_defs none_conform [TInt; TBool] = Untyped TTypeMismatch [].
 Proof. vm_compute. split; reflexivity. Qed.
 
 (** [(return u0)] in a function body is a [never]; as a top-level
     expression, [misplaced-return]. *)
 Example return_examples :
-  return_type true = Typed TNever /\ return_type false = Untyped [TMisplacedReturn].
+  return_type true = Typed TNever /\ return_type false = Untyped TMisplacedReturn [].
 Proof. split; reflexivity. Qed.
 
 (** [(some (panic))] is an [(optional never)], and [(+ 1 (return u0))]
     an [int]: [never] is admitted as an [int] by subtyping. *)
 Example never_operand_examples :
   some_type TNever = TOptional TNever
-  /\ call_in "+" [CallValue TInt; CallValue TNever] None = Typed TInt.
+  /\ call_in "+" [CallValue TInt; CallValue TNever] None = Some (Typed TInt).
 Proof. vm_compute. split; reflexivity. Qed.
 
 End ControlExamples.
@@ -1221,7 +1215,7 @@ Definition bind_value (ctx : tctx) (x : string) (t : ty) : tctx + type_error :=
     type. *)
 Definition body_type (t : ty) (ts : list ty) : typed :=
   if existsb is_response (removelast (t :: ts))
-  then Untyped [TUnhandledResponse]
+  then Untyped TUnhandledResponse []
   else Typed (last ts t).
 
 Section AsRule.
@@ -1231,7 +1225,7 @@ Section AsRule.
   (** [(as T e)], with [T] elaborated to [u] and [e : t]:
       [type-mismatch] when [t] is not a subtype of [u]. *)
   Definition as_type (u t : ty) : typed :=
-    if subtypeb defs conforms t u then Typed u else Untyped [TTypeMismatch].
+    if subtypeb defs conforms t u then Typed u else Untyped TTypeMismatch [].
 End AsRule.
 
 Section LetExamples.
@@ -1254,7 +1248,7 @@ Proof. vm_compute. repeat split; reflexivity. Qed.
 Example body_type_examples :
   body_type TNever [TUInt] = Typed TUInt
   /\ body_type TUInt [TResponse TUInt TNever] = Typed (TResponse TUInt TNever)
-  /\ body_type (TResponse TUInt TNever) [TUInt] = Untyped [TUnhandledResponse].
+  /\ body_type (TResponse TUInt TNever) [TUInt] = Untyped TUnhandledResponse [].
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 (** [(as (list 10 uint) (list))] is a [(list 10 uint)], and
@@ -1264,7 +1258,7 @@ Example as_type_examples :
   as_type no_defs none_conform (TList (SLit 10) TUInt) (TList (SLit 0) TNever)
   = Typed (TList (SLit 10) TUInt)
   /\ as_type no_defs none_conform TInt TNever = Typed TInt
-  /\ as_type no_defs none_conform TUInt TInt = Untyped [TTypeMismatch].
+  /\ as_type no_defs none_conform TUInt TInt = Untyped TTypeMismatch [].
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 End LetExamples.
@@ -1322,26 +1316,26 @@ Section ContractCallRules.
 
   (** The callee of [(contract-call? e f ...)] in the contract [here],
       with [e : t]: the declaration of [f] its target gives, or the
-      errors of the target. *)
+      error of the target. *)
   Definition callee_sig (here : contract_id) (t : ty) (f : string)
-      : fn_sig + list type_error :=
+      : fn_sig + type_error :=
     match t with
     | TContract c =>
-        if contract_id_eq_dec c here then inr [TSelfCall]
+        if contract_id_eq_dec c here then inr TSelfCall
         else match decls c f with
              | Some s => inl s
-             | None => inr [TUndeclaredFunction f]
+             | None => inr (TUndeclaredFunction f)
              end
     | TTrait x =>
         match defs x with
         | Some sigs =>
             match find (fun s => String.eqb (fs_name s) f) sigs with
             | Some s => inl s
-            | None => inr [TUndeclaredFunction f]
+            | None => inr (TUndeclaredFunction f)
             end
-        | None => inr [TUndeclaredFunction f]
+        | None => inr (TUndeclaredFunction f)
         end
-    | _ => inr [TTypeMismatch]
+    | _ => inr TTypeMismatch
     end.
 
   (** [(contract-call? e f a1 ... an)] in [here], with [e : t] and
@@ -1352,13 +1346,13 @@ Section ContractCallRules.
   Definition contract_call_type (here : contract_id) (t : ty) (f : string) (ts : list ty)
       : typed :=
     match callee_sig here t f with
-    | inr es => Untyped es
+    | inr e => Untyped e []
     | inl s =>
-        if negb (Nat.eqb (length ts) (length (fs_params s))) then Untyped [TArityMismatch f]
+        if negb (Nat.eqb (length ts) (length (fs_params s))) then Untyped (TArityMismatch f) []
         else if forallb (fun p => subtypeb defs conforms (fst p) (snd p))
                   (combine ts (fs_params s))
         then Typed (fs_result s)
-        else Untyped [TTypeMismatch]
+        else Untyped TTypeMismatch []
     end.
 End ContractCallRules.
 
@@ -1384,7 +1378,7 @@ Definition raw_arg_errors (t : ty) : list type_error :=
 Definition contract_call_raw_type (here : contract_id) (t u : ty) (m : N) : typed :=
   match raw_target_errors here t ++ raw_arg_errors u with
   | [] => Typed (TResponse (TBuff (SLit m)) (TBuff (SLit m)))
-  | es => Untyped es
+  | e :: es => Untyped e es
   end.
 
 Section ContractCallExamples.
@@ -1425,12 +1419,12 @@ Local Open Scope string_scope.
 Example contract_call_examples :
   cc (TContract registry) "get" [TUInt] = Typed (TResponse TPrincipal TUInt)
   /\ cc (TTrait lookup) "get" [TUInt] = Typed (TResponse TPrincipal TUInt)
-  /\ cc (TContract registry) "get" [] = Untyped [TArityMismatch "get"]
-  /\ cc (TContract registry) "get" [TInt] = Untyped [TTypeMismatch]
-  /\ cc (TContract registry) "put" [TUInt] = Untyped [TUndeclaredFunction "put"]
-  /\ cc (TTrait lookup) "put" [TUInt] = Untyped [TUndeclaredFunction "put"]
-  /\ cc (TContract example_contract) "get" [TUInt] = Untyped [TSelfCall]
-  /\ cc TNever "get" [TUInt] = Untyped [TTypeMismatch].
+  /\ cc (TContract registry) "get" [] = Untyped (TArityMismatch "get") []
+  /\ cc (TContract registry) "get" [TInt] = Untyped TTypeMismatch []
+  /\ cc (TContract registry) "put" [TUInt] = Untyped (TUndeclaredFunction "put") []
+  /\ cc (TTrait lookup) "put" [TUInt] = Untyped (TUndeclaredFunction "put") []
+  /\ cc (TContract example_contract) "get" [TUInt] = Untyped TSelfCall []
+  /\ cc TNever "get" [TUInt] = Untyped TTypeMismatch [].
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 (** In [.counter]: [(contract-call-raw? .registry put 0x01 u8)] is a
@@ -1441,9 +1435,9 @@ Example contract_call_raw_examples :
   contract_call_raw_type example_contract (TContract registry) (TBuff (SLit 1)) 8
   = Typed (TResponse (TBuff (SLit 8)) (TBuff (SLit 8)))
   /\ contract_call_raw_type example_contract (TContract registry) TUInt 8
-     = Untyped [TTypeMismatch]
+     = Untyped TTypeMismatch []
   /\ contract_call_raw_type example_contract (TContract example_contract) (TBuff (SLit 1)) 8
-     = Untyped [TSelfCall].
+     = Untyped TSelfCall [].
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 End ContractCallExamples.
@@ -1518,7 +1512,7 @@ Section AllowanceRules.
   Definition allowance_form_type (es : list type_error) (t : ty) : typed :=
     match es with
     | [] => Typed (TResponse t TUInt)
-    | _ => Untyped es
+    | e :: es' => Untyped e es'
     end.
 
   (** [(as-contract? allows body)], with the body of type [t]. *)
@@ -1548,9 +1542,9 @@ Local Open Scope string_scope.
 Example as_contract_examples :
   ac (Allowances [WithStx TUInt]) TUInt = Typed (TResponse TUInt TUInt)
   /\ ac AllAssetsUnsafe TUInt = Typed (TResponse TUInt TUInt)
-  /\ ac (Allowances [WithStx TInt]) TUInt = Untyped [TTypeMismatch]
+  /\ ac (Allowances [WithStx TInt]) TUInt = Untyped TTypeMismatch []
   /\ ac (Allowances (repeat WithPox (S (N.to_nat max_allowances)))) TUInt
-     = Untyped [TTooManyAllowances].
+     = Untyped TTooManyAllowances [].
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 (** With [token] the contract [.token], [p : principal] and
@@ -1567,12 +1561,12 @@ Example restrict_assets_examples :
   ra TPrincipal [WithFt token (TAscii (SLit 4)) TUInt] TUInt = Typed (TResponse TUInt TUInt)
   /\ ra TPrincipal [WithNft token (TAscii (SLit 4)) (TList (SLit 2) TUInt)] TUInt
      = Typed (TResponse TUInt TUInt)
-  /\ ra TInt [] TUInt = Untyped [TTypeMismatch]
+  /\ ra TInt [] TUInt = Untyped TTypeMismatch []
   /\ ra TPrincipal [WithFt token (TAscii (SLit (N.succ max_identifier_length))) TUInt] TUInt
-     = Untyped [TTypeMismatch]
+     = Untyped TTypeMismatch []
   /\ ra TPrincipal [WithNft token (TAscii (SLit 4)) (TList (SLit 1) (TTrait example_trait))]
        TUInt
-     = Untyped [TNotStorable].
+     = Untyped TNotStorable [].
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 End AllowanceExamples.
@@ -1644,25 +1638,26 @@ Section DedicatedRules.
 
   Local Abbreviation call := (call_type defs conforms serialized_size def_result).
 
-  (** [(p e n)] in [ctx], with [e : t] and the size term [n]. *)
+  (** [(p e n)] in [ctx], with [e : t] and the size term [n]; [None] as
+      for a call ([call_type]). *)
   Definition prim_with_size_type (ctx : tctx) (p : prim_with_size) (t : ty) (n : size_term)
-      : typed :=
+      : option typed :=
     let f := prim_with_size_name p in
     match size_term_size ctx n with
-    | inr e => Untyped [e]
+    | inr e => Some (Untyped e [])
     | inl k =>
         match size_bound_errors (call_candidates ctx f) k with
         | [] => call ctx f [CallValue t; CallSize k] None
-        | es => Untyped es
+        | e :: es => Some (Untyped e es)
         end
     end.
 
   (** [(from-consensus-buff? T e)] in [ctx], with [T] elaborated to [u]
-      and [e : t]. *)
-  Definition from_consensus_buff_type (ctx : tctx) (u t : ty) : typed :=
+      and [e : t]; [None] as for a call ([call_type]). *)
+  Definition from_consensus_buff_type (ctx : tctx) (u t : ty) : option typed :=
     if storable u
     then call ctx "from-consensus-buff?" [CallType u; CallValue t] None
-    else Untyped [TNotStorable].
+    else Some (Untyped TNotStorable []).
 End DedicatedRules.
 
 Section DedicatedExamples.
@@ -1686,14 +1681,16 @@ Local Open Scope string_scope.
     [size-out-of-range]. *)
 Example prim_with_size_examples :
   pws AsMaxLen (TBuff (SLit 10)) (SizeTermUInt {| rval := 4%Z; rwf := eq_refl |})
-  = Typed (TOptional (TBuff (SLit 4)))
-  /\ pws AsMaxLen (TBuff (SLit 10)) (SizeTermName "N") = Typed (TOptional (TBuff (SLit 4)))
-  /\ pws UIntToBuffBE TUInt (SizeTermName "WIDTH") = Typed (TBuff (SLit 8))
+  = Some (Typed (TOptional (TBuff (SLit 4))))
+  /\ pws AsMaxLen (TBuff (SLit 10)) (SizeTermName "N")
+     = Some (Typed (TOptional (TBuff (SLit 4))))
+  /\ pws UIntToBuffBE TUInt (SizeTermName "WIDTH") = Some (Typed (TBuff (SLit 8)))
   /\ pws AsMaxLen (TBuff (SLit 10)) (SizeTermInt {| rval := 4%Z; rwf := eq_refl |})
-     = Untyped [TIntAsSize]
-  /\ pws AsMaxLen (TBuff (SLit 10)) (SizeTermName "x") = Untyped [TNonStaticSize "x"]
+     = Some (Untyped TIntAsSize [])
+  /\ pws AsMaxLen (TBuff (SLit 10)) (SizeTermName "x")
+     = Some (Untyped (TNonStaticSize "x") [])
   /\ pws UIntToBuffBE TUInt (SizeTermUInt {| rval := 17%Z; rwf := eq_refl |})
-     = Untyped [TSizeOutOfRange].
+     = Some (Untyped TSizeOutOfRange []).
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
 (** With [b : (buff 9)]: [(from-consensus-buff? int b)] is an
@@ -1702,10 +1699,10 @@ Proof. vm_compute. repeat split; reflexivity. Qed.
 Example from_consensus_buff_examples :
   from_consensus_buff_type no_defs none_conform no_size no_results ctx_sizes TInt
     (TBuff (SLit 9))
-  = Typed (TOptional TInt)
+  = Some (Typed (TOptional TInt))
   /\ from_consensus_buff_type no_defs none_conform no_size no_results ctx_sizes
        (TTrait example_trait) (TBuff (SLit 9))
-     = Untyped [TNotStorable].
+     = Some (Untyped TNotStorable []).
 Proof. vm_compute. split; reflexivity. Qed.
 
 End DedicatedExamples.
@@ -1844,19 +1841,41 @@ Record outcome := {
 }.
 
 (** The outcome of a form whose operands have the outcomes [os] and
-    whose rule, applied to their types, gives [r]: the operands' errors
-    and returns, and the rule's type or errors when every operand has a
-    type. *)
-Definition with_rule (os : list outcome) (r : list ty -> typed) : outcome :=
+    whose rule gives [r]: the operands' errors and returns, and the
+    rule's type or errors. [r] is [None] when the rule does not apply:
+    an operand has no type, and its errors are the form's, or a call's
+    instance has an undefined result, which [Typing.Reports] shows does
+    not happen. *)
+Definition with_result (os : list outcome) (r : option typed) : outcome :=
   let es := flat_map o_errors os in
   let rs := flat_map o_returns os in
-  match all_some o_type os with
-  | Some ts =>
-      match r ts with
-      | Typed t => {| o_type := Some t; o_errors := es; o_returns := rs |}
-      | Untyped es' => {| o_type := None; o_errors := es ++ es'; o_returns := rs |}
-      end
+  match r with
+  | Some (Typed t) => {| o_type := Some t; o_errors := es; o_returns := rs |}
+  | Some (Untyped e es') => {| o_type := None; o_errors := es ++ e :: es'; o_returns := rs |}
   | None => {| o_type := None; o_errors := es; o_returns := rs |}
+  end.
+
+(** A rule of the type of the operand [o], applied when it has one. *)
+Definition rule1 (o : outcome) (f : ty -> option typed) : option typed :=
+  match o_type o with
+  | Some t => f t
+  | None => None
+  end.
+
+(** A rule of the types of the operands [o1] and [o2], applied when
+    both have one. *)
+Definition rule2 (o1 o2 : outcome) (f : ty -> ty -> option typed) : option typed :=
+  match o_type o1, o_type o2 with
+  | Some t1, Some t2 => f t1 t2
+  | _, _ => None
+  end.
+
+(** A rule of the types of the operands [os], applied when every one
+    has one. *)
+Definition rule_all (os : list outcome) (f : list ty -> option typed) : option typed :=
+  match all_some o_type os with
+  | Some ts => f ts
+  | None => None
   end.
 
 (** [o] with the errors [es] added. *)
@@ -1876,7 +1895,7 @@ Definition after (os : list outcome) (o : outcome) : outcome :=
 (** [o] with the type of [(return e)], [e] of outcome [o]: [never] in a
     function body, and the type of [e] added to the returns. *)
 Definition returned (in_function : bool) (o : outcome) : outcome :=
-  let r := with_rule [o] (fun _ => return_type in_function) in
+  let r := with_result [o] (rule1 o (fun _ => Some (return_type in_function))) in
   {| o_type := o_type r; o_errors := o_errors r;
      o_returns := o_returns r ++ match o_type o with Some t => [t] | None => [] end |}.
 
@@ -1891,26 +1910,33 @@ Definition of_elab (r : elab ty) : outcome :=
 Definition name_type (ctx : tctx) (x : string) : typed :=
   match tc_names ctx x with
   | Some (EValue t) => Typed t
-  | Some _ => Untyped [TNotAValue x]
+  | Some _ => Untyped (TNotAValue x) []
   | None =>
       match prim_named x with
-      | Some _ => Untyped [TNotAValue x]
-      | None => Untyped [TUndefinedName x]
+      | Some _ => Untyped (TNotAValue x) []
+      | None => Untyped (TUndefinedName x) []
       end
   end.
 
-(** A rule of one or two operands, as a rule of the list of their
-    types. *)
-Definition rule1 (f : ty -> typed) (ts : list ty) : typed :=
-  match ts with [t] => f t | _ => Untyped [] end.
-
-Definition rule2 (f : ty -> ty -> typed) (ts : list ty) : typed :=
-  match ts with [t; u] => f t u | _ => Untyped [] end.
+(** The outcome of a name in value position. *)
+Definition name_outcome (ctx : tctx) (x : string) : outcome :=
+  with_result [] (Some (name_type ctx x)).
 
 (** The outcome of a body whose expressions have the outcomes
     [o :: os]. *)
 Definition body_outcome (o : outcome) (os : list outcome) : outcome :=
-  with_rule (o :: os) (fun ts => match ts with t :: ts' => body_type t ts' | [] => Untyped [] end).
+  with_result (o :: os) (rule1 o (fun t => rule_all os (fun ts => Some (body_type t ts)))).
+
+(** The outcome of a [match] with the scrutinee's outcome [o], of the
+    type its arms require, and the arms' outcomes [o1] and [o2]. *)
+Definition arms_outcome (defs : trait_defs) (conforms : contract_id -> trait_id -> bool)
+    (o o1 o2 : outcome) : outcome :=
+  with_result [o; o1; o2] (rule2 o1 o2 (fun t1 t2 => Some (arms_type defs conforms t1 t2))).
+
+(** The outcome of a [match] whose scrutinee, of outcome [o], has a
+    type other than the one its arms require. *)
+Definition wrong_arms (o : outcome) : outcome :=
+  with_result [o] (Some (Untyped TWrongMatchArms [])).
 
 (** The types of an allowance's arguments, when each has one. *)
 Definition allowance_types (a : allowance outcome) : option (allowance ty) :=
@@ -1965,7 +1991,7 @@ Section TypeExpr.
     | ELit l =>
         {| o_type := Some (literal_type (ci_issuer (tc_contract ctx)) l);
            o_errors := []; o_returns := [] |}
-    | EName x => with_rule [] (fun _ => name_type ctx x)
+    | EName x => name_outcome ctx x
     | ELet bs b =>
         let '(c, os) :=
           fold_left
@@ -1991,7 +2017,7 @@ Section TypeExpr.
                   body_outcome (type_expr c' in_fn PosIntermediate e0)
                     (map (type_expr c' in_fn PosIntermediate) es)
               end
-        | None => with_rule os (fun _ => Untyped [])
+        | None => with_result os None
         end
     | EBegin b =>
         match b with
@@ -2014,11 +2040,9 @@ Section TypeExpr.
                           body_outcome (type_expr ctx in_fn PosIntermediate e0)
                             (map (type_expr ctx in_fn PosIntermediate) es)
                       end in
-            with_rule [o; o1; o2]
-              (fun ts => match ts with [_; t1; t2] => arms_type defs conforms t1 t2
-                                  | _ => Untyped [] end)
-        | Some t => with_rule [o] (fun _ => Untyped (scrutinee_errors ArmsOptional t))
-        | None => with_rule [o] (fun _ => Untyped [])
+            arms_outcome defs conforms o o1 o2
+        | Some _ => wrong_arms o
+        | None => with_result [o] None
         end
     | EMatchResponse s x ob y eb =>
         let o := type_expr ctx in_fn PosIntermediate s in
@@ -2036,11 +2060,9 @@ Section TypeExpr.
                             body_outcome (type_expr c in_fn PosIntermediate e0)
                               (map (type_expr c in_fn PosIntermediate) es)
                         end) in
-            with_rule [o; o1; o2]
-              (fun ts => match ts with [_; t1; t2] => arms_type defs conforms t1 t2
-                                  | _ => Untyped [] end)
-        | Some t => with_rule [o] (fun _ => Untyped (scrutinee_errors ArmsResponse t))
-        | None => with_rule [o] (fun _ => Untyped [])
+            arms_outcome defs conforms o o1 o2
+        | Some _ => wrong_arms o
+        | None => with_result [o] None
         end
     | EMatchBool s tb fb =>
         let o := type_expr ctx in_fn PosIntermediate s in
@@ -2056,44 +2078,51 @@ Section TypeExpr.
                           body_outcome (type_expr ctx in_fn PosIntermediate e0)
                             (map (type_expr ctx in_fn PosIntermediate) es)
                       end in
-            with_rule [o; o1; o2]
-              (fun ts => match ts with [_; t1; t2] => arms_type defs conforms t1 t2
-                                  | _ => Untyped [] end)
-        | Some t => with_rule [o] (fun _ => Untyped (scrutinee_errors ArmsBool t))
-        | None => with_rule [o] (fun _ => Untyped [])
+            arms_outcome defs conforms o o1 o2
+        | Some _ => wrong_arms o
+        | None => with_result [o] None
         end
     | EAnd e1 e2 es | EOr e1 e2 es =>
-        with_rule (type_expr ctx in_fn PosIntermediate e1 :: type_expr ctx in_fn PosIntermediate e2
-                     :: map (type_expr ctx in_fn PosIntermediate) es)
-          (bool_operands_type defs conforms)
+        let os := type_expr ctx in_fn PosIntermediate e1 :: type_expr ctx in_fn PosIntermediate e2
+                    :: map (type_expr ctx in_fn PosIntermediate) es in
+        with_result os (rule_all os (fun ts => Some (bool_operands_type defs conforms ts)))
     | EReturn e1 => returned in_fn (type_expr ctx in_fn PosIntermediate e1)
     | ESome e1 =>
-        with_rule [type_expr ctx in_fn PosIntermediate e1] (rule1 (fun t => Typed (some_type t)))
+        let o := type_expr ctx in_fn PosIntermediate e1 in
+        with_result [o] (rule1 o (fun t => Some (Typed (some_type t))))
     | EOk e1 =>
-        with_rule [type_expr ctx in_fn PosIntermediate e1] (rule1 (fun t => Typed (ok_type t)))
+        let o := type_expr ctx in_fn PosIntermediate e1 in
+        with_result [o] (rule1 o (fun t => Some (Typed (ok_type t))))
     | EErr e1 =>
-        with_rule [type_expr ctx in_fn PosIntermediate e1] (rule1 (fun t => Typed (err_type t)))
+        let o := type_expr ctx in_fn PosIntermediate e1 in
+        with_result [o] (rule1 o (fun t => Some (Typed (err_type t))))
     | EList es =>
-        with_rule (map (type_expr ctx in_fn PosIntermediate) es) (list_type defs conforms)
+        let os := map (type_expr ctx in_fn PosIntermediate) es in
+        with_result os (rule_all os (fun ts => Some (list_type defs conforms ts)))
     | ETuple fs =>
-        with_rule (map (fun xe => let '(_, e1) := xe in type_expr ctx in_fn PosIntermediate e1) fs)
-          (fun ts => tuple_type (combine (map fst fs) ts))
-    | EGet x e1 => with_rule [type_expr ctx in_fn PosIntermediate e1] (rule1 (get_type x))
+        let os := map (fun xe => let '(_, e1) := xe in type_expr ctx in_fn PosIntermediate e1) fs in
+        with_result os (rule_all os (fun ts => Some (tuple_type (combine (map fst fs) ts))))
+    | EGet x e1 =>
+        let o := type_expr ctx in_fn PosIntermediate e1 in
+        with_result [o] (rule1 o (fun t => Some (get_type x t)))
     | EMerge e1 e2 =>
-        with_rule [type_expr ctx in_fn PosIntermediate e1; type_expr ctx in_fn PosIntermediate e2]
-          (rule2 merge_type)
+        let o1 := type_expr ctx in_fn PosIntermediate e1 in
+        let o2 := type_expr ctx in_fn PosIntermediate e2 in
+        with_result [o1; o2] (rule2 o1 o2 (fun t1 t2 => Some (merge_type t1 t2)))
     | EContractCall t f args =>
-        with_rule (type_expr ctx in_fn PosIntermediate t
-                     :: map (type_expr ctx in_fn PosIntermediate) args)
-          (fun ts => match ts with
-                     | u :: us => contract_call_type defs conforms decls (tc_contract ctx) u f us
-                     | [] => Untyped []
-                     end)
+        let o := type_expr ctx in_fn PosIntermediate t in
+        let os := map (type_expr ctx in_fn PosIntermediate) args in
+        with_result (o :: os)
+          (rule1 o (fun u => rule_all os (fun us =>
+             Some (contract_call_type defs conforms decls (tc_contract ctx) u f us))))
     | EContractCallRaw t _ a n =>
-        let os := [type_expr ctx in_fn PosIntermediate t; type_expr ctx in_fn PosIntermediate a] in
+        let o1 := type_expr ctx in_fn PosIntermediate t in
+        let o2 := type_expr ctx in_fn PosIntermediate a in
         match size_term_size ctx n with
-        | inl m => with_rule os (rule2 (fun u v => contract_call_raw_type (tc_contract ctx) u v m))
-        | inr err => add_errors [err] (with_rule os (fun _ => Untyped []))
+        | inl m =>
+            with_result [o1; o2]
+              (rule2 o1 o2 (fun u v => Some (contract_call_raw_type (tc_contract ctx) u v m)))
+        | inr err => with_result [o1; o2] (Some (Untyped err []))
         end
     | EAsContract allows b =>
         let ob := match b with
@@ -2103,7 +2132,8 @@ Section TypeExpr.
                   end in
         match allows with
         | AllAssetsUnsafe =>
-            with_rule [ob] (rule1 (as_contract_type defs conforms AllAssetsUnsafe))
+            with_result [ob]
+              (rule1 ob (fun t => Some (as_contract_type defs conforms AllAssetsUnsafe t)))
         | Allowances l =>
             let oas :=
               map (fun a => match a with
@@ -2119,11 +2149,12 @@ Section TypeExpr.
                                   (type_expr ctx in_fn PosIntermediate ids)
                             | WithPox => WithPox
                             end) l in
-            with_rule (flat_map allowance_args oas ++ [ob])
-              (fun _ => match all_some allowance_types oas, o_type ob with
-                        | Some las, Some t => as_contract_type defs conforms (Allowances las) t
-                        | _, _ => Untyped []
-                        end)
+            with_result (flat_map allowance_args oas ++ [ob])
+              (match all_some allowance_types oas with
+               | Some las =>
+                   rule1 ob (fun t => Some (as_contract_type defs conforms (Allowances las) t))
+               | None => None
+               end)
         end
     | ERestrictAssets owner l b =>
         let oo := type_expr ctx in_fn PosIntermediate owner in
@@ -2146,41 +2177,46 @@ Section TypeExpr.
                               (type_expr ctx in_fn PosIntermediate ids)
                         | WithPox => WithPox
                         end) l in
-        with_rule (oo :: flat_map allowance_args oas ++ [ob])
-          (fun _ => match o_type oo, all_some allowance_types oas, o_type ob with
-                    | Some u, Some las, Some t => restrict_assets_type defs conforms u las t
-                    | _, _, _ => Untyped []
-                    end)
+        with_result (oo :: flat_map allowance_args oas ++ [ob])
+          (match all_some allowance_types oas with
+           | Some las =>
+               rule2 oo ob (fun u t => Some (restrict_assets_type defs conforms u las t))
+           | None => None
+           end)
     | EAs t e1 =>
         let ou := of_elab (elab_src t) in
+        let o := type_expr ctx in_fn PosIntermediate e1 in
         add_errors (match o_type ou with
                     | Some u => limit_errors serialized_size PosValue u
                     | None => []
                     end)
-          (with_rule [ou; type_expr ctx in_fn PosIntermediate e1] (rule2 (as_type defs conforms)))
+          (with_result [ou; o] (rule2 ou o (fun u t => Some (as_type defs conforms u t))))
     | EPrimWithSize p e1 n =>
         let o := type_expr ctx in_fn PosIntermediate e1 in
         match size_term_size ctx n with
         | inl _ =>
-            with_rule [o] (rule1 (fun t => prim_with_size_type defs conforms serialized_size
-                                             def_result ctx p t n))
-        | inr err => add_errors [err] (with_rule [o] (fun _ => Untyped []))
+            with_result [o]
+              (rule1 o (fun t => prim_with_size_type defs conforms serialized_size
+                                   def_result ctx p t n))
+        | inr err => with_result [o] (Some (Untyped err []))
         end
     | EFromConsensusBuff t e1 =>
         let ou := of_elab (elab_src t) in
+        let o := type_expr ctx in_fn PosIntermediate e1 in
         add_errors (match o_type ou with
                     | Some u => limit_errors serialized_size PosValue u
                     | None => []
                     end)
-          (with_rule [ou; type_expr ctx in_fn PosIntermediate e1]
-             (rule2 (from_consensus_buff_type defs conforms serialized_size def_result ctx)))
+          (with_result [ou; o]
+             (rule2 ou o (from_consensus_buff_type defs conforms serialized_size def_result ctx)))
     | Ast.EMap f e1 =>
         let o := type_expr ctx in_fn PosIntermediate e1 in
         match arg_of_name ctx f with
-        | Some ca => with_rule [o] (rule1 (fun t => call ctx "map" [ca; CallValue t] None))
+        | Some ca => with_result [o] (rule1 o (fun t => call ctx "map" [ca; CallValue t] None))
         | None =>
-            with_rule [with_rule [] (fun _ => name_type ctx f); o]
-              (rule2 (fun tf t => call ctx "map" [CallValue tf; CallValue t] None))
+            let ofn := name_outcome ctx f in
+            with_result [ofn; o]
+              (rule2 ofn o (fun tf t => call ctx "map" [CallValue tf; CallValue t] None))
         end
     | EApp f args sp =>
         let ras := map (fun a => match a with
@@ -2191,22 +2227,21 @@ Section TypeExpr.
                                      end
                                  | _ => inr (type_expr ctx in_fn PosIntermediate a)
                                  end) args in
-        let osp := match sp with
-                   | Some e1 => [type_expr ctx in_fn PosIntermediate e1]
-                   | None => []
-                   end in
-        let os := flat_map (fun r => match r with inl _ => [] | inr o => [o] end) ras ++ osp in
-        with_rule os
-          (fun _ =>
-             match all_some (fun r => match r with
-                                      | inl ca => Some ca
-                                      | inr o => option_map CallValue (o_type o)
-                                      end) ras,
-                   all_some o_type osp with
-             | Some cargs, Some [t] => call ctx f cargs (Some t)
-             | Some cargs, Some [] => call ctx f cargs None
-             | _, _ => Untyped []
-             end)
+        let osp := option_map (type_expr ctx in_fn PosIntermediate) sp in
+        let os := flat_map (fun r => match r with inl _ => [] | inr o => [o] end) ras
+                  ++ option_exprs osp in
+        with_result os
+          (match all_some (fun r => match r with
+                                    | inl ca => Some ca
+                                    | inr o => option_map CallValue (o_type o)
+                                    end) ras with
+           | Some cargs =>
+               match osp with
+               | Some o => rule1 o (fun t => call ctx f cargs (Some t))
+               | None => call ctx f cargs None
+               end
+           | None => None
+           end)
     end.
 End TypeExpr.
 
@@ -2345,12 +2380,20 @@ Example coverage_control :
   /\ tcv (EErr uint1) = typed_as (TResponse TNever TUInt).
 Proof. vm_compute. repeat split; reflexivity. Qed.
 
-(** [(match x ((some v) v) (none 0))] is [wrong-match-arms];
+(** [(match x ((some v) v) (none 0))], [(match (panic) ((some v) v)
+    (none 0))], [(match rs ((some v) v) (none 0))] and
+    [(match 1 (true 1) (false 0))] are [wrong-match-arms]: an [int],
+    [never], which has no shape, and a type of another pair of arms;
     [(match o ((some v) v) (none 0))] and [(list 1 u1)] are
     [incompatible-types]. *)
 Example coverage_match_errors :
   tcv (EMatchOptional (EName "x") "v" (Body (EName "v") []) (Body int0 []))
   = errors_only [TWrongMatchArms]
+  /\ tcv (EMatchOptional panic "v" (Body (EName "v") []) (Body int0 []))
+     = errors_only [TWrongMatchArms]
+  /\ tcv (EMatchOptional (EName "rs") "v" (Body (EName "v") []) (Body int0 []))
+     = errors_only [TWrongMatchArms]
+  /\ tcv (EMatchBool int1 (Body int1 []) (Body int0 [])) = errors_only [TWrongMatchArms]
   /\ tcv (EMatchOptional (EName "o") "v" (Body (EName "v") []) (Body int0 []))
      = errors_only [TIncompatibleTypes]
   /\ tcv (EList [int1; uint1]) = errors_only [TIncompatibleTypes].
