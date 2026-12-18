@@ -68,7 +68,10 @@ Proof. split; reflexivity. Qed.
       error, since only a static [uint] constant may be a size; or else
       a size variable;
     - a trait written [.c.t] is resolved against the deployer, and a
-      bare trait name must be a trait of this contract;
+      bare name is a trait of this contract. Either MUST name a trait
+      (C19): one this contract defines, for a bare name or a literal of
+      this contract, and one the [abi.types] of the other contract
+      declares, for a literal of another;
     - a tuple type has distinct field names (C15), and its fields are
       sorted by name, as every [ty] keeps them ([sorted_tuples]).
 
@@ -98,6 +101,10 @@ Proof. split; reflexivity. Qed.
       which the set of errors absorbs, instead of reading the name as a
       type variable;
     - the traits this contract defines;
+    - the traits other contracts declare, which the host provides from
+      their [abi.types] ([Host.Abi]): a contract with no usable section,
+      or a principal with no contract deployed, declares none
+      (08-value-interpretation 5.2, 5.3);
     - the names bound as values where the type is written (definitions,
       parameters, locals);
     - the value of each static constant of type [uint]. Computing it
@@ -112,9 +119,10 @@ Inductive elab_error :=
 (* A name in a size position that is not a size variable or a static
    [uint] constant (C12). *)
 | ESizeNotStatic (x : string)
-(* A bare trait name that is not a trait of this contract (2.3.1,
-   C19). *)
-| EUnknownTrait (x : string)
+(* A trait identifier, bare or a literal, that names no trait: [x] is
+   not a trait of this contract, nor of another contract's [abi.types]
+   (2.3.1, C19). *)
+| EUnknownTrait (x : trait_id)
 (* Two fields with the same name in one tuple type (C15). *)
 | EDuplicateField (x : string)
 (* A type or size variable in the signature of the trait function [f]
@@ -191,6 +199,7 @@ Record elab_ctx := {
   ec_contract : contract_id;
   ec_aliases : string -> option (elab ty);
   ec_traits : string -> bool;
+  ec_external : trait_defs;
   ec_values : string -> bool;
   ec_static_sizes : string -> option N;
 }.
@@ -208,15 +217,23 @@ Section ElabTy.
         end
     end.
 
+  (** [x] if it names a trait: one this contract defines, when [x] is
+      of this contract, or one the host has for another contract. *)
+  Definition known_trait (x : trait_id) : elab trait_id :=
+    let found :=
+      if contract_id_eq_dec (ti_contract x) (ec_contract ctx)
+      then ec_traits ctx (ti_name x)
+      else match ec_external ctx x with Some _ => true | None => false end in
+    if found then Ok x else Err (EUnknownTrait x) [].
+
+  (** A trait identifier: a literal resolved against the deployer, or a
+      bare name of this contract; either must name a trait. *)
   Definition elab_trait (t : src_trait) : elab trait_id :=
     match t with
     | TraitLit c name =>
-        Ok {| ti_contract := resolve_contract (ci_issuer (ec_contract ctx)) c;
-              ti_name := name |}
-    | TraitName x =>
-        if ec_traits ctx x
-        then Ok {| ti_contract := ec_contract ctx; ti_name := x |}
-        else Err (EUnknownTrait x) []
+        known_trait {| ti_contract := resolve_contract (ci_issuer (ec_contract ctx)) c;
+                       ti_name := name |}
+    | TraitName x => known_trait {| ti_contract := ec_contract ctx; ti_name := x |}
     end.
 
   (** The names that occur more than once in a list, each once. *)
@@ -275,18 +292,28 @@ Section ElabTy.
     end.
 End ElabTy.
 
-(** A context for [example_contract] ([.counter]): it defines the trait
-    [extension] and the alias [price-list]; it binds [MAX_LISTINGS], a
-    static constant of 10, and [owner], a value that is not a static
-    [uint]. *)
 Section ElabExamples.
 Local Open Scope string_scope.
 
+(** The contract [.registry] of the deployer of [example_contract]. *)
+#[local] Definition ex_registry : contract_id :=
+  {| ci_issuer := example_principal; ci_name := "registry"; ci_wf := eq_refl |}.
+
+(** The trait [extension] of [.registry]. *)
+#[local] Definition ex_registry_extension : trait_id :=
+  {| ti_contract := ex_registry; ti_name := "extension" |}.
+
+(** A context for [example_contract] ([.counter]): it defines the trait
+    [extension] and the alias [price-list]; the host has the trait
+    [extension] of [.registry], with no functions; it binds
+    [MAX_LISTINGS], a static constant of 10, and [owner], a value that
+    is not a static [uint]. *)
 #[local] Definition ex_ctx : elab_ctx := {|
   ec_contract := example_contract;
   ec_aliases := fun x => if String.eqb x "price-list"
                          then Some (Ok (TList (SLit 5) TUInt)) else None;
   ec_traits := fun x => String.eqb x "extension";
+  ec_external := fun x => if trait_id_eq_dec x ex_registry_extension then Some [] else None;
   ec_values := fun x => String.eqb x "MAX_LISTINGS" || String.eqb x "owner";
   ec_static_sizes := fun x => if String.eqb x "MAX_LISTINGS" then Some 10%N else None;
 |}.
@@ -296,7 +323,8 @@ Local Open Scope string_scope.
     - A size that no definition names is a size variable.
     - A size naming [owner], not a static [uint], is an error.
     - [extension] is [(trait .counter.extension)] when written
-      [(trait extension)], and an error as a bare name in type position.
+      [(trait extension)], and an error as a bare name in type position;
+      [(trait other)] names no trait, an error (C19).
     - An alias stands for its type; another unknown name is a type
       variable.
     - Tuple fields are sorted, and a repeated name is an error.
@@ -309,7 +337,8 @@ Example elab_ty_examples :
   /\ elab_ty ex_ctx (SrcBuff (SizeName "owner")) = Err (ESizeNotStatic "owner") []
   /\ elab_ty ex_ctx (SrcTrait (TraitName "extension")) = Ok (TTrait example_trait)
   /\ elab_ty ex_ctx (SrcName "extension") = Err (ETraitInType "extension") []
-  /\ elab_ty ex_ctx (SrcTrait (TraitName "other")) = Err (EUnknownTrait "other") []
+  /\ elab_ty ex_ctx (SrcTrait (TraitName "other"))
+     = Err (EUnknownTrait {| ti_contract := example_contract; ti_name := "other" |}) []
   /\ elab_ty ex_ctx (SrcName "price-list") = Ok (TList (SLit 5) TUInt)
   /\ elab_ty ex_ctx (SrcName "T") = Ok (TVar "T")
   /\ elab_ty ex_ctx (SrcTuple [("b", SrcInt); ("a", SrcUInt)])
@@ -321,6 +350,37 @@ Example elab_ty_examples :
                   ("a", SrcInt)])
      = Err (ETraitInType "extension")
          [ESizeNotStatic "owner"; EDuplicateField "a"].
+Proof. repeat split; vm_compute; reflexivity. Qed.
+
+(** [.counter], [.registry] and [.vault], as written in source. *)
+#[local] Definition src_counter : src_contract :=
+  ContractRel {| rval := "counter"; rwf := eq_refl |}.
+#[local] Definition src_registry : src_contract :=
+  ContractRel {| rval := "registry"; rwf := eq_refl |}.
+#[local] Definition src_vault : src_contract :=
+  ContractRel {| rval := "vault"; rwf := eq_refl |}.
+
+(** A trait literal must name a trait (C19):
+    - [(trait .registry.extension)] names the trait the host has for
+      [.registry]; [(trait .registry.missing)] names none, nor does
+      [(trait .vault.extension)], whose contract the host has no trait
+      of;
+    - [(trait .counter.extension)], a literal of this contract, names
+      the trait it defines, as [(trait extension)] does;
+      [(trait .counter.missing)] names none. *)
+Example elab_trait_literal_examples :
+  elab_ty ex_ctx (SrcTrait (TraitLit src_registry "extension"))
+  = Ok (TTrait ex_registry_extension)
+  /\ elab_ty ex_ctx (SrcTrait (TraitLit src_registry "missing"))
+     = Err (EUnknownTrait {| ti_contract := ex_registry; ti_name := "missing" |}) []
+  /\ elab_ty ex_ctx (SrcTrait (TraitLit src_vault "extension"))
+     = Err (EUnknownTrait
+              {| ti_contract := {| ci_issuer := example_principal; ci_name := "vault";
+                                   ci_wf := eq_refl |};
+                 ti_name := "extension" |}) []
+  /\ elab_ty ex_ctx (SrcTrait (TraitLit src_counter "extension")) = Ok (TTrait example_trait)
+  /\ elab_ty ex_ctx (SrcTrait (TraitLit src_counter "missing"))
+     = Err (EUnknownTrait {| ti_contract := example_contract; ti_name := "missing" |}) [].
 Proof. repeat split; vm_compute; reflexivity. Qed.
 
 End ElabExamples.
@@ -704,7 +764,8 @@ Definition alias_defs (forms : list top_level_form) : list (string * src_ty) :=
 (** A context with other aliases. *)
 Definition with_aliases (ctx : elab_ctx) (al : string -> option (elab ty)) : elab_ctx :=
   {| ec_contract := ec_contract ctx; ec_aliases := al; ec_traits := ec_traits ctx;
-     ec_values := ec_values ctx; ec_static_sizes := ec_static_sizes ctx |}.
+     ec_external := ec_external ctx; ec_values := ec_values ctx;
+     ec_static_sizes := ec_static_sizes ctx |}.
 
 (** The results of the aliases elaborated so far, by name. *)
 Definition env_lookup (env : list (string * elab ty)) (x : string) : option (elab ty) :=
@@ -1465,6 +1526,7 @@ Local Open Scope string_scope.
   ec_contract := example_contract;
   ec_aliases := fun _ => None;
   ec_traits := fun x => String.eqb x "narrow" || String.eqb x "bad";
+  ec_external := fun _ => None;
   ec_values := fun _ => false;
   ec_static_sizes := fun _ => None;
 |}.
